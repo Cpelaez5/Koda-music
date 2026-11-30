@@ -16,6 +16,7 @@ use crate::paths;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const COMPILED_REPO: Option<&str> = option_env!("KODA_UPDATE_REPO");
+pub const DEFAULT_REPO: &str = "Cpelaez5/Koda-music";
 
 const USER_AGENT: &str = concat!("Koda-Updater/", env!("CARGO_PKG_VERSION"));
 const MAX_NOTES_CHARS: usize = 600;
@@ -48,6 +49,7 @@ pub fn repo() -> Option<String> {
         .map(|s| s.trim().trim_matches('/').to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| COMPILED_REPO.map(|s| s.trim().trim_matches('/').to_string()).filter(|s| !s.is_empty()))
+        .or_else(|| Some(DEFAULT_REPO.to_string()))
 }
 
 pub fn manifest_url() -> Option<String> {
