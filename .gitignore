@@ -1,0 +1,13 @@
+/target
+/reference
+/dist
+/tools/libclang/
+*.old.exe
+*.old
+.update-*
+/android/.gradle
+/android/app/build
+/android/local.properties
+*.keystore
+*.jks
+

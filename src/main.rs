@@ -1,0 +1,6068 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod art;
+mod brand;
+mod engine;
+mod follow;
+mod index;
+mod island;
+mod library;
+mod lyrics;
+mod voice;
+mod mini;
+mod online;
+mod platform;
+mod playlists;
+mod scenes;
+mod spectrum;
+mod stats;
+mod system_media;
+mod visual;
+mod vlc;
+mod youtube;
+
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+use voice::intent::{phonetic, sound_alike};
+
+use serde::{Deserialize, Serialize};
+use slint::{CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+
+use art::ArtSource;
+use engine::{Command, EngineHandle, Event, Source, TrackId};
+use index::{normalize, Song};
+use playlists::{Item, Playlist};
+use vlc::{Effects, EqPreset, COMPRESSOR_VARS, SPATIALIZER_VARS, WIDEN_VARS};
+use online::Target;
+use youtube::YtTrack;
+
+slint::include_modules!();
+
+// ---------------------------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    effects: Effects,
+    volume: f32,
+    rate: f32,
+    last_dir: Option<PathBuf>,
+    library_roots: Vec<PathBuf>,
+    prefer_opus: bool,
+    shuffle: bool,
+    /// 0 off, 1 all, 2 one (VLC's three repeat states).
+    repeat: i32,
+    crossfade: f32,
+    background: bool,
+    island: bool,
+    island_position: i32,
+    island_hide_idle: bool,
+    /// The island can be dragged around (otherwise it stays at `island_position`).
+    island_movable: bool,
+    /// Where it was dragged to: window top-left in physical pixels.
+    island_custom: Option<(i32, i32)>,
+    /// Spectrum bars in Big Picture.
+    spectrum: bool,
+    /// Out-of-focus spectrum in Big Picture.
+    spectrum_soft: bool,
+    /// The Big Picture cover turns like a disc.
+    spin_big: bool,
+    /// "Órbita" animated wallpaper in Big Picture.
+    orbit: bool,
+    /// Big Picture hides progress, transport and up-next when the mouse rests.
+    big_hide_controls: bool,
+    /// Keep a listening history (statistics and recommendations).
+    stats: bool,
+    /// The queue folded to a rail of covers.
+    queue_compact: bool,
+    /// Big Picture in a window (the simplified view) instead of full screen.
+    big_windowed: bool,
+    /// Big Picture shows the lyrics in place of what comes next.
+    big_lyrics: bool,
+    /// Big Picture: 0 classic, 1 centred.
+    big_layout: i32,
+    /// Big Picture with lyrics: 0 beside, 1 karaoke.
+    big_lyrics_layout: i32,
+    /// The voice assistant ("Oye Koda").
+    voice: bool,
+    /// The music goes down while it listens.
+    voice_duck: bool,
+    /// Ctrl+Alt+K listens without the wake phrase.
+    voice_hotkey: bool,
+    /// The microphone (empty: Windows' default).
+    voice_mic: String,
+    /// Big Picture was on the last time: files opened from Explorer show in it again.
+    last_big_picture: bool,
+    /// Lyrics timing nudges, per song key (seconds; positive = the lyrics come earlier).
+    lyrics_offsets: HashMap<String, f32>,
+    /// Visualizer scene in Big Picture: 0 none, 1 automatic, 2 + scene (see `visual`).
+    visualizer: i32,
+    visualizer_soft: bool,
+    /// Spectrum behind the open island.
+    island_spectrum: bool,
+    /// Where the mini player was left: window top-left in physical pixels.
+    mini_position: Option<(i32, i32)>,
+    /// Mini player side in logical pixels.
+    mini_side: f32,
+    sort_key: i32,
+    sort_desc: bool,
+    spin_covers: bool,
+    spin_hole: bool,
+    adaptive_accent: bool,
+    performance_mode: bool,
+    /// Follow the Windows accent colour instead of `accent_color`.
+    windows_accent: bool,
+    /// The app's accent as "#rrggbb".
+    accent_color: String,
+    auto_save_youtube: bool,
+    /// 0 MP3, 1 M4A, 2 Opus.
+    save_format: i32,
+    /// Indices into `LIMITS`.
+    cache_limit: i32,
+    save_limit: i32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            effects: Effects::default(),
+            volume: 100.0,
+            rate: 1.0,
+            last_dir: None,
+            library_roots: dirs::audio_dir().into_iter().collect(),
+            prefer_opus: true,
+            shuffle: false,
+            repeat: 0,
+            crossfade: 0.0,
+            background: false,
+            island: true,
+            island_position: 0,
+            island_hide_idle: false,
+            island_movable: false,
+            island_custom: None,
+            spectrum: true,
+            spectrum_soft: false,
+            spin_big: false,
+            orbit: false,
+            big_hide_controls: false,
+            stats: true,
+            queue_compact: false,
+            big_windowed: false,
+            big_lyrics: false,
+            big_layout: 0,
+            big_lyrics_layout: 0,
+            voice: false,
+            voice_duck: true,
+            voice_hotkey: true,
+            voice_mic: String::new(),
+            last_big_picture: false,
+            lyrics_offsets: HashMap::new(),
+            visualizer: 0,
+            visualizer_soft: false,
+            island_spectrum: true,
+            mini_position: None,
+            mini_side: 280.0,
+            sort_key: 0,
+            sort_desc: false,
+            spin_covers: false,
+            spin_hole: true,
+            adaptive_accent: false,
+            performance_mode: false,
+            windows_accent: false,
+            accent_color: "#2dd4bf".into(),
+            auto_save_youtube: false,
+            save_format: 0,
+            cache_limit: 3,
+            save_limit: 6,
+        }
+    }
+}
+
+/// Disk usage shown in Ajustes > Almacenamiento. Walking folders can take a while, so it is
+/// measured on a worker thread and cached here.
+#[derive(Clone, Copy, Default)]
+struct StorageUsage {
+    cache: u64,
+    saved: u64,
+    free: Option<u64>,
+}
+
+fn settings_path() -> PathBuf {
+    dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc").join("settings.json")
+}
+
+impl Settings {
+    fn load() -> Self {
+        let mut settings: Self = std::fs::read(settings_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // "Fondo animado Órbita" is now the Órbita scene of the visualizer setting.
+        if settings.orbit {
+            if settings.visualizer == visual::NONE as i32 {
+                settings.visualizer = visual::ORBIT as i32;
+            }
+            settings.orbit = false;
+        }
+        settings
+    }
+
+    fn save(&self) {
+        let path = settings_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(json) = serde_json::to_vec_pretty(self) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+}
+
+const SAVE_FORMATS: [&str; 3] = ["MP3 (compatible con todo)", "M4A (AAC)", "Opus (original, sin recomprimir)"];
+
+/// Storage limits offered in settings, in bytes (0 = no limit).
+const LIMITS: [(&str, u64); 7] = [
+    ("500 MB", 500 << 20),
+    ("1 GB", 1 << 30),
+    ("2 GB", 2 << 30),
+    ("3 GB", 3 << 30),
+    ("5 GB", 5 << 30),
+    ("10 GB", 10 << 30),
+    ("Sin límite", 0),
+];
+
+fn limit_bytes(index: i32) -> u64 {
+    LIMITS.get(index.max(0) as usize).map_or(0, |l| l.1)
+}
+
+const SORT_OPTIONS: [&str; 6] = ["Título", "Artista", "Álbum", "Duración", "Año", "Archivo"];
+
+// ---------------------------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------------------------
+
+/// Anything that can sit in the queue.
+#[derive(Clone)]
+struct Track {
+    source: Source,
+    title: String,
+    artist: String,
+    album: String,
+    duration: f64,
+    year: Option<u32>,
+    file: String,
+    art_key: String,
+    art: ArtSource,
+    /// Library views this track belongs to (local tracks only).
+    album_view: Option<String>,
+    artist_view: Option<String>,
+    /// The artist's YouTube Music channel (online tracks).
+    artist_id: Option<String>,
+    /// A YouTube track that already exists in the user's music (played from disk).
+    downloaded: bool,
+}
+
+/// "artist|title" reduced to letters and digits, without "(feat. …)", "[Remastered]" and the
+/// like, so "Sit Next to Me" by "Foster The People" matches however the file was tagged.
+fn fingerprint(artist: &str, title: &str) -> String {
+    fn clean(text: &str) -> String {
+        let mut out = String::new();
+        let mut depth = 0;
+        for ch in text.to_lowercase().chars() {
+            match ch {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = (depth - 1).max(0),
+                c if depth == 0 && c.is_alphanumeric() => out.push(c),
+                _ => {}
+            }
+        }
+        out
+    }
+    let title = title.to_lowercase();
+    let title = title.split(" feat").next().unwrap_or(&title).split(" ft.").next().unwrap_or(&title).to_string();
+    let first_artist = index::split_artists(artist).into_iter().next().unwrap_or_default();
+    let first_artist = first_artist.split(',').next().unwrap_or("").to_string();
+    format!("{}|{}", clean(&first_artist), clean(&title))
+}
+
+impl Track {
+    /// Any audio file (opened from Explorer): the library's entry when it has one, else its tags.
+    fn from_path(path: &Path, known: &HashMap<PathBuf, &Song>) -> Self {
+        if let Some(song) = known.get(path) {
+            return Track::from_song(song);
+        }
+        let tags = library::read_tags(path);
+        let stem = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Track {
+            source: Source::File(path.to_path_buf()),
+            title: tags.title.unwrap_or(stem),
+            artist: tags.artist.unwrap_or_default(),
+            album: tags.album.unwrap_or_default(),
+            duration: tags.duration.map_or(0.0, |d| d.as_secs_f64()),
+            year: None,
+            file: path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default(),
+            art_key: format!("file:{}", path.display()),
+            art: ArtSource::Song(path.to_path_buf()),
+            album_view: None,
+            artist_view: None,
+            artist_id: None,
+            downloaded: false,
+        }
+    }
+
+    fn from_song(song: &Song) -> Self {
+        Track {
+            source: Source::File(song.path.clone()),
+            title: song.display_title(),
+            artist: song.display_artist().to_string(),
+            album: song.album.clone(),
+            duration: song.duration,
+            year: song.year,
+            file: song.path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default(),
+            art_key: song.album_key(),
+            art: ArtSource::Song(song.path.clone()),
+            album_view: (!song.album.is_empty()).then(|| song.album_key()),
+            artist_view: song.artists().first().map(|a| normalize(a)),
+            artist_id: None,
+            downloaded: false,
+        }
+    }
+
+    fn from_yt(track: &YtTrack, prefer_opus: bool) -> Self {
+        Track {
+            source: Source::YouTube { id: track.id.clone(), prefer_opus },
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            duration: track.duration,
+            year: None,
+            file: String::new(),
+            art_key: format!("yt:{}", track.id),
+            art: track.thumbnail.clone().map_or(ArtSource::Url(String::new()), ArtSource::Url),
+            album_view: None,
+            artist_view: None,
+            artist_id: track.artist_id.clone(),
+            downloaded: false,
+        }
+    }
+
+    fn from_item(item: &Item, prefer_opus: bool, library: &HashMap<PathBuf, &Song>) -> Self {
+        match item {
+            Item::Local { path, title, artist, album, duration, art_key } => match library.get(path) {
+                Some(song) => Track::from_song(song),
+                None => Track {
+                    source: Source::File(path.clone()),
+                    title: title.clone(),
+                    artist: artist.clone(),
+                    album: album.clone(),
+                    duration: *duration,
+                    year: None,
+                    file: path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default(),
+                    art_key: art_key.clone(),
+                    art: ArtSource::Song(path.clone()),
+                    album_view: None,
+                    artist_view: None,
+                    artist_id: None,
+                    downloaded: false,
+                },
+            },
+            Item::YouTube { id, title, artist, album, duration, thumbnail } => Track::from_yt(
+                &YtTrack {
+                    id: id.clone(),
+                    title: title.clone(),
+                    artist: artist.clone(),
+                    album: album.clone(),
+                    duration: *duration,
+                    thumbnail: thumbnail.clone(),
+                    artist_id: None,
+                },
+                prefer_opus,
+            ),
+        }
+    }
+
+    fn to_item(&self) -> Item {
+        match &self.source {
+            Source::File(path) => Item::Local {
+                path: path.clone(),
+                title: self.title.clone(),
+                artist: self.artist.clone(),
+                album: self.album.clone(),
+                duration: self.duration,
+                art_key: self.art_key.clone(),
+            },
+            Source::YouTube { id, .. } => Item::YouTube {
+                id: id.clone(),
+                title: self.title.clone(),
+                artist: self.artist.clone(),
+                album: self.album.clone(),
+                duration: self.duration,
+                thumbnail: match &self.art {
+                    ArtSource::Url(url) if !url.is_empty() => Some(url.clone()),
+                    _ => None,
+                },
+            },
+        }
+    }
+
+    fn same(&self, other: &Track) -> bool {
+        match (&self.source, &other.source) {
+            (Source::File(a), Source::File(b)) => a == b,
+            (Source::YouTube { id: a, .. }, Source::YouTube { id: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+
+    /// "Artist  ·  Album" for the now-playing line (just the artist when there is no album).
+    fn byline(&self) -> String {
+        if self.album.is_empty() || self.album == self.title {
+            self.artist.clone()
+        } else {
+            format!("{}  ·  {}", self.artist, self.album)
+        }
+    }
+
+    fn is_local(&self) -> bool {
+        matches!(self.source, Source::File(_))
+    }
+
+    fn entry(&self, playing: bool, art: Option<Image>, show_album: bool) -> Entry {
+        let detail = if !show_album || self.album.is_empty() {
+            self.artist.clone()
+        } else {
+            format!("{}  ·  {}", self.artist, self.album)
+        };
+        Entry {
+            name: self.title.as_str().into(),
+            detail: detail.into(),
+            duration: if self.duration > 0.0 { library::format_time(self.duration).into() } else { SharedString::new() },
+            is_dir: false,
+            playing,
+            has_cover: art.is_some(),
+            cover: art.unwrap_or_default(),
+            local: self.is_local(),
+            online: !self.is_local() || self.downloaded,
+            downloaded: self.downloaded,
+            favorite: false,
+            stats: SharedString::new(),
+        }
+    }
+}
+
+fn compare_text(a: &str, b: &str) -> Ordering {
+    a.to_lowercase().cmp(&b.to_lowercase())
+}
+
+/// VLC-style column sort: title, artist, album, duration, year, file name.
+fn sort_tracks(tracks: &mut [Track], key: i32, descending: bool) {
+    tracks.sort_by(|a, b| {
+        let order = match key {
+            1 => compare_text(&a.artist, &b.artist).then_with(|| compare_text(&a.album, &b.album)),
+            2 => compare_text(&a.album, &b.album).then_with(|| compare_text(&a.artist, &b.artist)),
+            3 => a.duration.partial_cmp(&b.duration).unwrap_or(Ordering::Equal),
+            4 => a.year.cmp(&b.year),
+            5 => a.file.cmp(&b.file),
+            _ => Ordering::Equal,
+        }
+        .then_with(|| compare_text(&a.title, &b.title));
+        if descending { order.reverse() } else { order }
+    });
+}
+
+#[derive(Clone, PartialEq)]
+enum View {
+    Home,
+    Songs,
+    Albums,
+    Artists,
+    Genres,
+    Folders,
+    YouTube,
+    Settings,
+    Album(String),
+    Artist(String),
+    Genre(String),
+    Playlist(u64),
+    Stats,
+    /// YouTube Music pages.
+    OnlineArtist(String),
+    OnlineList(Target),
+    /// A YouTube Music mood or genre ("Relajarse", "Rock"): its id and name.
+    Mood(String, String),
+}
+
+impl View {
+    fn page(&self) -> &'static str {
+        match self {
+            View::Home => "home",
+            View::Songs => "songs",
+            View::Albums | View::Album(_) => "albums",
+            View::Artists | View::Artist(_) => "artists",
+            View::Genres | View::Genre(_) => "genres",
+            View::Folders => "folders",
+            View::YouTube => "youtube",
+            View::Settings => "settings",
+            View::Stats => "stats",
+            View::Playlist(_) => "playlist",
+            View::OnlineArtist(_) => "online-artist",
+            View::OnlineList(_) => "online-list",
+            View::Mood(..) => "mood",
+        }
+    }
+
+    fn is_online(&self) -> bool {
+        matches!(self, View::YouTube | View::OnlineArtist(_) | View::OnlineList(_) | View::Mood(..))
+    }
+
+    /// Pages reached from Inicio (search results, a mood) that go back to it.
+    fn has_back(&self) -> bool {
+        matches!(self, View::YouTube | View::Mood(..))
+    }
+
+    /// What identifies an online page's data while it loads.
+    fn online_key(&self) -> Option<String> {
+        match self {
+            View::OnlineArtist(id) => Some(format!("artist:{id}")),
+            View::OnlineList(target) => Some(format!("{target:?}")),
+            View::Mood(id, _) => Some(format!("mood:{id}")),
+            _ => None,
+        }
+    }
+
+    fn is_detail(&self) -> bool {
+        matches!(self, View::Album(_) | View::Artist(_) | View::Genre(_) | View::Playlist(_) | View::OnlineArtist(_) | View::OnlineList(_))
+    }
+
+    fn sortable(&self) -> bool {
+        matches!(self, View::Songs | View::Folders | View::Artist(_) | View::Genre(_))
+    }
+}
+
+enum Row {
+    Dir(PathBuf),
+    Track(usize),
+}
+
+/// What a card on Inicio does.
+#[derive(Clone)]
+enum HomeTarget {
+    Recent(usize),
+    Favorite(usize),
+    Card(Target),
+    /// A song of a YouTube Music list on the page (charts, quick picks): list, position.
+    Online(usize, usize),
+}
+
+/// A home shelf before it reaches the screen: title, subtitle, cards, style, "Mostrar todo".
+type HomeRow = (String, String, Vec<(online::Card, HomeTarget)>, i32, Option<View>);
+
+/// A shelf card id for a followed artist known only from the library (no channel yet).
+const LOCAL_ARTIST: &str = "local:";
+
+/// The song sounding now, as the history will record it.
+struct Listening {
+    id: TrackId,
+    key: String,
+    track: Track,
+    started: u64,
+    /// Seconds actually heard (pauses and seeks add nothing).
+    heard: f64,
+    last: f64,
+    duration: f64,
+}
+
+struct App {
+    ui: slint::Weak<AppWindow>,
+    island: Island,
+    tray: Tray,
+    engine: EngineHandle,
+    settings: Settings,
+    save_timer: Timer,
+    notice_timer: Timer,
+    island_timer: Timer,
+    storage: StorageUsage,
+    storage_busy: bool,
+    /// The accent the window/tray icons were last drawn in.
+    brand_accent: std::cell::Cell<Option<(u8, u8, u8)>>,
+    /// Accent on screen now, and the one it is blending to.
+    accent_now: std::cell::Cell<Option<(u8, u8, u8)>>,
+    accent_to: std::cell::Cell<Option<(u8, u8, u8)>>,
+    accent_timer: Timer,
+    mini: MiniPlayer,
+    mini_open: bool,
+    big_picture: bool,
+    /// Art key whose full-size cover and backdrop Big Picture shows (or is loading).
+    large_art_for: Option<String>,
+    analyser: Option<spectrum::Spectrum>,
+    /// Favourite songs, by key (see `song_key`), for an instant heart on every row.
+    favorite_keys: HashSet<String>,
+    /// Koda in Windows' media flyout, and the keyboard's media keys.
+    system_media: Option<system_media::SystemMedia>,
+    /// Position last told to the system media controls.
+    system_media_position: f64,
+    last_media_action: Option<(String, std::time::Instant)>,
+    /// A capture is being opened on a worker thread.
+    analyser_starting: bool,
+    spectrum_timer: Timer,
+    spectrum_levels: [f32; spectrum::BANDS],
+    beat: spectrum::Beat,
+    spectrum_model: Rc<VecModel<f32>>,
+    // effects draft (toggles applied on "Aplicar")
+    draft: Effects,
+    draft_rate: f32,
+    presets: Vec<EqPreset>,
+    band_labels: Vec<String>,
+    // library
+    songs: Vec<Song>,
+    scanning: bool,
+    playlists: Vec<Playlist>,
+    /// YouTube id -> file Koda saved, and the library's "artist|title" fingerprints.
+    downloads: HashMap<String, PathBuf>,
+    fingerprints: HashMap<String, PathBuf>,
+    /// The YouTube id behind a downloaded result shown as a local file (for its menu).
+    yt_ids: HashMap<PathBuf, String>,
+    // folders
+    dir: Option<PathBuf>,
+    dir_items: Vec<library::Item>,
+    folder_meta: HashMap<PathBuf, Song>,
+    // youtube
+    yt_results: Vec<YtTrack>,
+    yt_busy: bool,
+    /// Songs that failed to start one after another (stops the skipping at 2).
+    failures_in_row: u32,
+    // lyrics panel
+    lyrics_open: bool,
+    lyrics_for: Option<String>,
+    lyrics: Option<lyrics::Lyrics>,
+    lyrics_line: Option<usize>,
+    /// Where each view's list was scrolled.
+    scroll_memory: HashMap<String, f32>,
+    // voice assistant
+    assistant: Option<voice::Assistant>,
+    voice_hotkey: Option<platform::Hotkey>,
+    voice_ducked: bool,
+    voice_unmute_to: Option<f32>,
+    voice_seq: u64,
+    /// When the last voice request was answered (its follow-up notices go to the capsule).
+    voice_last: Option<Instant>,
+    /// The music's level while the assistant listens (1 = as set), and its fade.
+    duck_level: f32,
+    duck_fade: Option<(f32, f32, Instant, Duration)>,
+    duck_timer: Timer,
+    /// Files from Explorer gathering into one list (see `open_paths`).
+    pending_open: Vec<PathBuf>,
+    pending_enqueue: bool,
+    open_timer: Timer,
+    // Visualizer scenes (GPU, see scenes.rs): which one, its palette, its clock
+    director: visual::Director,
+    scene_data: Vec<u8>,
+    scene_palette: [[f32; 3]; 3],
+    scene_palette_for: Option<String>,
+    scene_cover: Vec<[f32; 3]>,
+    scene_clock: std::time::Instant,
+    scene_last: std::time::Instant,
+    /// Distance the scenes have travelled: speed 0.5 in silence up to about 1.3 when loud.
+    scene_travel: f32,
+    // listening statistics
+    listening: Option<Listening>,
+    song_stats: HashMap<String, stats::SongStats>,
+    utc_offset: i64,
+    stats_period: usize,
+    stats_tracks: Vec<Track>,
+    stats_artist_names: Vec<String>,
+    stats_songs: Rc<VecModel<StatRow>>,
+    stats_artists: Rc<VecModel<StatRow>>,
+    /// Covers still on their way: (list, row, art key); list 0 songs, 1 artists.
+    stats_art: Vec<(u8, usize, String)>,
+    yt_artists: Vec<online::Card>,
+    yt_playlists: Vec<online::Card>,
+    // YouTube Music pages seen this session: back and forth is instant.
+    artist_pages: HashMap<String, online::ArtistPage>,
+    online_lists: HashMap<Target, online::OnlineList>,
+    artist_genres: HashMap<String, Option<String>>,
+    genre_shelves: HashMap<String, Vec<online::Card>>,
+    online_pending: HashSet<String>,
+    online_failed: HashSet<String>,
+    // The shelf row (tabs of cards) on online pages
+    shelves: Vec<(String, Vec<online::Card>)>,
+    shelf_tab: usize,
+    shelf: Rc<VecModel<Card>>,
+    shelf_art: Vec<Option<String>>,
+    shelf_views: Vec<View>,
+    shelf_cards: Vec<online::Card>,
+    /// The art shown in a detail header, when it is not the first track's.
+    header_key: Option<String>,
+    /// Artists the user follows.
+    followed: Vec<follow::Followed>,
+    // Inicio
+    home_stamp: Option<std::time::Instant>,
+    home_recent: Vec<Track>,
+    home_favorites: Vec<Track>,
+    /// YouTube Music lists the home page shows as songs (charts, quick picks).
+    home_online: Vec<Vec<Track>>,
+    /// Moods, genres, new releases and charts (see online::Explore).
+    explore: Option<online::Explore>,
+    explore_loading: bool,
+    mood_pages: HashMap<String, online::MoodPage>,
+    home_top_artists: Vec<String>,
+    artist_channels: HashMap<String, String>,
+    home_models: Vec<Rc<VecModel<Card>>>,
+    home_targets: Vec<Vec<HomeTarget>>,
+    home_cards: Vec<Vec<online::Card>>,
+    home_more: Vec<Option<View>>,
+    home_art: Vec<(usize, usize, String)>,
+    // current screen
+    view: View,
+    history: Vec<View>,
+    search: String,
+    tracks: Vec<Track>,
+    rows: Vec<Row>,
+    card_views: Vec<View>,
+    row_art: Vec<Option<String>>,
+    card_art: Vec<Option<String>>,
+    entries: Rc<VecModel<Entry>>,
+    cards: Rc<VecModel<Card>>,
+    // artwork
+    art: HashMap<String, Option<Image>>,
+    art_requested: HashSet<String>,
+    art_tx: Sender<(String, ArtSource)>,
+    // playback: `queue` never reorders (ids point into it); `order` is the play order
+    queue: Vec<Track>,
+    order: Vec<usize>,
+    index: Option<usize>,
+    ids: HashMap<TrackId, usize>,
+    next_id: TrackId,
+    queue_entries: Rc<VecModel<Entry>>,
+    playing: bool,
+    position: f64,
+    duration: f64,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// ZUNO_UI_DEBUG, read once.
+fn ui_debug() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("ZUNO_UI_DEBUG").is_some())
+}
+
+/// Frame statistics of one window, gathered by its rendering notifier (debug only).
+#[derive(Default)]
+struct FrameStats {
+    frames: u32,
+    max_gap: Duration,
+    render_total: Duration,
+    render_max: Duration,
+    last_frame: Option<std::time::Instant>,
+    render_start: Option<std::time::Instant>,
+}
+
+#[derive(Clone)]
+struct FrameProbe(Rc<RefCell<FrameStats>>);
+
+impl FrameProbe {
+    fn take_report(&self) -> String {
+        let mut stats = self.0.borrow_mut();
+        let report = if stats.frames == 0 {
+            "idle".to_string()
+        } else {
+            format!(
+                "{} fr, gap max {} ms, render avg {:.1} max {:.1} ms",
+                stats.frames,
+                stats.max_gap.as_millis(),
+                stats.render_total.as_secs_f64() * 1000.0 / stats.frames as f64,
+                stats.render_max.as_secs_f64() * 1000.0
+            )
+        };
+        let last_frame = stats.last_frame;
+        *stats = FrameStats { last_frame, ..FrameStats::default() };
+        report
+    }
+}
+
+fn frame_probe(window: &slint::Window) -> FrameProbe {
+    let probe = FrameProbe(Rc::default());
+    let stats = probe.0.clone();
+    let _ = window.set_rendering_notifier(move |state, _| {
+        let now = std::time::Instant::now();
+        let mut s = stats.borrow_mut();
+        match state {
+            slint::RenderingState::BeforeRendering => s.render_start = Some(now),
+            slint::RenderingState::AfterRendering => {
+                if let Some(start) = s.render_start.take() {
+                    let took = now - start;
+                    s.render_total += took;
+                    s.render_max = s.render_max.max(took);
+                }
+                if let Some(previous) = s.last_frame.replace(now) {
+                    s.max_gap = s.max_gap.max(now - previous);
+                }
+                s.frames += 1;
+            }
+            _ => {}
+        }
+    });
+    probe
+}
+
+/// Debug trace with milliseconds since start (only with ZUNO_UI_DEBUG).
+macro_rules! trace {
+    ($($arg:tt)*) => {
+        if ui_debug() {
+            // Same clock as the engine's `debug!` lines, so the two can be read together.
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() % 100_000).unwrap_or(0);
+            eprintln!("[ui {t:>5}] {}", format!($($arg)*));
+        }
+    };
+}
+
+/// Runs `f` on the app state. With `ZUNO_UI_DEBUG` set, anything that holds the UI thread longer
+/// than a frame (16 ms) is reported with the line that called it.
+#[track_caller]
+fn with_app(f: impl FnOnce(&mut App)) {
+    let caller = std::panic::Location::caller();
+    let started = std::time::Instant::now();
+    APP.with(|app| {
+        if let Ok(mut slot) = app.try_borrow_mut() {
+            if let Some(app) = slot.as_mut() {
+                f(app)
+            }
+        }
+    });
+    let elapsed = started.elapsed();
+    if ui_debug() && elapsed.as_millis() >= 16 {
+        trace!("ui-slow {} ms main.rs:{}", elapsed.as_millis(), caller.line());
+    }
+}
+
+/// A wheel notch: a round value near 1/40 of the range (1, 0.5, 0.25, 0.1...).
+fn nice_step(min: f32, max: f32) -> f32 {
+    let raw = (max - min) / 40.0;
+    let magnitude = 10f32.powf(raw.log10().floor());
+    let normalized = raw / magnitude;
+    let nice = if normalized < 1.5 { 1.0 } else if normalized < 3.5 { 2.5 } else if normalized < 7.5 { 5.0 } else { 10.0 };
+    nice * magnitude
+}
+
+/// Plain-language help for each effect parameter, keyed by its label.
+fn param_help(label: &str) -> &'static str {
+    match label {
+        "RMS/pico" => "Cómo mide el volumen: hacia 0 escucha el promedio (más suave y natural); hacia 1 reacciona a cada golpe fuerte.",
+        "Ataque (ms)" => "Qué tan rápido empieza a actuar cuando la música sube. Bajo atrapa golpes rápidos como la batería; alto deja pasar el inicio de cada golpe.",
+        "Liberación (ms)" => "Cuánto tarda en volver al volumen normal después de un pico. Muy bajo puede sonar a bombeo.",
+        "Umbral (dB)" => "A partir de qué volumen empieza a actuar. Más negativo = actúa más seguido.",
+        "Ratio" => "Cuánto reduce lo que pasa del umbral. 4 significa que lo que sobra queda en la cuarta parte. 1 no hace nada.",
+        "Codo (dB)" => "Suavidad de la entrada en acción: alto = transición gradual y natural; bajo = más brusca.",
+        "Ganancia (dB)" => "Sube el volumen general después de comprimir, para recuperar lo que se bajó.",
+        "Tamaño" => "Tamaño de la sala imaginaria: más grande = eco más largo.",
+        "Anchura" => "Qué tan repartido se escucha el eco entre izquierda y derecha.",
+        "Húmedo" => "Cuánto eco de la sala se mezcla con la música.",
+        "Seco" => "Cuánto del sonido original, sin eco, se conserva.",
+        "Amortiguación" => "Cuánto se apagan los agudos del eco: alto = sala cálida (con cortinas); bajo = sala brillante (paredes duras).",
+        "Retardo (ms)" => "Una diferencia mínima de tiempo entre los dos lados que crea la sensación de amplitud.",
+        "Realimentación" => "Cuánto se repite el efecto sobre sí mismo. Valores altos pueden sonar metálicos.",
+        "Crossfeed" => "Mezcla un poco de cada lado, invertido, en el otro: abre la imagen estéreo.",
+        "Mezcla seca" => "Cuánto del sonido original se conserva junto al efecto.",
+        "Preamplificador (dB)" => "Sube o baja todo antes del ecualizador. Si al subir bandas notas distorsión, baja el preamplificador.",
+        "Semitonos" => "Cuántos semitonos subir (positivo) o bajar (negativo). 12 = una octava.",
+        "Velocidad (x)" => "1 es normal. Más alto acelera, más bajo ralentiza, sin cambiar el tono.",
+        _ => "",
+    }
+}
+
+fn params(specs: &[(&str, &str, f32, f32)], values: &[f32]) -> ModelRc<Param> {
+    params_with_step(specs, values, None)
+}
+
+fn params_with_step(specs: &[(&str, &str, f32, f32)], values: &[f32], step: Option<f32>) -> ModelRc<Param> {
+    let rows: Vec<Param> = specs
+        .iter()
+        .zip(values)
+        .map(|((_, label, min, max), value)| Param {
+            label: (*label).into(),
+            value: *value,
+            min: *min,
+            max: *max,
+            step: step.unwrap_or_else(|| nice_step(*min, *max)),
+            help: param_help(label).into(),
+        })
+        .collect();
+    ModelRc::new(VecModel::from(rows))
+}
+
+fn strings(items: impl IntoIterator<Item = String>) -> ModelRc<SharedString> {
+    ModelRc::new(VecModel::from(items.into_iter().map(SharedString::from).collect::<Vec<_>>()))
+}
+
+fn band_label(hz: f32) -> String {
+    if hz >= 1000.0 {
+        format!("{}k", (hz / 100.0).round() / 10.0)
+    } else {
+        format!("{}", hz.round())
+    }
+}
+
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// What the player bar shows as the format of the current track.
+fn format_badge(source: &Source) -> String {
+    match source {
+        Source::YouTube { prefer_opus: true, .. } => "OPUS".into(),
+        Source::YouTube { .. } => "AAC".into(),
+        Source::File(path) => path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default(),
+    }
+}
+
+/// "1.2 GB de 5 GB · 120 GB libres en el disco"
+fn usage_text(used: u64, limit: u64, free: Option<u64>) -> String {
+    let mut text = if limit == 0 { format!("{} usados, sin límite", format_bytes(used)) } else { format!("{} de {}", format_bytes(used), format_bytes(limit)) };
+    if let Some(free) = free {
+        text.push_str(&format!("  ·  {} libres en el disco", format_bytes(free)));
+    }
+    text
+}
+
+/// How full the bar is (0..1); -1 hides it when there is no limit.
+fn fill(used: u64, limit: u64) -> f32 {
+    if limit == 0 { -1.0 } else { (used as f64 / limit as f64).min(1.0) as f32 }
+}
+
+/// "#2dd4bf" / "2DD4BF" / "#2dd" -> (r, g, b).
+fn parse_hex(text: &str) -> Option<(u8, u8, u8)> {
+    let hex = text.trim().trim_start_matches('#');
+    let hex: String = if hex.len() == 3 { hex.chars().flat_map(|c| [c, c]).collect() } else { hex.to_string() };
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    Some((byte(0)?, byte(2)?, byte(4)?))
+}
+
+fn to_hex((r, g, b): (u8, u8, u8)) -> String {
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+fn format_bytes(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.0} MB", b as f64 / (1u64 << 20) as f64),
+        b => format!("{} KB", b / 1024),
+    }
+}
+
+fn random_seed() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64) | 1
+}
+
+fn shuffle<T>(items: &mut [T]) {
+    // xorshift seeded from the clock: plenty for a play order.
+    let mut seed = random_seed();
+    for i in (1..items.len()).rev() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        items.swap(i, (seed % (i as u64 + 1)) as usize);
+    }
+}
+
+impl App {
+    fn ui(&self) -> Option<AppWindow> {
+        self.ui.upgrade()
+    }
+
+    fn persist_soon(&mut self) {
+        self.save_timer.start(TimerMode::SingleShot, Duration::from_millis(500), || with_app(|app| app.settings.save()));
+    }
+
+    fn notify(&mut self, text: String) {
+        voice::debug_log(&format!("aviso: {text}"));
+        // Right after a voice request, what follows (loading, playing, an error) shows where the
+        // request was answered: the assistant's capsule.
+        // (Not the background ones: a song saved from YouTube while it plays.)
+        if self.voice_last.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) && !text.starts_with("Guardada en tu música") {
+            self.voice_feedback(3, text.clone());
+        }
+        if let Some(ui) = self.ui() {
+            ui.set_notice(text.into());
+        }
+        self.notice_timer.start(TimerMode::SingleShot, Duration::from_secs(4), || {
+            with_app(|app| {
+                if let Some(ui) = app.ui() {
+                    ui.set_notice(SharedString::new());
+                }
+            })
+        });
+    }
+
+    // ---- artwork ---------------------------------------------------------------------------
+
+    /// The cached image for `key`, requesting it in the background on first sight.
+    fn art_for(&mut self, key: &str, source: &ArtSource) -> Option<Image> {
+        if let Some(image) = self.art.get(key) {
+            return image.clone();
+        }
+        if matches!(source, ArtSource::Url(url) if url.is_empty()) {
+            return None;
+        }
+        if self.art_requested.insert(key.to_string()) {
+            let _ = self.art_tx.send((key.to_string(), source.clone()));
+        }
+        None
+    }
+
+    fn art_arrived(&mut self, key: String, image: Option<Image>) {
+        self.art.insert(key.clone(), image.clone());
+        let Some(image) = image else { return };
+        for (row, row_key) in self.row_art.iter().enumerate() {
+            if row_key.as_deref() == Some(key.as_str()) {
+                if let Some(mut entry) = self.entries.row_data(row) {
+                    entry.cover = image.clone();
+                    entry.has_cover = true;
+                    self.entries.set_row_data(row, entry);
+                }
+            }
+        }
+        for (row, card_key) in self.card_art.iter().enumerate() {
+            if card_key.as_deref() == Some(key.as_str()) {
+                if let Some(mut card) = self.cards.row_data(row) {
+                    card.cover = image.clone();
+                    card.has_cover = true;
+                    self.cards.set_row_data(row, card);
+                }
+            }
+        }
+        for (row, &index) in self.order.iter().enumerate() {
+            if self.queue.get(index).is_some_and(|t| t.art_key == key) {
+                if let Some(mut entry) = self.queue_entries.row_data(row) {
+                    entry.cover = image.clone();
+                    entry.has_cover = true;
+                    self.queue_entries.set_row_data(row, entry);
+                }
+            }
+        }
+        if self.index.and_then(|i| self.queue.get(i)).is_some_and(|t| t.art_key == key) {
+            if let Some(ui) = self.ui() {
+                ui.set_now_cover(image.clone());
+                ui.set_has_now_cover(true);
+            }
+            self.island.set_cover(image.clone());
+            self.island.set_has_cover(true);
+            self.mini.set_cover(image.clone());
+            self.mini.set_has_cover(true);
+            self.apply_accent();
+            // Now there is a cover file to show in the system flyout.
+            self.update_system_media();
+        }
+        for (shelf, card, home_key) in &self.home_art {
+            if *home_key == key {
+                if let Some(model) = self.home_models.get(*shelf) {
+                    if let Some(mut c) = model.row_data(*card) {
+                        c.cover = image.clone();
+                        c.has_cover = true;
+                        model.set_row_data(*card, c);
+                    }
+                }
+            }
+        }
+        for (list, row, stat_key) in &self.stats_art {
+            if *stat_key == key {
+                let model = if *list == 0 { &self.stats_songs } else { &self.stats_artists };
+                if let Some(mut stat) = model.row_data(*row) {
+                    stat.cover = image.clone();
+                    stat.has_cover = true;
+                    model.set_row_data(*row, stat);
+                }
+            }
+        }
+        for (row, shelf_key) in self.shelf_art.iter().enumerate() {
+            if shelf_key.as_deref() == Some(key.as_str()) {
+                if let Some(mut card) = self.shelf.row_data(row) {
+                    card.cover = image.clone();
+                    card.has_cover = true;
+                    self.shelf.set_row_data(row, card);
+                }
+            }
+        }
+        if let Some(ui) = self.ui() {
+            if self.view.is_detail() && self.header_key.as_deref() == Some(key.as_str()) {
+                ui.set_header_cover(image);
+                ui.set_has_header_cover(true);
+            }
+        }
+    }
+
+    // ---- effects ---------------------------------------------------------------------------
+
+    fn push_effect_models(&self) {
+        let Some(ui) = self.ui() else { return };
+        let fx = &self.draft;
+        let bands: Vec<Param> = self
+            .band_labels
+            .iter()
+            .zip(fx.eq_bands)
+            .map(|(label, value)| Param { label: label.as_str().into(), value, min: -20.0, max: 20.0, step: 0.5, help: SharedString::new() })
+            .collect();
+        ui.set_eq_bands(ModelRc::new(VecModel::from(bands)));
+        ui.set_eq_preamp(params_with_step(&[("", "Preamplificador (dB)", -20.0, 20.0)], &[fx.eq_preamp], Some(0.5)));
+        ui.set_eq_enabled(fx.eq_enabled);
+        ui.set_comp_enabled(fx.compressor_enabled);
+        ui.set_comp_params(params(&COMPRESSOR_VARS, &fx.compressor));
+        ui.set_spat_enabled(fx.spatializer_enabled);
+        ui.set_spat_params(params(&SPATIALIZER_VARS, &fx.spatializer));
+        ui.set_widen_enabled(fx.widen_enabled);
+        ui.set_widen_params(params(&WIDEN_VARS, &fx.widen));
+        ui.set_pitch_enabled(fx.pitch_enabled);
+        ui.set_pitch_params(params_with_step(&[("", "Semitonos", -12.0, 12.0)], &[fx.pitch], Some(1.0)));
+        ui.set_rate_params(params_with_step(&[("", "Velocidad (x)", 0.25, 4.0)], &[self.draft_rate], Some(0.05)));
+        self.update_dirty();
+    }
+
+    fn update_dirty(&self) {
+        if let Some(ui) = self.ui() {
+            ui.set_effects_dirty(self.draft != self.settings.effects || self.draft_rate != self.settings.rate);
+        }
+    }
+
+    fn effect_toggled(&mut self, group: &str, on: bool) {
+        let fx = &mut self.draft;
+        match group {
+            "eq" => fx.eq_enabled = on,
+            "comp" => fx.compressor_enabled = on,
+            "spat" => fx.spatializer_enabled = on,
+            "widen" => fx.widen_enabled = on,
+            "pitch" => fx.pitch_enabled = on,
+            _ => return,
+        }
+        // The switch shows what the app holds: tell it, or a closed and reopened panel would
+        // show the old state.
+        if let Some(ui) = self.ui() {
+            match group {
+                "eq" => ui.set_eq_enabled(on),
+                "comp" => ui.set_comp_enabled(on),
+                "spat" => ui.set_spat_enabled(on),
+                "widen" => ui.set_widen_enabled(on),
+                _ => ui.set_pitch_enabled(on),
+            }
+        }
+        self.update_dirty();
+    }
+
+    fn effect_changed(&mut self, group: &str, index: usize, value: f32) {
+        // Speed moves in 0.05 / 0.01 steps, everything else in tenths.
+        let value = if group == "rate" { (value * 100.0).round() / 100.0 } else { (value * 10.0).round() / 10.0 };
+        let fx = &mut self.draft;
+        let slot = match group {
+            "eq" => fx.eq_bands.get_mut(index),
+            "preamp" => Some(&mut fx.eq_preamp),
+            "comp" => fx.compressor.get_mut(index),
+            "spat" => fx.spatializer.get_mut(index),
+            "widen" => fx.widen.get_mut(index),
+            "pitch" => Some(&mut fx.pitch),
+            "rate" => Some(&mut self.draft_rate),
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            *slot = value;
+        }
+        self.push_live();
+    }
+
+    /// Slider values apply immediately, like VLC; only switching an effect on or off waits for
+    /// Aplicar (that rebuilds VLC's filter chain, which is the audible hiccup).
+    fn push_live(&mut self) {
+        let applied = &self.settings.effects;
+        let mut live = self.draft.clone();
+        live.eq_enabled = applied.eq_enabled;
+        live.compressor_enabled = applied.compressor_enabled;
+        live.spatializer_enabled = applied.spatializer_enabled;
+        live.widen_enabled = applied.widen_enabled;
+        live.pitch_enabled = applied.pitch_enabled;
+        let live = live.clamped();
+        if live != self.settings.effects {
+            self.settings.effects = live;
+            self.engine.send(Command::Effects(self.settings.effects.clone()));
+        }
+        let rate = self.draft_rate.clamp(0.25, 4.0);
+        if rate != self.settings.rate {
+            self.settings.rate = rate;
+            self.engine.send(Command::Rate(rate));
+        }
+        self.persist_soon();
+        self.update_dirty();
+    }
+
+    fn apply_preset(&mut self, index: usize) {
+        let Some(preset) = self.presets.get(index).cloned() else { return };
+        self.draft.eq_bands = preset.bands;
+        self.draft.eq_preamp = preset.preamp;
+        self.draft.eq_enabled = true;
+        self.push_effect_models();
+        self.push_live();
+    }
+
+    fn effects_apply(&mut self) {
+        self.draft = self.draft.clone().clamped();
+        self.draft_rate = self.draft_rate.clamp(0.25, 4.0);
+        self.settings.effects = self.draft.clone();
+        self.settings.rate = self.draft_rate;
+        self.engine.send(Command::Effects(self.settings.effects.clone()));
+        self.engine.send(Command::Rate(self.settings.rate));
+        self.persist_soon();
+        self.update_dirty();
+    }
+
+    fn effects_discard(&mut self) {
+        self.draft = self.settings.effects.clone();
+        self.draft_rate = self.settings.rate;
+        self.push_effect_models();
+    }
+
+    // ---- settings, island, tray ------------------------------------------------------------
+
+    fn push_settings(&self) {
+        let Some(ui) = self.ui() else { return };
+        let s = &self.settings;
+        ui.set_set_background(s.background);
+        ui.set_set_island(s.island);
+        ui.set_set_island_hide_idle(s.island_hide_idle);
+        ui.set_set_island_position(s.island_position);
+        ui.set_set_crossfade(s.crossfade);
+        ui.set_prefer_opus(s.prefer_opus);
+        ui.set_shuffle(s.shuffle);
+        ui.set_repeat_mode(s.repeat);
+        ui.set_sort_index(s.sort_key);
+        ui.set_sort_descending(s.sort_desc);
+        let roots: Vec<String> = s.library_roots.iter().map(|p| p.display().to_string()).collect();
+        ui.set_library_roots(if roots.is_empty() { "Ninguna todavía".into() } else { roots.join("\n").into() });
+        self.tray.set_island_on(s.island);
+        ui.global::<Spin>().set_enabled(s.spin_covers);
+        ui.set_set_auto_save(s.auto_save_youtube);
+        ui.set_set_adaptive_accent(s.adaptive_accent);
+        ui.global::<Perf>().set_low(s.performance_mode);
+        self.island.global::<Perf>().set_low(s.performance_mode);
+        let base = parse_hex(&s.accent_color).unwrap_or((0x2d, 0xd4, 0xbf));
+        ui.set_app_color(slint::Color::from_rgb_u8(base.0, base.1, base.2));
+        ui.set_set_windows_accent(s.windows_accent);
+        ui.set_set_save_format(s.save_format);
+        ui.set_save_folder(self.save_folder().display().to_string().into());
+        ui.set_cache_limit(s.cache_limit);
+        ui.set_save_limit(s.save_limit);
+        ui.set_set_island_movable(s.island_movable);
+        ui.set_set_spectrum(s.spectrum);
+        ui.set_set_spectrum_soft(s.spectrum_soft);
+        ui.set_set_spin_big(s.spin_big);
+        ui.set_set_orbit(s.orbit);
+        ui.set_set_big_hide_controls(s.big_hide_controls);
+        ui.set_set_stats(s.stats);
+        ui.set_queue_compact(s.queue_compact);
+        ui.set_big_windowed(s.big_windowed);
+        ui.set_big_lyrics(s.big_lyrics);
+        ui.set_big_layout(s.big_layout);
+        ui.set_big_lyrics_layout(s.big_lyrics_layout);
+        ui.set_set_big_layout(s.big_layout);
+        ui.set_set_voice(s.voice);
+        ui.set_set_voice_duck(s.voice_duck);
+        ui.set_set_voice_hotkey(s.voice_hotkey);
+        ui.set_set_big_lyrics_layout(s.big_lyrics_layout);
+        ui.set_set_visualizer(s.visualizer);
+        ui.set_set_visualizer_soft(s.visualizer_soft);
+        ui.set_set_island_spectrum(s.island_spectrum);
+        self.island.set_movable(s.island_movable);
+        self.push_storage();
+        self.island.global::<Spin>().set_enabled(s.spin_covers);
+        ui.global::<Spin>().set_hole(s.spin_hole);
+        self.island.global::<Spin>().set_hole(s.spin_hole);
+    }
+
+    fn push_storage(&self) {
+        let Some(ui) = self.ui() else { return };
+        let (usage, s) = (self.storage, &self.settings);
+        let (cache_limit, saved_limit) = (limit_bytes(s.cache_limit), limit_bytes(s.save_limit));
+        ui.set_cache_size(format_bytes(usage.cache).into());
+        ui.set_cache_usage(usage_text(usage.cache, cache_limit, None).into());
+        ui.set_cache_fill(fill(usage.cache, cache_limit));
+        ui.set_save_usage(usage_text(usage.saved, saved_limit, usage.free).into());
+        ui.set_save_fill(fill(usage.saved, saved_limit));
+    }
+
+    /// Measures the cache and the saved-music folder on a worker thread.
+    fn refresh_storage(&mut self) {
+        if self.storage_busy {
+            return;
+        }
+        self.storage_busy = true;
+        let folder = self.save_folder();
+        std::thread::spawn(move || {
+            let usage = StorageUsage { cache: youtube::cache_size(), saved: platform::folder_size(&folder), free: platform::free_space(&folder) };
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.storage = usage;
+                    app.storage_busy = false;
+                    app.push_storage();
+                })
+            });
+        });
+    }
+
+    fn island_placement(&self) -> island::Placement {
+        island::Placement {
+            preset: self.settings.island_position,
+            custom: self.settings.island_custom.filter(|_| self.settings.island_movable),
+        }
+    }
+
+    fn setting_bool(&mut self, key: &str, value: bool) {
+        match key {
+            "background" => {
+                self.settings.background = value;
+                self.update_tray();
+            }
+            "island" => self.settings.island = value,
+            "voice" => return self.set_voice(value),
+            "voice-duck" => {
+                self.settings.voice_duck = value;
+                if !value {
+                    self.unduck();
+                }
+            }
+            "voice-hotkey" => {
+                self.settings.voice_hotkey = value;
+                if self.settings.voice {
+                    // Restart it so the shortcut follows.
+                    self.assistant = None;
+                    self.voice_hotkey = None;
+                    self.start_voice();
+                }
+            }
+            "island-hide-idle" => self.settings.island_hide_idle = value,
+            "island-movable" => {
+                self.settings.island_movable = value;
+                // Fixed again: back to the chosen position.
+                if !value {
+                    self.settings.island_custom = None;
+                }
+                self.island.set_movable(value);
+                island::place(&self.island, self.island_placement());
+            }
+            "spin" => self.settings.spin_covers = value,
+            "spin-hole" => self.settings.spin_hole = value,
+            "windows-accent" => {
+                self.settings.windows_accent = value;
+                self.apply_accent();
+            }
+            "performance" => {
+                self.settings.performance_mode = value;
+                self.apply_accent();
+                self.update_spectrum();
+            }
+            "spectrum" => {
+                self.settings.spectrum = value;
+                self.update_spectrum();
+            }
+            "spectrum-soft" => self.settings.spectrum_soft = value,
+            "spin-big" => self.settings.spin_big = value,
+            "orbit" => {
+                self.settings.orbit = value;
+                self.update_spectrum();
+            }
+            "big-hide-controls" => self.settings.big_hide_controls = value,
+            "visualizer-soft" => {
+                self.settings.visualizer_soft = value;
+                self.update_spectrum();
+            }
+            "stats" => {
+                self.settings.stats = value;
+                if !value {
+                    // What is playing now is not recorded either.
+                    self.listening = None;
+                }
+                if self.view == View::Stats {
+                    self.refresh_stats();
+                }
+            }
+            "island-spectrum" => {
+                self.settings.island_spectrum = value;
+                self.update_spectrum();
+            }
+            "adaptive-accent" => {
+                self.settings.adaptive_accent = value;
+                self.apply_accent();
+            }
+            "auto-save" => self.settings.auto_save_youtube = value,
+            "opus" => {
+                self.settings.prefer_opus = value;
+                // Queued YouTube tracks switch format too, starting with the next one.
+                for track in &mut self.queue {
+                    if let Source::YouTube { prefer_opus, .. } = &mut track.source {
+                        *prefer_opus = value;
+                    }
+                }
+                if let Some(current) = self.index {
+                    self.preload_after(current);
+                }
+                self.render();
+            }
+            _ => return,
+        }
+        self.update_island();
+        self.push_settings();
+        self.persist_soon();
+    }
+
+    fn setting_int(&mut self, key: &str, value: i32) {
+        if key == "cache-limit" {
+            self.settings.cache_limit = value;
+            youtube::set_cache_limit(limit_bytes(value));
+            self.persist_soon();
+            self.push_settings();
+            self.refresh_storage();
+            return;
+        }
+        if key == "save-limit" {
+            self.settings.save_limit = value;
+            self.persist_soon();
+            self.push_settings();
+            return;
+        }
+        if key == "save-format" {
+            self.settings.save_format = value.clamp(0, 2);
+            self.persist_soon();
+            return;
+        }
+        if key == "voice-mic" {
+            let microphones = voice::microphones();
+            self.settings.voice_mic = if value <= 0 { String::new() } else { microphones.get(value as usize - 1).cloned().unwrap_or_default() };
+            self.persist_soon();
+            if self.settings.voice {
+                self.assistant = None;
+                self.voice_hotkey = None;
+                self.start_voice();
+            }
+            return;
+        }
+        if key == "big-layout" || key == "big-lyrics-layout" {
+            if key == "big-layout" {
+                self.settings.big_layout = value.clamp(0, 1);
+            } else {
+                self.settings.big_lyrics_layout = value.clamp(0, 1);
+            }
+            self.persist_soon();
+            self.push_settings();
+            return;
+        }
+        if key == "visualizer" {
+            self.settings.visualizer = value.clamp(0, visual::count() as i32 - 1);
+            self.persist_soon();
+            self.push_settings();
+            self.update_spectrum();
+            return;
+        }
+        if key == "island-position" {
+            self.settings.island_position = value;
+            // Choosing a position replaces wherever it was dragged to.
+            self.settings.island_custom = None;
+            island::place(&self.island, self.island_placement());
+            self.persist_soon();
+        }
+    }
+
+    fn setting_float(&mut self, key: &str, value: f32) {
+        if key == "crossfade" && value != self.settings.crossfade {
+            self.settings.crossfade = value;
+            self.engine.send(Command::Crossfade(Duration::from_secs_f32(value)));
+            self.persist_soon();
+        }
+    }
+
+    fn update_island(&self) {
+        let visible = self.settings.island && !self.mini_open && !self.big_picture && !(self.settings.island_hide_idle && self.index.is_none());
+        if visible {
+            if self.island.window().is_visible() {
+                return self.tray.set_island_on(self.settings.island);
+            }
+            let _ = self.island.show();
+            island::place(&self.island, self.island_placement());
+            // The window toolkit finishes showing the window on its next turn and rewrites the
+            // window style then; apply ours (and the position, now with the final DPI) after it.
+            Timer::single_shot(Duration::from_millis(60), || {
+                with_app(|app| {
+                    island::make_overlay(&app.island);
+                    island::place(&app.island, app.island_placement());
+                })
+            });
+        } else {
+            let _ = self.island.hide();
+        }
+        self.tray.set_island_on(self.settings.island);
+    }
+
+    /// The accent: the brand aqua, or the playing cover's most vivid colour when enabled.
+    fn apply_accent(&self) {
+        let chosen = parse_hex(&self.settings.accent_color).unwrap_or((0x2d, 0xd4, 0xbf));
+        let base = art::readable(if self.settings.windows_accent { platform::windows_accent().unwrap_or(chosen) } else { chosen });
+        let cover_colour = || {
+            let track = self.index.and_then(|i| self.queue.get(i))?;
+            let image = self.art.get(&track.art_key)?.as_ref()?;
+            let pixels = image.to_rgba8()?;
+            art::vibrant_color(pixels.as_bytes())
+        };
+        let adaptive = self.settings.adaptive_accent && !self.settings.performance_mode;
+        let target = if adaptive { cover_colour().unwrap_or(base) } else { base };
+        self.fade_accent_to(target);
+    }
+
+    /// Blends the accent to `target` over `Motion.crossfade` (700 ms) instead of switching:
+    /// a new song's colour flows in with its cover. Instant the first time and in performance mode.
+    fn fade_accent_to(&self, target: (u8, u8, u8)) {
+        if self.accent_to.get() == Some(target) {
+            return;
+        }
+        self.accent_to.set(Some(target));
+        let Some(from) = self.accent_now.get().filter(|_| !self.settings.performance_mode) else {
+            self.accent_timer.stop();
+            return self.show_accent(target, true);
+        };
+        let start = std::time::Instant::now();
+        self.accent_timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
+            with_app(|app| {
+                let t = (start.elapsed().as_secs_f32() / 0.7).min(1.0);
+                // Ease in-out: no jump at either end.
+                let eased = t * t * (3.0 - 2.0 * t);
+                let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * eased).round() as u8;
+                let colour = (mix(from.0, target.0), mix(from.1, target.1), mix(from.2, target.2));
+                app.show_accent(colour, t >= 1.0);
+                if t >= 1.0 {
+                    app.accent_timer.stop();
+                }
+            })
+        });
+    }
+
+    /// Puts an accent on screen in every window; `settled` also redraws the window and tray icons.
+    fn show_accent(&self, (r, g, b): (u8, u8, u8), settled: bool) {
+        self.accent_now.set(Some((r, g, b)));
+        let accent = slint::Color::from_rgb_u8(r, g, b);
+        let luminance = (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0;
+        let on_accent = if luminance > 0.5 {
+            slint::Color::from_rgb_u8(0x0b, 0x0b, 0x0d)
+        } else {
+            slint::Color::from_rgb_u8(0xff, 0xff, 0xff)
+        };
+        if let Some(ui) = self.ui() {
+            ui.global::<Theme>().set_accent(accent);
+            ui.global::<Theme>().set_on_accent(on_accent);
+            // Window and tray icons in the same colour, redrawn only when it changes.
+            if settled && self.brand_accent.replace(Some((r, g, b))) != Some((r, g, b)) {
+                let pixels = brand::icon((r, g, b), 64);
+                // Straight to winit: Slint only re-sends a window icon whose cache key changed,
+                // and generated images have none, so after the first change it kept the old one.
+                {
+                    use slint::winit_030::{winit, WinitWindowAccessor};
+                    let rgba = pixels.as_bytes().to_vec();
+                    let _ = ui.window().with_winit_window(|window: &winit::window::Window| {
+                        window.set_window_icon(winit::window::Icon::from_rgba(rgba, 64, 64).ok());
+                    });
+                }
+                self.tray.set_app_icon(Image::from_rgba8(pixels));
+            }
+        }
+        self.island.global::<Theme>().set_accent(accent);
+        self.island.global::<Theme>().set_on_accent(on_accent);
+        self.mini.global::<Theme>().set_accent(accent);
+        self.mini.global::<Theme>().set_on_accent(on_accent);
+    }
+
+    fn set_app_color(&mut self, rgb: (u8, u8, u8)) {
+        self.settings.accent_color = to_hex(rgb);
+        self.persist_soon();
+        self.push_settings();
+        self.apply_accent();
+    }
+
+    fn update_tray(&self) {
+        if self.settings.background {
+            let _ = self.tray.show();
+        } else {
+            let _ = self.tray.hide();
+        }
+    }
+
+    fn show_main(&mut self) {
+        if self.mini_open {
+            return self.close_mini();
+        }
+        if let Some(ui) = self.ui() {
+            let _ = ui.show();
+            ui.window().set_minimized(false);
+        }
+    }
+
+    // ---- Big Picture, spectrum, mini player -------------------------------------------------
+
+    fn set_big_picture(&mut self, on: bool) {
+        let Some(ui) = self.ui() else { return };
+        if on && self.index.is_none() {
+            return self.notify("Reproduce algo para verlo en pantalla completa".into());
+        }
+        self.big_picture = on;
+        if self.settings.last_big_picture != on {
+            self.settings.last_big_picture = on;
+            self.persist_soon();
+        }
+        ui.set_big_picture(on);
+        // In a window it is the simplified view; otherwise it takes the screen.
+        ui.window().set_fullscreen(on && !self.settings.big_windowed);
+        if on {
+            self.load_large_art();
+            self.push_up_next();
+            self.ensure_lyrics();
+        }
+        self.update_island();
+        self.update_spectrum();
+    }
+
+    /// Full-size cover and backdrop of the current track, decoded on a worker thread.
+    fn load_large_art(&mut self) {
+        let Some(track) = self.index.and_then(|i| self.queue.get(i)).cloned() else { return };
+        if self.large_art_for.as_deref() == Some(track.art_key.as_str()) {
+            // Already loaded (or on its way, and then it reaches the mini player by itself).
+            if let Some(ui) = self.ui().filter(|ui| ui.get_has_big_cover()) {
+                self.mini.set_cover(if ui.get_art_show_a() { ui.get_big_cover_a() } else { ui.get_big_cover_b() });
+            }
+            return;
+        }
+        self.large_art_for = Some(track.art_key.clone());
+        let (key, source) = (track.art_key, track.art);
+        std::thread::spawn(move || {
+            let large = art::load_large(&source);
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    // Skipped meanwhile: a newer request owns the view.
+                    if app.large_art_for.as_deref() != Some(key.as_str()) {
+                        return;
+                    }
+                    let Some(ui) = app.ui() else { return };
+                    ui.set_has_big_cover(large.is_some());
+                    ui.set_has_backdrop(large.is_some());
+                    if let Some(large) = large {
+                        let cover = Image::from_rgba8(large.cover);
+                        // The mini player is cover-sized too: the list thumbnail would look soft.
+                        app.mini.set_cover(cover.clone());
+                        app.mini.set_has_cover(true);
+                        // Into the hidden layer, then flip: Big Picture cross-fades to it.
+                        let backdrop = Image::from_rgba8(large.backdrop);
+                        if ui.get_art_show_a() {
+                            ui.set_big_cover_b(cover);
+                            ui.set_backdrop_b(backdrop);
+                        } else {
+                            ui.set_big_cover_a(cover);
+                            ui.set_backdrop_a(backdrop);
+                        }
+                        ui.set_art_show_a(!ui.get_art_show_a());
+                    }
+                })
+            });
+        });
+    }
+
+    /// Runs the audio capture only while the bars are on screen.
+    fn update_spectrum(&mut self) {
+        let on = self.settings.spectrum && !self.settings.performance_mode;
+        let in_island = on && self.settings.island_spectrum;
+        if let Some(ui) = self.ui() {
+            ui.set_show_spectrum(on && self.big_picture);
+        }
+        self.island.set_show_spectrum(in_island);
+        let kind = self.visual_kind();
+        if let Some(ui) = self.ui() {
+            ui.set_scene_on(kind != visual::NONE);
+        }
+        if kind == visual::NONE {
+            SCENE.with(|s| s.borrow_mut().frame = None);
+        }
+        let wanted = (on && self.big_picture) || kind > 0 || (in_island && self.island.get_open());
+        if !wanted {
+            if let Some(analyser) = self.analyser.take() {
+                // Closing the capture waits for its thread: not on the UI thread.
+                std::thread::spawn(move || drop(analyser));
+            }
+            self.spectrum_timer.stop();
+            self.spectrum_levels = [0.0; spectrum::BANDS];
+            self.spectrum_frame_levels();
+            return;
+        }
+        if self.analyser.is_some() || self.analyser_starting {
+            return;
+        }
+        // Opening the audio device takes a moment: on a worker, so hovering the island stays smooth.
+        self.analyser_starting = true;
+        std::thread::spawn(|| {
+            let started = spectrum::Spectrum::start();
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.analyser_starting = false;
+                    match started {
+                        Ok(analyser) => {
+                            app.analyser = Some(analyser);
+                            app.spectrum_timer.start(TimerMode::Repeated, Duration::from_millis(16), || with_app(App::spectrum_frame));
+                            // Still wanted? (the island may have closed meanwhile)
+                            app.update_spectrum();
+                        }
+                        Err(error) => {
+                            if let Some(ui) = app.ui() {
+                                ui.set_show_spectrum(false);
+                            }
+                            app.island.set_show_spectrum(false);
+                            app.notify(format!("No se pudo leer el audio para el espectro: {error}"));
+                        }
+                    }
+                })
+            });
+        });
+    }
+
+    fn spectrum_frame(&mut self) {
+        let Some(analyser) = &self.analyser else { return };
+        // Loopback hears every app: while Koda is paused, the bars rest instead of following,
+        // say, a video in the browser.
+        let snapshot = if self.playing { analyser.snapshot() } else { spectrum::Snapshot::SILENT };
+        spectrum::ease(&mut self.spectrum_levels, &snapshot.levels);
+        self.spectrum_frame_levels();
+        let pulse = self.beat.step(&self.spectrum_levels);
+        if let Some(ui) = self.ui() {
+            ui.set_viz_bass(pulse.bass);
+            ui.set_viz_energy(pulse.energy);
+            ui.set_viz_kick(pulse.kick);
+            ui.set_viz_phase(pulse.phase);
+        }
+        self.visual_frame(&snapshot, pulse);
+    }
+
+    /// The visualizer setting while Big Picture shows it (`visual::NONE` otherwise).
+    fn visual_kind(&self) -> usize {
+        if !self.big_picture || self.settings.performance_mode {
+            return visual::NONE;
+        }
+        (self.settings.visualizer.max(0) as usize).min(visual::count() - 1)
+    }
+
+    /// Prepares the next scene frame (drawn on the GPU just before the window paints).
+    fn visual_frame(&mut self, snapshot: &spectrum::Snapshot, pulse: spectrum::Pulse) {
+        let kind = self.visual_kind();
+        if kind == visual::NONE {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(self.scene_last).as_secs_f32().min(0.1);
+        self.scene_last = now;
+        let shot = self.director.step(kind, dt, pulse);
+
+        // Colours from the cover (read once per cover), eased so a new song's colours flow in.
+        let art_key = self.index.and_then(|i| self.queue.get(i)).map(|t| t.art_key.clone());
+        if art_key != self.scene_palette_for {
+            let pixels = art_key.as_ref().and_then(|k| self.art.get(k)).and_then(|i| i.as_ref()).and_then(|i| i.to_rgba8());
+            if let Some(pixels) = pixels {
+                self.scene_cover = art::palette(pixels.as_bytes());
+                self.scene_palette_for = art_key;
+            }
+        }
+        let accent = self.accent_now.get().unwrap_or((0x2d, 0xd4, 0xbf));
+        let target = scenes::palette(&self.scene_cover, accent);
+        for (colour, goal) in self.scene_palette.iter_mut().zip(target) {
+            for (c, g) in colour.iter_mut().zip(goal) {
+                *c += (g - *c) * (dt * 2.5).min(1.0);
+            }
+        }
+
+        let bands = &self.spectrum_levels;
+        let mean = |range: std::ops::Range<usize>| bands[range.clone()].iter().sum::<f32>() / range.len() as f32;
+        scenes::fill_data(&mut self.scene_data, bands, &snapshot.wave);
+        let frame = scenes::Frame {
+            scene: shot.scene,
+            previous: shot.previous.map(|(scene, _)| scene),
+            time: self.scene_clock.elapsed().as_secs_f32() % 3600.0,
+            travel: {
+                self.scene_travel = (self.scene_travel + dt * (0.5 + 0.8 * pulse.energy)) % 3600.0;
+                self.scene_travel
+            },
+            bass: pulse.bass,
+            mid: mean(8..20),
+            high: mean(24..spectrum::BANDS),
+            energy: pulse.energy,
+            kick: pulse.kick,
+            soft: self.settings.visualizer_soft,
+            colours: self.scene_palette,
+            accent: [accent.0 as f32 / 255.0, accent.1 as f32 / 255.0, accent.2 as f32 / 255.0],
+            data: self.scene_data.clone(),
+        };
+        SCENE.with(|s| s.borrow_mut().frame = Some(frame));
+        if let Some(ui) = self.ui() {
+            ui.set_scene_fading(shot.previous.is_some());
+            ui.set_scene_mix(shot.previous.map_or(1.0, |(_, mix)| mix));
+            ui.window().request_redraw();
+        }
+    }
+
+    fn spectrum_frame_levels(&mut self) {
+        // Mirrored: lows in the middle, highs at both edges.
+        let bands = spectrum::BANDS;
+        for row in 0..2 * bands {
+            let band = if row < bands { bands - 1 - row } else { row - bands };
+            let level = (self.spectrum_levels[band] * 100.0).round() / 100.0;
+            if self.spectrum_model.row_data(row) != Some(level) {
+                self.spectrum_model.set_row_data(row, level);
+            }
+        }
+    }
+
+    /// The next tracks in play order (up to 30, scrollable), for Big Picture.
+    fn push_up_next(&self) {
+        let Some(ui) = self.ui() else { return };
+        let position = self.index.and_then(|current| self.order.iter().position(|&i| i == current));
+        let rows: Vec<Entry> = position
+            .map(|p| (p + 1..(p + 31).min(self.order.len())).filter_map(|row| self.queue_entries.row_data(row)).collect())
+            .unwrap_or_default();
+        ui.set_up_next(ModelRc::new(VecModel::from(rows)));
+    }
+
+    fn play_up_next(&mut self, offset: usize) {
+        let position = self.index.and_then(|current| self.order.iter().position(|&i| i == current));
+        if let Some(&next) = position.and_then(|p| self.order.get(p + 1 + offset)) {
+            self.play_index(next);
+        }
+    }
+
+    fn open_mini(&mut self) {
+        if self.mini_open {
+            return;
+        }
+        if self.big_picture {
+            self.set_big_picture(false);
+        }
+        self.mini_open = true;
+        self.load_large_art();
+        self.mini.set_side(self.settings.mini_side);
+        let _ = self.mini.show();
+        mini::place(&self.mini, self.settings.mini_position);
+        // Again once the window has its final DPI (see island placement).
+        Timer::single_shot(Duration::from_millis(60), || {
+            with_app(|app| {
+                if app.mini_open {
+                    mini::place(&app.mini, app.settings.mini_position);
+                }
+            })
+        });
+        if let Some(ui) = self.ui() {
+            let _ = ui.hide();
+        }
+        self.update_island();
+    }
+
+    fn close_mini(&mut self) {
+        if !self.mini_open {
+            return;
+        }
+        self.mini_open = false;
+        let _ = self.mini.hide();
+        if let Some(ui) = self.ui() {
+            let _ = ui.show();
+            ui.window().set_minimized(false);
+        }
+        self.update_island();
+    }
+
+    // ---- Windows media controls ------------------------------------------------------------
+
+    fn update_system_media(&mut self) {
+        let Some(track) = self.index.and_then(|i| self.queue.get(i)).cloned() else { return };
+        let cover = match &track.art {
+            ArtSource::Url(url) if !url.is_empty() => Some(url.clone()),
+            _ => art::cached_file(&track.art_key).map(|path| format!("file://{}", path.display())),
+        };
+        self.system_media_position = self.position;
+        let (playing, position) = (self.playing, self.position);
+        if let Some(media) = &mut self.system_media {
+            media.now_playing(&track.title, &track.artist, &track.album, cover.as_deref(), track.duration);
+            media.playback(playing, position);
+        }
+    }
+
+    fn register_system_media(&mut self, attempts: u32) {
+        let Some(ui) = self.ui() else { return };
+        match system_media::SystemMedia::new(ui.window(), |action| {
+            let _ = slint::invoke_from_event_loop(move || with_app(|app| app.media_action(action)));
+        }) {
+            Ok(media) => {
+                trace!("smtc registered");
+                self.system_media = Some(media);
+                self.update_system_media();
+            }
+            Err(error) if attempts > 1 => {
+                trace!("smtc not yet: {error}");
+                Timer::single_shot(Duration::from_millis(500), move || with_app(|app| app.register_system_media(attempts - 1)));
+            }
+            Err(error) => trace!("smtc failed: {error}"),
+        }
+    }
+
+    fn media_action(&mut self, action: system_media::Action) {
+        use system_media::Action;
+        // A key press can arrive twice (hotkey and system media controls): act once.
+        let now = std::time::Instant::now();
+        let key = format!("{action:?}");
+        if self.last_media_action.as_ref().is_some_and(|(last, at)| *last == key && now.duration_since(*at).as_millis() < 300) {
+            return;
+        }
+        self.last_media_action = Some((key, now));
+        match action {
+            Action::Toggle => self.toggle_play(),
+            Action::Play if !self.playing => self.toggle_play(),
+            Action::Pause | Action::Stop if self.playing => self.engine.send(Command::Pause),
+            Action::Play | Action::Pause | Action::Stop => {}
+            Action::Next => self.next(),
+            Action::Previous => self.previous(),
+            Action::SeekTo(seconds) => self.engine.send(Command::Seek(seconds)),
+            Action::SeekBy(seconds) => {
+                let target = (self.position + seconds).clamp(0.0, self.duration.max(0.0));
+                self.engine.send(Command::Seek(target));
+            }
+            Action::Raise => self.show_main(),
+        }
+    }
+
+    // ---- navigation ------------------------------------------------------------------------
+
+    fn go(&mut self, view: View) {
+        if view != self.view {
+            self.shelf_tab = 0;
+            self.remember_scroll();
+        }
+        // Opening a page again retries it if it failed before.
+        if let Some(key) = view.online_key() {
+            self.online_failed.remove(&key);
+        }
+        if view.is_detail() || view.has_back() {
+            if !(self.view.is_detail() || self.view.has_back()) || self.view != view {
+                self.history.push(self.view.clone());
+            }
+        } else {
+            self.history.clear();
+            // Back to YouTube from an artist or list keeps the search that led there.
+            if view.page() != self.view.page() && !(view == View::YouTube && self.view.is_online()) {
+                self.search.clear();
+            }
+        }
+        let changed = self.view != view;
+        self.view = view;
+        self.render();
+        if changed {
+            self.restore_scroll();
+        }
+    }
+
+    fn back(&mut self) {
+        if let Some(previous) = self.history.pop() {
+            self.remember_scroll();
+            self.view = previous;
+            self.shelf_tab = 0;
+            self.render();
+            self.restore_scroll();
+        } else if self.view == View::Folders {
+            let parent = self.dir.as_ref().and_then(|d| d.parent().map(Path::to_path_buf));
+            self.open_dir(parent);
+        } else if self.view.is_detail() {
+            self.go(View::Songs);
+        }
+    }
+
+    fn open_dir(&mut self, dir: Option<PathBuf>) {
+        self.remember_scroll();
+        match library::list(dir.as_deref()) {
+            Ok(items) => {
+                self.dir = dir;
+                self.dir_items = items;
+                self.settings.last_dir = self.dir.clone();
+                self.persist_soon();
+                self.scan_folder_tags();
+            }
+            Err(error) => {
+                self.notify(format!("No se puede abrir: {error}"));
+                return;
+            }
+        }
+        self.history.clear();
+        self.view = View::Folders;
+        self.render();
+        self.restore_scroll();
+    }
+
+    fn group_list(&self, view: &View) -> Vec<index::Group> {
+        match view {
+            View::Albums | View::Album(_) => index::albums(&self.songs),
+            View::Artists | View::Artist(_) => index::artists(&self.songs),
+            _ => index::genres(&self.songs),
+        }
+    }
+
+    fn library_map(&self) -> HashMap<PathBuf, &Song> {
+        self.songs.iter().map(|s| (s.path.clone(), s)).collect()
+    }
+
+    /// The tracks a library view (album, artist, genre, playlist) contains, in play order.
+    fn tracks_of(&self, view: &View) -> Vec<Track> {
+        match view {
+            View::Album(key) | View::Artist(key) | View::Genre(key) => self
+                .group_list(view)
+                .into_iter()
+                .find(|g| &g.key == key)
+                .map(|g| g.songs.iter().map(|&i| Track::from_song(&self.songs[i])).collect())
+                .unwrap_or_default(),
+            View::Playlist(id) => {
+                let library = self.library_map();
+                self.playlists
+                    .iter()
+                    .find(|p| p.id == *id)
+                    .map(|p| p.items.iter().map(|i| Track::from_item(i, self.settings.prefer_opus, &library)).collect())
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Rebuilds the visible list or grid for the current view.
+    fn render(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        let (sort_key, sort_desc) = (self.settings.sort_key, self.settings.sort_desc);
+        self.tracks.clear();
+        self.rows.clear();
+        self.card_views.clear();
+        let mut cards: Vec<(Card, Option<String>)> = Vec::new();
+        let (mut title, mut subtitle, mut status) = (String::new(), String::new(), String::new());
+        let (mut empty_title, mut empty_hint) = ("Nada por aquí".to_string(), String::new());
+        let mut shelves: Vec<(String, Vec<online::Card>)> = Vec::new();
+        let mut header: Option<(String, ArtSource)> = None;
+        let mut list_title = String::new();
+        let library_empty = self.songs.is_empty();
+        if library_empty {
+            empty_title = if self.scanning { "Leyendo tu música".into() } else { "Tu biblioteca está vacía".into() };
+            empty_hint = "Añade una carpeta con música y se organizará sola por álbum, artista y género.".into();
+        }
+
+        match self.view.clone() {
+            View::Songs => {
+                title = "Canciones".into();
+                let needle = self.search.to_lowercase();
+                self.tracks = self.songs.iter().filter(|s| s.matches(&needle)).map(Track::from_song).collect();
+                sort_tracks(&mut self.tracks, sort_key, sort_desc);
+                status = count(self.tracks.len(), "canción", "canciones");
+            }
+            View::Albums | View::Artists | View::Genres => {
+                if self.view == View::Artists && self.search.is_empty() {
+                    shelves.push(("Tus artistas".into(), self.followed_cards()));
+                }
+                let needle = self.search.to_lowercase();
+                let round = self.view == View::Artists;
+                for group in self.group_list(&self.view).into_iter().filter(|g| {
+                    needle.is_empty() || g.title.to_lowercase().contains(&needle) || g.subtitle.to_lowercase().contains(&needle)
+                }) {
+                    let song = &self.songs[group.cover];
+                    let key = song.album_key();
+                    let art = self.art_for(&key, &ArtSource::Song(song.path.clone()));
+                    cards.push((
+                        Card { title: group.title.into(), subtitle: group.subtitle.into(), has_cover: art.is_some(), cover: art.unwrap_or_default(), round, kind: SharedString::new(), on: false },
+                        Some(key),
+                    ));
+                    self.card_views.push(match self.view {
+                        View::Albums => View::Album(group.key),
+                        View::Artists => View::Artist(group.key),
+                        _ => View::Genre(group.key),
+                    });
+                }
+                title = match self.view {
+                    View::Albums => "Álbumes",
+                    View::Artists => "Artistas",
+                    _ => "Géneros",
+                }
+                .into();
+                status = count(cards.len(), "elemento", "elementos");
+            }
+            View::Album(ref key) | View::Artist(ref key) | View::Genre(ref key) => {
+                if let Some(group) = self.group_list(&self.view).into_iter().find(|g| &g.key == key) {
+                    title = group.title;
+                    subtitle = group.subtitle;
+                }
+                self.tracks = self.tracks_of(&self.view);
+                if self.view.sortable() && sort_key != 0 {
+                    sort_tracks(&mut self.tracks, sort_key, sort_desc);
+                }
+                if let View::Album(_) = self.view {
+                    let minutes = self.tracks.iter().map(|t| t.duration).sum::<f64>() / 60.0;
+                    subtitle = format!("{subtitle}  ·  {}  ·  {} min", count(self.tracks.len(), "canción", "canciones"), minutes.round());
+                }
+            }
+            View::Playlist(id) => {
+                self.tracks = self.tracks_of(&self.view);
+                title = self.playlists.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
+                let minutes = self.tracks.iter().map(|t| t.duration).sum::<f64>() / 60.0;
+                subtitle = format!("{}  ·  {} min", count(self.tracks.len(), "canción", "canciones"), minutes.round());
+                empty_title = "Esta lista está vacía".into();
+                empty_hint = "Haz clic derecho en cualquier canción, local o de YouTube, y elige Añadir a lista.".into();
+            }
+            View::Folders => {
+                title = match &self.dir {
+                    Some(dir) => dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string()),
+                    None => "Unidades".into(),
+                };
+                let items = self.dir_items.clone();
+                for item in items.iter().filter(|i| i.is_dir) {
+                    self.rows.push(Row::Dir(item.path.clone()));
+                }
+                for item in items.iter().filter(|i| !i.is_dir) {
+                    let song = self.folder_meta.get(&item.path).cloned().unwrap_or_else(|| Song { path: item.path.clone(), ..Default::default() });
+                    self.tracks.push(Track::from_song(&song));
+                }
+                if sort_key == 0 && !sort_desc {
+                    // Default folder order is the file order (natural sort), like VLC.
+                } else {
+                    sort_tracks(&mut self.tracks, sort_key, sort_desc);
+                }
+                let songs = self.tracks.len();
+                let folders = self.rows.len();
+                self.rows.extend((0..songs).map(Row::Track));
+                status = match (folders, songs) {
+                    (0, 0) => String::new(),
+                    (f, 0) => count(f, "carpeta", "carpetas"),
+                    (0, s) => count(s, "canción", "canciones"),
+                    (f, s) => format!("{}, {}", count(f, "carpeta", "carpetas"), count(s, "canción", "canciones")),
+                };
+                empty_title = "Esta carpeta no tiene música".into();
+                empty_hint = "Sube un nivel con la flecha o usa Abrir carpeta.".into();
+            }
+            View::YouTube => {
+                title = if self.search.is_empty() { "Buscar".into() } else { format!("«{}»", self.search) };
+                let results = self.yt_results.clone();
+                self.tracks = results.iter().map(|t| self.yt_track(t)).collect();
+                empty_title = "Busca en YouTube Music".into();
+                empty_hint = "Escribe una canción o artista y pulsa Enter. Se reproduce con VLC, sin anuncios.".into();
+                if !self.tracks.is_empty() {
+                    status = count(self.tracks.len(), "resultado", "resultados");
+                    list_title = "Canciones".into();
+                }
+                shelves = vec![("Artistas".into(), self.yt_artists.clone()), ("Playlists".into(), self.yt_playlists.clone())];
+            }
+            View::OnlineArtist(ref id) => match self.artist_pages.get(id).cloned() {
+                Some(page) => {
+                    title = page.name.clone();
+                    subtitle = page.subscribers.map(online::followers).unwrap_or_else(|| "Artista".into());
+                    self.tracks = page.tracks.iter().map(|t| self.yt_track(t)).collect();
+                    list_title = "Canciones populares".into();
+                    header = page.image.clone().map(|url| (format!("u:{url}"), ArtSource::Url(url)));
+                    shelves = vec![
+                        ("Álbumes y sencillos".into(), page.albums.clone()),
+                        ("Playlists".into(), page.playlists.clone()),
+                        ("Fans también escuchan".into(), page.similar.clone()),
+                    ];
+                    // Playlists of the genre this artist has in the user's library.
+                    if let Some(genre) = self.genre_of(&page.name) {
+                        match self.genre_shelves.get(&genre) {
+                            Some(cards) => shelves.push((format!("Más {genre}"), cards.clone())),
+                            None => self.fetch_genre(genre),
+                        }
+                    }
+                    empty_title = "Sin canciones populares".into();
+                }
+                None => self.online_placeholder(&mut empty_title, &mut empty_hint),
+            },
+            View::OnlineList(ref target) => match self.online_lists.get(target).cloned() {
+                Some(list) => {
+                    title = list.name.clone();
+                    subtitle = list.subtitle.clone();
+                    self.tracks = list.tracks.iter().map(|t| self.yt_track(t)).collect();
+                    header = list.thumbnail.clone().map(|url| (format!("u:{url}"), ArtSource::Url(url)));
+                    status = count(self.tracks.len(), "canción", "canciones");
+                    empty_title = "Esta lista está vacía".into();
+                }
+                None => self.online_placeholder(&mut empty_title, &mut empty_hint),
+            },
+            View::Settings => {
+                title = "Ajustes".into();
+                self.push_settings();
+                self.refresh_storage();
+            }
+            View::Stats => {
+                title = "Estadísticas".into();
+                self.refresh_stats();
+            }
+            View::Home => {
+                title = self.greeting().into();
+                self.render_home();
+            }
+            View::Mood(ref id, ref name) => {
+                title = name.clone();
+                self.render_mood(id.clone());
+            }
+        }
+        if self.rows.is_empty() {
+            self.rows = (0..self.tracks.len()).map(Row::Track).collect();
+        }
+
+        // Rows
+        let playing = self.index.and_then(|i| self.queue.get(i)).cloned();
+        let show_album = !matches!(self.view, View::Album(_));
+        let mut entries = Vec::with_capacity(self.rows.len());
+        let mut row_art = Vec::with_capacity(self.rows.len());
+        let rows = std::mem::take(&mut self.rows);
+        for row in &rows {
+            match row {
+                Row::Dir(path) => {
+                    let name = self.dir_items.iter().find(|i| &i.path == path).map(|i| i.name.clone()).unwrap_or_default();
+                    entries.push(Entry { name: name.into(), is_dir: true, ..Default::default() });
+                    row_art.push(None);
+                }
+                Row::Track(i) => {
+                    let track = self.tracks[*i].clone();
+                    let art = self.art_for(&track.art_key, &track.art);
+                    let is_playing = playing.as_ref().is_some_and(|p| p.same(&track));
+                    let mut entry = track.entry(is_playing, art, show_album);
+                    entry.favorite = self.is_favorite(&track);
+                    entry.stats = self.stats_line(&track).into();
+                    entries.push(entry);
+                    row_art.push(Some(track.art_key.clone()));
+                }
+            }
+        }
+        self.rows = rows;
+        self.entries.set_vec(entries);
+        self.row_art = row_art;
+        self.card_art = cards.iter().map(|(_, k)| k.clone()).collect();
+        self.cards.set_vec(cards.into_iter().map(|(c, _)| c).collect::<Vec<_>>());
+
+        let detail = self.view.is_detail();
+        ui.set_page(self.view.page().into());
+        ui.set_detail(detail);
+        ui.set_grid_mode(matches!(self.view, View::Albums | View::Artists | View::Genres));
+        ui.set_view_title(title.into());
+        ui.set_view_subtitle(subtitle.into());
+        ui.set_status(if self.scanning && !library_empty { format!("{status}  ·  actualizando biblioteca") } else { status }.into());
+        ui.set_empty_title(empty_title.into());
+        ui.set_empty_hint(empty_hint.into());
+        let loading = self.view.online_key().is_some_and(|k| self.online_pending.contains(&k));
+        ui.set_busy((self.yt_busy && self.view == View::YouTube) || loading);
+        ui.set_list_title(list_title.into());
+        ui.set_following(self.following_index().is_some());
+        self.shelves = shelves.into_iter().filter(|(_, cards)| !cards.is_empty()).collect();
+        self.push_shelf();
+        ui.set_searchable(!detail && !matches!(self.view, View::Folders | View::Settings | View::Stats | View::Mood(..)));
+        ui.set_can_back(self.view.has_back());
+        ui.set_sortable(self.view.sortable());
+        ui.set_search_hint(if matches!(self.view, View::YouTube | View::Home) { "Canciones, artistas o álbumes" } else { "Buscar en tu biblioteca" }.into());
+        ui.set_search_text(self.search.as_str().into());
+        ui.set_action_label(match self.view {
+            View::Folders => "Abrir carpeta",
+            View::YouTube | View::Settings | View::Stats | View::Home | View::Mood(..) => "",
+            _ if detail => "",
+            _ => "Añadir carpeta",
+        }
+        .into());
+        ui.set_current_playlist(match self.view {
+            View::Playlist(id) => self.playlists.iter().position(|p| p.id == id).map_or(-1, |i| i as i32),
+            _ => -1,
+        });
+        if detail {
+            let (key, art) = match header {
+                Some((key, source)) => {
+                    let art = self.art_for(&key, &source);
+                    (Some(key), art)
+                }
+                None => match self.tracks.first().cloned() {
+                    Some(t) => (Some(t.art_key.clone()), self.art_for(&t.art_key, &t.art)),
+                    None => (None, None),
+                },
+            };
+            self.header_key = key;
+            ui.set_has_header_cover(art.is_some());
+            ui.set_header_cover(art.unwrap_or_default());
+            ui.set_header_round(matches!(self.view, View::Artist(_) | View::OnlineArtist(_)));
+        }
+    }
+
+    fn sort_changed(&mut self, key: i32, descending: bool) {
+        self.settings.sort_key = key;
+        self.settings.sort_desc = descending;
+        self.persist_soon();
+        self.push_settings();
+        self.render();
+    }
+
+    fn action(&mut self) {
+        match self.view {
+            View::Folders => {
+                if let Some(dir) = rfd::FileDialog::new().set_title("Abrir carpeta de música").pick_folder() {
+                    self.open_dir(Some(dir));
+                }
+            }
+            View::YouTube | View::Settings | View::Stats | View::Home => {}
+            _ => self.add_library_folder(),
+        }
+    }
+
+    fn add_library_folder(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new().set_title("Añadir carpeta a la biblioteca").pick_folder() {
+            if !self.settings.library_roots.contains(&dir) {
+                self.settings.library_roots.push(dir);
+                self.persist_soon();
+            }
+            self.push_settings();
+            self.rescan();
+        }
+    }
+
+    fn search(&mut self, text: String) {
+        // Inicio's search box: YouTube Music (and back to Inicio with the arrow).
+        if self.view == View::Home {
+            if text.trim().is_empty() {
+                return;
+            }
+            self.go(View::YouTube);
+        }
+        self.search = text.trim().to_string();
+        if self.view != View::YouTube {
+            self.render();
+            return;
+        }
+        if self.search.is_empty() {
+            return;
+        }
+        self.yt_busy = true;
+        self.yt_results.clear();
+        self.yt_artists.clear();
+        self.yt_playlists.clear();
+        self.shelf_tab = 0;
+        self.render();
+        online::search(self.search.clone(), |result| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.yt_busy = false;
+                    match result {
+                        Ok(found) => {
+                            app.yt_results = found.tracks;
+                            app.yt_artists = found.artists;
+                            app.yt_playlists = found.playlists;
+                        }
+                        Err(error) => app.notify(format!("YouTube: {error}")),
+                    }
+                    if app.view == View::YouTube {
+                        app.render();
+                    }
+                })
+            });
+        });
+    }
+
+    // ---- library scanning ------------------------------------------------------------------
+
+    fn rescan(&mut self) {
+        if self.scanning {
+            return;
+        }
+        self.scanning = true;
+        self.render();
+        let roots = self.settings.library_roots.clone();
+        let known = self.songs.clone();
+        std::thread::spawn(move || {
+            let songs = index::scan(&roots, &known);
+            index::save_cache(&songs);
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.songs = songs;
+                    app.scanning = false;
+                    app.rebuild_fingerprints();
+                    if !matches!(app.view, View::Folders | View::YouTube | View::Settings | View::Stats) {
+                        app.render();
+                    }
+                })
+            });
+        });
+    }
+
+    fn scan_folder_tags(&mut self) {
+        let pending: Vec<PathBuf> = self
+            .dir_items
+            .iter()
+            .filter(|i| !i.is_dir && !self.folder_meta.contains_key(&i.path))
+            .map(|i| i.path.clone())
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let wanted: HashSet<&PathBuf> = pending.iter().collect();
+        let known: HashMap<PathBuf, Song> =
+            self.songs.iter().filter(|s| wanted.contains(&s.path)).map(|s| (s.path.clone(), s.clone())).collect();
+        self.folder_meta.extend(known);
+        let pending: Vec<PathBuf> = pending.into_iter().filter(|p| !self.folder_meta.contains_key(p)).collect();
+        std::thread::spawn(move || {
+            for chunk in pending.chunks(32) {
+                let batch: Vec<Song> = chunk.iter().map(|p| Song::read(p)).collect();
+                let sent = slint::invoke_from_event_loop(move || {
+                    with_app(|app| {
+                        app.folder_meta.extend(batch.into_iter().map(|s| (s.path.clone(), s)));
+                        if app.view == View::Folders {
+                            app.render();
+                        }
+                    })
+                });
+                if sent.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    // ---- playlists -------------------------------------------------------------------------
+
+    fn save_playlists(&self) {
+        playlists::save(&self.playlists);
+        if let Some(ui) = self.ui() {
+            ui.set_playlist_names(strings(self.playlists.iter().map(|p| p.name.clone())));
+        }
+    }
+
+    fn new_playlist(&mut self, items: Vec<Item>) -> usize {
+        let playlist = Playlist { id: playlists::next_id(&self.playlists), name: playlists::next_name(&self.playlists), items };
+        self.playlists.push(playlist);
+        self.save_playlists();
+        self.playlists.len() - 1
+    }
+
+    fn add_to_playlist(&mut self, tracks: Vec<Track>, playlist: i32) {
+        if tracks.is_empty() {
+            return;
+        }
+        let items: Vec<Item> = tracks.iter().map(Track::to_item).collect();
+        let index = match usize::try_from(playlist).ok().filter(|&i| i < self.playlists.len()) {
+            Some(index) => {
+                let list = &mut self.playlists[index];
+                for item in items {
+                    if !list.items.contains(&item) {
+                        list.items.push(item);
+                    }
+                }
+                self.save_playlists();
+                index
+            }
+            None => self.new_playlist(items),
+        };
+        let name = self.playlists[index].name.clone();
+        self.notify(format!("{} en «{name}»", count(tracks.len(), "canción añadida", "canciones añadidas")));
+        if self.view == View::Playlist(self.playlists[index].id) {
+            self.render();
+        }
+    }
+
+    fn open_playlist(&mut self, index: usize) {
+        if let Some(id) = self.playlists.get(index).map(|p| p.id) {
+            self.history.clear();
+            self.view = View::Playlist(id);
+            self.search.clear();
+            self.render();
+        }
+    }
+
+    fn rename_playlist(&mut self, name: String) {
+        let View::Playlist(id) = self.view else { return };
+        if id == playlists::FAVORITES {
+            return;
+        }
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(list) = self.playlists.iter_mut().find(|p| p.id == id) {
+            list.name = name;
+        }
+        // Not a full render: that would reset the field the user is typing in.
+        self.save_playlists();
+    }
+
+    fn delete_playlist(&mut self) {
+        let View::Playlist(id) = self.view else { return };
+        if id == playlists::FAVORITES {
+            return;
+        }
+        let name = self.playlists.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
+        self.playlists.retain(|p| p.id != id);
+        self.save_playlists();
+        self.notify(format!("Lista «{name}» eliminada"));
+        self.go(View::Songs);
+    }
+
+    // ---- favourites ------------------------------------------------------------------------
+
+    /// One key per song whatever its form: a YouTube song and its saved copy are the same.
+    fn song_key(&self, source: &Source) -> String {
+        match source {
+            Source::YouTube { id, .. } => format!("y:{id}"),
+            Source::File(path) => match self.yt_ids.get(path).or_else(|| self.downloads.iter().find(|(_, p)| *p == path).map(|(id, _)| id)) {
+                Some(id) => format!("y:{id}"),
+                None => format!("f:{}", path.display().to_string().to_lowercase()),
+            },
+        }
+    }
+
+    fn item_key(&self, item: &Item) -> String {
+        match item {
+            Item::YouTube { id, .. } => format!("y:{id}"),
+            Item::Local { path, .. } => self.song_key(&Source::File(path.clone())),
+        }
+    }
+
+    fn refresh_favorites(&mut self) {
+        let keys: HashSet<String> = self.playlists.first().map(|p| p.items.iter().map(|i| self.item_key(i)).collect()).unwrap_or_default();
+        self.favorite_keys = keys;
+    }
+
+    fn is_favorite(&self, track: &Track) -> bool {
+        self.favorite_keys.contains(&self.song_key(&track.source))
+    }
+
+    /// Hearts or un-hearts a song; the newest favourite goes first in Mis favoritos.
+    fn toggle_favorite(&mut self, track: &Track) {
+        let key = self.song_key(&track.source);
+        let liked = !self.favorite_keys.contains(&key);
+        let item = track.to_item();
+        let keys: Vec<String> = self.playlists[0].items.iter().map(|i| self.item_key(i)).collect();
+        let favorites = &mut self.playlists[0];
+        if liked {
+            favorites.items.insert(0, item);
+        } else {
+            let mut index = 0;
+            favorites.items.retain(|_| {
+                let keep = keys[index] != key;
+                index += 1;
+                keep
+            });
+        }
+        self.save_playlists();
+        self.refresh_favorites();
+        self.notify(if liked { format!("«{}» en Mis favoritos", track.title) } else { format!("«{}» quitada de Mis favoritos", track.title) });
+        if self.view == View::Playlist(playlists::FAVORITES) {
+            self.render();
+        } else {
+            // Just the hearts: no full re-render.
+            for row in 0..self.entries.row_count() {
+                let Some(Row::Track(i)) = self.rows.get(row) else { continue };
+                let Some(mut entry) = self.entries.row_data(row) else { continue };
+                let favorite = self.is_favorite(&self.tracks[*i]);
+                if entry.favorite != favorite {
+                    entry.favorite = favorite;
+                    self.entries.set_row_data(row, entry);
+                }
+            }
+        }
+        self.push_now_favorite();
+    }
+
+    fn push_now_favorite(&self) {
+        let Some(ui) = self.ui() else { return };
+        let track = self.index.and_then(|i| self.queue.get(i));
+        ui.set_has_now(track.is_some());
+        ui.set_now_favorite(track.is_some_and(|t| self.is_favorite(t)));
+    }
+
+    // ---- context menus ---------------------------------------------------------------------
+
+    fn row_track(&self, row: usize) -> Option<Track> {
+        match self.rows.get(row)? {
+            Row::Track(i) => self.tracks.get(*i).cloned(),
+            Row::Dir(_) => None,
+        }
+    }
+
+    fn row_action(&mut self, row: usize, action: &str) {
+        let Some(track) = self.row_track(row) else { return };
+        self.track_action(track, action);
+    }
+
+    /// What a song's menu does (a list row or a song card on Inicio).
+    fn track_action(&mut self, track: Track, action: &str) {
+        match action {
+            "mix" => self.song_mix(&track),
+            "trash" | "delete" => {
+                if let Source::File(path) = &track.source {
+                    self.remove_file(path.clone(), action == "trash");
+                }
+            }
+            "play-next" => self.insert_next(vec![track]),
+            "enqueue" => self.append(vec![track]),
+            "go-album" => {
+                if let Some(key) = track.album_view {
+                    self.go(View::Album(key));
+                }
+            }
+            "go-artist" => {
+                if let Some(key) = track.artist_view {
+                    self.go(View::Artist(key));
+                } else if let Some(id) = track.artist_id {
+                    self.go(View::OnlineArtist(id));
+                } else if let Some(name) = track.artist.split(", ").next().filter(|n| !n.is_empty()) {
+                    self.open_artist_named(name.to_string());
+                }
+            }
+            "open-folder" => {
+                if let Source::File(path) = &track.source {
+                    platform::reveal_in_explorer(path);
+                }
+            }
+            "copy" => {
+                let text = match &track.source {
+                    Source::File(path) if track.downloaded => match self.yt_ids.get(path) {
+                        Some(id) => format!("https://music.youtube.com/watch?v={id}"),
+                        None => path.display().to_string(),
+                    },
+                    Source::File(path) => path.display().to_string(),
+                    Source::YouTube { id, .. } => format!("https://music.youtube.com/watch?v={id}"),
+                };
+                match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+                    Ok(()) => self.notify("Copiado al portapapeles".into()),
+                    Err(error) => self.notify(format!("No se pudo copiar: {error}")),
+                }
+            }
+            "download" => self.download(track),
+            "favorite" => self.toggle_favorite(&track),
+            "remove" => {
+                if let View::Playlist(id) = self.view {
+                    let item = track.to_item();
+                    if let Some(list) = self.playlists.iter_mut().find(|p| p.id == id) {
+                        if let Some(pos) = list.items.iter().position(|i| *i == item) {
+                            list.items.remove(pos);
+                        }
+                    }
+                    self.save_playlists();
+                    self.render();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- Inicio ------------------------------------------------------------------------------
+
+    /// Reads what Inicio needs from the history (recent songs, most heard artists) in the
+    /// background, at most every half minute.
+    fn refresh_home_data(&mut self) {
+        if self.home_stamp.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            return;
+        }
+        self.home_stamp = Some(std::time::Instant::now());
+        let offset = self.utc_offset;
+        std::thread::spawn(move || {
+            let listens = stats::load();
+            let mut seen = HashSet::new();
+            let recent: Vec<Item> = listens.iter().rev().filter(|l| seen.insert(l.k.clone())).take(12).map(|l| l.item.clone()).collect();
+            let summary = stats::summarize(&listens, 30, stats::now(), offset, index::split_artists);
+            let top: Vec<String> = summary.artists.into_iter().take(4).map(|a| a.title).collect();
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    let library = app.library_map();
+                    let prefer_opus = app.settings.prefer_opus;
+                    let tracks = recent.iter().map(|item| Track::from_item(item, prefer_opus, &library)).collect();
+                    drop(library);
+                    app.home_recent = tracks;
+                    app.home_top_artists = top;
+                    if app.view == View::Home {
+                        app.render();
+                    }
+                })
+            });
+        });
+    }
+
+    /// The artists recommendations start from: followed ones, then the most heard this month.
+    /// Their order turns daily, so Inicio is not the same every day.
+    fn home_seeds(&mut self) -> Vec<(String, String)> {
+        let mut seeds: Vec<(String, String)> = self.followed.iter().filter_map(|f| f.channel.clone().map(|c| (f.name.clone(), c))).collect();
+        for name in self.home_top_artists.clone() {
+            let key = normalize(&name);
+            if seeds.iter().any(|(n, _)| normalize(n) == key) {
+                continue;
+            }
+            match self.artist_channels.get(&key) {
+                Some(channel) if !channel.is_empty() => seeds.push((name, channel.clone())),
+                Some(_) => {} // looked up before: not on YouTube Music
+                None => self.find_channel(name),
+            }
+        }
+        if !seeds.is_empty() {
+            let day = ((stats::now() as i64 + self.utc_offset) / 86_400) as usize;
+            let turn = day % seeds.len();
+            seeds.rotate_left(turn);
+        }
+        seeds.truncate(4);
+        seeds
+    }
+
+    /// Looks an artist name up on YouTube Music once (remembered on disk, misses too).
+    fn find_channel(&mut self, name: String) {
+        if !self.online_pending.insert(format!("channel:{name}")) {
+            return;
+        }
+        online::find_artist(name.clone(), move |result| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.online_pending.remove(&format!("channel:{name}"));
+                    let Ok(found) = result else { return };
+                    app.artist_channels.insert(normalize(&name), found.map(|(id, _)| id).unwrap_or_default());
+                    follow::save_channels(&app.artist_channels);
+                    if app.view == View::Home {
+                        app.render();
+                    }
+                })
+            });
+        });
+    }
+
+    /// An artist page needed by Inicio (from the disk cache when fresh).
+    fn fetch_artist_page(&mut self, id: &str) {
+        let key = format!("artist:{id}");
+        if self.online_failed.contains(&key) || !self.online_pending.insert(key.clone()) {
+            return;
+        }
+        let id = id.to_string();
+        online::artist(id.clone(), move |result| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.online_pending.remove(&key);
+                    match result {
+                        Ok(page) => {
+                            app.artist_pages.insert(id, page);
+                        }
+                        Err(_) => {
+                            app.online_failed.insert(key);
+                        }
+                    }
+                    if app.view == View::Home {
+                        app.render();
+                    }
+                })
+            });
+        });
+    }
+
+    /// Builds Inicio's rows: featured mixes, recently played, followed artists, "Porque te gusta
+    /// …" rows, discoveries and favourites.
+    fn render_home(&mut self) {
+        self.refresh_home_data();
+        // (title, subtitle, cards, style, "Mostrar todo" target)
+        let mut rows: Vec<(String, String, Vec<(online::Card, HomeTarget)>, i32, Option<View>)> = Vec::new();
+        let song_card = |t: &Track| online::Card {
+            title: t.title.clone(),
+            subtitle: t.artist.clone(),
+            thumbnail: None,
+            target: Target::Album(String::new()),
+        };
+
+        let seeds = self.home_seeds();
+        let followed_keys: HashSet<String> = self.followed.iter().map(|f| normalize(&f.name)).collect();
+        let mut mixes: Vec<(online::Card, HomeTarget)> = Vec::new();
+        let mut because: Vec<(String, Vec<(online::Card, HomeTarget)>)> = Vec::new();
+        let mut shared: HashMap<String, (online::Card, Vec<String>)> = HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        for (name, channel) in &seeds {
+            let Some(page) = self.artist_pages.get(channel).cloned() else {
+                self.fetch_artist_page(channel);
+                continue;
+            };
+            if let Some(radio) = page.radio_id.clone() {
+                let with: Vec<&str> = page.similar.iter().take(3).map(|a| a.title.as_str()).collect();
+                mixes.push((
+                    online::Card {
+                        title: format!("Mix de {}", page.name),
+                        subtitle: if with.is_empty() { "Sus canciones y otras parecidas".into() } else { format!("Con {}", with.join(", ")) },
+                        thumbnail: page.image.clone().or_else(|| page.tracks.first().and_then(|t| t.thumbnail.clone())),
+                        target: Target::Radio(radio.clone(), page.name.clone()),
+                    },
+                    HomeTarget::Card(Target::Radio(radio, page.name.clone())),
+                ));
+            }
+            let mut cards = Vec::new();
+            for artist in page.similar.iter().filter(|a| !followed_keys.contains(&normalize(&a.title))) {
+                if let Target::Artist(id) = &artist.target {
+                    let entry = shared.entry(id.clone()).or_insert_with(|| {
+                        order.push(id.clone());
+                        (artist.clone(), Vec::new())
+                    });
+                    entry.1.push(name.clone());
+                }
+                if cards.len() < 12 {
+                    cards.push((artist.clone(), HomeTarget::Card(artist.target.clone())));
+                }
+            }
+            if !cards.is_empty() {
+                because.push((name.clone(), cards));
+            }
+        }
+
+        self.home_online.clear();
+        self.ensure_explore();
+        // Quick picks: the first mix's songs, as YouTube Music opens its home.
+        let quick = mixes.first().map(|(card, _)| card.target.clone());
+        if !mixes.is_empty() {
+            rows.push(("Para ti".into(), String::new(), mixes, 2, None));
+        }
+        if let Some(target) = quick {
+            match self.online_lists.get(&target).cloned() {
+                Some(list) => {
+                    let tracks: Vec<Track> = list.tracks.iter().take(18).map(|t| self.yt_track(t)).collect();
+                    if !tracks.is_empty() {
+                        let n = self.home_online.len();
+                        let cards = tracks.iter().enumerate().map(|(i, t)| (song_card(t), HomeTarget::Online(n, i))).collect();
+                        self.home_online.push(tracks);
+                        rows.push(("Selección rápida".into(), "Canciones para empezar, a tu gusto".into(), cards, 1, None));
+                    }
+                }
+                None => self.fetch_home_list(target),
+            }
+        }
+        if !self.home_recent.is_empty() {
+            let cards = self.home_recent.iter().enumerate().map(|(i, t)| (song_card(t), HomeTarget::Recent(i))).collect();
+            rows.push(("Escuchado hace poco".into(), String::new(), cards, 1, Some(View::Stats)));
+        }
+        let followed = self.followed_cards();
+        if !followed.is_empty() {
+            let cards = followed.into_iter().map(|c| (c.clone(), HomeTarget::Card(c.target))).collect();
+            rows.push(("Tus artistas".into(), String::new(), cards, 0, Some(View::Artists)));
+        }
+        let explore = self.explore.clone().unwrap_or_default();
+        let online_songs = |app: &mut App, title: &str, subtitle: &str, list: &[youtube::YtTrack], rows: &mut Vec<HomeRow>| {
+            let tracks: Vec<Track> = list.iter().map(|t| app.yt_track(t)).collect();
+            if tracks.is_empty() {
+                return;
+            }
+            let n = app.home_online.len();
+            let cards = tracks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let card = online::Card { title: t.title.clone(), subtitle: t.artist.clone(), thumbnail: None, target: Target::Album(String::new()) };
+                    (card, HomeTarget::Online(n, i))
+                })
+                .collect();
+            app.home_online.push(tracks);
+            rows.push((title.into(), subtitle.into(), cards, 1, None));
+        };
+        online_songs(self, "Lo más escuchado", "Las canciones del momento en YouTube Music", &explore.top, &mut rows);
+        let discover: Vec<(online::Card, HomeTarget)> = order
+            .iter()
+            .filter_map(|id| shared.get(id))
+            .filter(|(_, by)| by.len() >= 2)
+            .map(|(card, by)| {
+                let mut card = card.clone();
+                card.subtitle = format!("Por {}", by.join(" y "));
+                (card.clone(), HomeTarget::Card(card.target))
+            })
+            .take(12)
+            .collect();
+        if !discover.is_empty() {
+            rows.push(("Descubre".into(), "Artistas a los que te llevan varios de tus favoritos".into(), discover, 0, None));
+        }
+        for (name, cards) in because {
+            rows.push((format!("Porque te gusta {name}"), "Artistas parecidos".into(), cards, 0, None));
+        }
+        if !explore.new_albums.is_empty() {
+            let cards = explore.new_albums.iter().map(|c| (c.clone(), HomeTarget::Card(c.target.clone()))).collect();
+            rows.push(("Lanzamientos".into(), "Álbumes y sencillos nuevos".into(), cards, 0, None));
+        }
+        online_songs(self, "En tendencia", "Lo que más está creciendo", &explore.trending, &mut rows);
+        if !explore.artists.is_empty() {
+            let cards = explore.artists.iter().map(|c| (c.clone(), HomeTarget::Card(c.target.clone()))).collect();
+            rows.push(("Artistas en tendencia".into(), String::new(), cards, 0, None));
+        }
+        let favorites = self.tracks_of(&View::Playlist(playlists::FAVORITES));
+        if !favorites.is_empty() {
+            let cards = favorites.iter().take(12).enumerate().map(|(i, t)| (song_card(t), HomeTarget::Favorite(i))).collect();
+            rows.push(("Mis favoritos".into(), String::new(), cards, 1, Some(View::Playlist(playlists::FAVORITES))));
+        }
+        self.home_favorites = favorites;
+
+        let hint = if rows.len() <= 1 && self.followed.is_empty() {
+            "Sigue artistas (botón Seguir en su página) o escucha un rato: aquí aparecerán tus recientes, mixes y artistas que te pueden gustar."
+        } else {
+            ""
+        };
+        self.show_home_rows(rows, hint);
+        // The mood chips on top and the genre tiles at the bottom.
+        if let Some(ui) = self.ui() {
+            let chip = |m: &online::Mood| MoodChip {
+                name: m.name.as_str().into(),
+                color: slint::Color::from_argb_encoded(m.color | 0xFF00_0000),
+            };
+            ui.set_home_moods(ModelRc::new(VecModel::from(explore.moods.iter().map(chip).collect::<Vec<_>>())));
+            ui.set_home_genres(ModelRc::new(VecModel::from(explore.genres.iter().map(chip).collect::<Vec<_>>())));
+        }
+    }
+
+    /// Shelves of cards to the screen (Inicio, a mood's page): covers come from the cache (or
+    /// arrive later).
+    fn show_home_rows(&mut self, rows: Vec<HomeRow>, hint: &str) {
+        let mut shelves = Vec::with_capacity(rows.len());
+        self.home_models.clear();
+        self.home_targets.clear();
+        self.home_cards.clear();
+        self.home_more.clear();
+        self.home_art.clear();
+        for (s, (title, subtitle, cards, style, more)) in rows.into_iter().enumerate() {
+            let mut models = Vec::with_capacity(cards.len());
+            let mut targets = Vec::with_capacity(cards.len());
+            let mut infos = Vec::with_capacity(cards.len());
+            for (i, (card, target)) in cards.into_iter().enumerate() {
+                let song = match &target {
+                    HomeTarget::Recent(n) => self.home_recent.get(*n).cloned(),
+                    HomeTarget::Favorite(n) => self.home_favorites.get(*n).cloned(),
+                    HomeTarget::Online(list, n) => self.home_online.get(*list).and_then(|l| l.get(*n)).cloned(),
+                    HomeTarget::Card(_) => None,
+                };
+                // Featured cards use the artist's wide picture, at a wide size.
+                let (key, source) = match (&song, &card.thumbnail) {
+                    (Some(t), _) => (Some(t.art_key.clone()), Some(t.art.clone())),
+                    (None, Some(url)) if style == 2 => (Some(format!("w:{url}")), Some(ArtSource::Url(url.clone()))),
+                    (None, Some(url)) => (Some(format!("u:{url}")), Some(ArtSource::Url(url.clone()))),
+                    _ => (None, None),
+                };
+                let art = match (&key, &source) {
+                    (Some(key), Some(source)) => self.art_for(key, source),
+                    _ => None,
+                };
+                if let (None, Some(key)) = (&art, key) {
+                    self.home_art.push((s, i, key));
+                }
+                let (kind, on) = match (&song, &card.target) {
+                    (Some(t), _) => ("song", self.is_favorite(t)),
+                    (None, Target::Artist(id)) => ("artist", self.is_followed(&card.title, id)),
+                    _ => ("list", false),
+                };
+                models.push(Card {
+                    title: card.title.as_str().into(),
+                    subtitle: card.subtitle.as_str().into(),
+                    has_cover: art.is_some(),
+                    cover: art.unwrap_or_default(),
+                    round: kind == "artist",
+                    kind: kind.into(),
+                    on,
+                });
+                targets.push(target);
+                infos.push(card);
+            }
+            let model = Rc::new(VecModel::from(models));
+            shelves.push(HomeShelf {
+                title: title.into(),
+                subtitle: subtitle.into(),
+                cards: ModelRc::from(model.clone()),
+                style,
+                more: more.is_some(),
+            });
+            self.home_models.push(model);
+            self.home_targets.push(targets);
+            self.home_cards.push(infos);
+            self.home_more.push(more);
+        }
+        let Some(ui) = self.ui() else { return };
+        ui.set_home_hint(hint.into());
+        ui.set_home_shelves(ModelRc::new(VecModel::from(shelves)));
+    }
+
+    /// Moods, genres, new releases and charts: from the disk at once, then fresh when stale.
+    fn ensure_explore(&mut self) {
+        if self.explore.is_none() {
+            if let Some((explore, fresh)) = online::cached_explore() {
+                self.explore = Some(explore);
+                if fresh {
+                    return;
+                }
+            }
+        } else if self.explore.as_ref().is_some_and(|e| stats::now().saturating_sub(e.fetched) < 12 * 3600) {
+            return;
+        }
+        if self.explore_loading {
+            return;
+        }
+        self.explore_loading = true;
+        online::explore(|result| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.explore_loading = false;
+                    if let Ok(explore) = result {
+                        app.explore = Some(explore);
+                        if app.view == View::Home {
+                            app.render();
+                        }
+                    }
+                })
+            });
+        });
+    }
+
+    /// A YouTube Music list the home page shows as songs, fetched once.
+    fn fetch_home_list(&mut self, target: Target) {
+        let key = format!("home:{target:?}");
+        if self.online_failed.contains(&key) || !self.online_pending.insert(key.clone()) {
+            return;
+        }
+        online::list(target.clone(), move |result| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.online_pending.remove(&key);
+                    match result {
+                        Ok(list) => {
+                            app.online_lists.insert(target, list);
+                            if app.view == View::Home {
+                                app.render();
+                            }
+                        }
+                        Err(_) => {
+                            app.online_failed.insert(key);
+                        }
+                    }
+                })
+            });
+        });
+    }
+
+    /// A mood's or genre's page: its sections of playlists, as shelves.
+    fn render_mood(&mut self, id: String) {
+        self.home_online.clear();
+        if let Some(ui) = self.ui() {
+            ui.set_home_moods(ModelRc::default());
+            ui.set_home_genres(ModelRc::default());
+        }
+        match self.mood_pages.get(&id).cloned() {
+            Some(page) => {
+                let rows: Vec<HomeRow> = page
+                    .sections
+                    .into_iter()
+                    .map(|(name, cards)| (name, String::new(), cards.into_iter().map(|c| (c.clone(), HomeTarget::Card(c.target))).collect(), 0, None))
+                    .collect();
+                self.show_home_rows(rows, "");
+            }
+            None => {
+                self.show_home_rows(Vec::new(), "");
+                let key = format!("mood:{id}");
+                if self.online_failed.contains(&key) || !self.online_pending.insert(key.clone()) {
+                    return;
+                }
+                online::mood(id.clone(), move |result| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_app(|app| {
+                            app.online_pending.remove(&key);
+                            match result {
+                                Ok(page) => {
+                                    app.mood_pages.insert(id.clone(), page);
+                                }
+                                Err(error) => {
+                                    app.online_failed.insert(key);
+                                    app.notify(format!("YouTube: {error}"));
+                                }
+                            }
+                            if matches!(&app.view, View::Mood(current, _) if *current == id) {
+                                app.render();
+                            }
+                        })
+                    });
+                });
+            }
+        }
+    }
+
+    /// A mood chip (or genre tile) of Inicio.
+    fn open_mood(&mut self, index: usize, genre: bool) {
+        let Some(explore) = &self.explore else { return };
+        let list = if genre { &explore.genres } else { &explore.moods };
+        if let Some(mood) = list.get(index).cloned() {
+            self.go(View::Mood(mood.id, mood.name));
+        }
+    }
+
+    fn home_action(&mut self, shelf: usize, card: usize, action: &str) {
+        let Some(target) = self.home_targets.get(shelf).and_then(|row| row.get(card)).cloned() else { return };
+        match target {
+            // "Reproducir" on a song plays it with the rest of its row, like a click.
+            HomeTarget::Recent(_) | HomeTarget::Favorite(_) | HomeTarget::Online(..) if action == "play" => self.home_activate(shelf, card),
+            HomeTarget::Online(list, i) => {
+                if let Some(track) = self.home_online.get(list).and_then(|l| l.get(i)).cloned() {
+                    self.track_action(track, action);
+                }
+            }
+            HomeTarget::Recent(i) => {
+                if let Some(track) = self.home_recent.get(i).cloned() {
+                    self.track_action(track, action);
+                }
+            }
+            HomeTarget::Favorite(i) => {
+                if let Some(track) = self.home_favorites.get(i).cloned() {
+                    self.track_action(track, action);
+                }
+            }
+            HomeTarget::Card(target) => {
+                let info = self.home_cards.get(shelf).and_then(|row| row.get(card)).cloned();
+                self.card_target_action(target, info, action);
+            }
+        }
+    }
+
+    fn home_more(&mut self, shelf: usize) {
+        if let Some(Some(view)) = self.home_more.get(shelf).cloned() {
+            self.go(view);
+        }
+    }
+
+    // ---- actions on online cards ------------------------------------------------------------
+
+    fn shelf_action(&mut self, index: usize, action: &str) {
+        let Some(card) = self.shelf_cards.get(index).cloned() else { return };
+        self.card_target_action(card.target.clone(), Some(card), action);
+    }
+
+    /// What a card's menu or play button does.
+    fn card_target_action(&mut self, target: Target, card: Option<online::Card>, action: &str) {
+        match (action, &target) {
+            ("open", Target::Artist(id)) => match id.strip_prefix(LOCAL_ARTIST) {
+                Some(key) => self.go(View::Artist(key.to_string())),
+                None => self.go(View::OnlineArtist(id.clone())),
+            },
+            ("open", _) => self.go(View::OnlineList(target)),
+            ("follow", Target::Artist(id)) => {
+                let Some(card) = card else { return };
+                let channel = (!id.starts_with(LOCAL_ARTIST)).then(|| id.clone());
+                self.set_follow(card.title, channel, card.thumbnail);
+                self.render();
+            }
+            ("mix", Target::Artist(id)) => {
+                if let Some(key) = id.strip_prefix(LOCAL_ARTIST) {
+                    let name = card.map(|c| c.title).unwrap_or_else(|| key.to_string());
+                    return self.artist_mix_by_name(name);
+                }
+                self.artist_mix(id.clone());
+            }
+            ("copy", _) => {
+                let link = match &target {
+                    Target::Artist(id) => format!("https://music.youtube.com/channel/{id}"),
+                    Target::Playlist(id) | Target::Radio(id, _) => format!("https://music.youtube.com/playlist?list={id}"),
+                    Target::Album(id) => format!("https://music.youtube.com/browse/{id}"),
+                    Target::SongRadio(id, _) => format!("https://music.youtube.com/watch?v={id}&list=RDAMVM{id}"),
+                };
+                match arboard::Clipboard::new().and_then(|mut c| c.set_text(link)) {
+                    Ok(()) => self.notify("Enlace copiado".into()),
+                    Err(error) => self.notify(format!("No se pudo copiar: {error}")),
+                }
+            }
+            (_, Target::Artist(_)) => {}
+            _ => self.with_list(target, action.to_string()),
+        }
+    }
+
+    /// Plays an artist's Mix (their page first, if it was not seen yet).
+    fn artist_mix(&mut self, channel: String) {
+        if let Some(page) = self.artist_pages.get(&channel) {
+            match page.radio_id.clone() {
+                Some(radio) => {
+                    let name = page.name.clone();
+                    self.with_list(Target::Radio(radio, name), "play".into());
+                }
+                None => self.notify("Este artista no tiene Mix".into()),
+            }
+            return;
+        }
+        online::artist(channel.clone(), move |result| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| match result {
+                    Ok(page) => {
+                        app.artist_pages.insert(channel.clone(), page);
+                        app.artist_mix(channel);
+                    }
+                    Err(error) => app.notify(format!("YouTube: {error}")),
+                })
+            });
+        });
+    }
+
+    fn artist_mix_by_name(&mut self, name: String) {
+        online::find_artist(name.clone(), move |result| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| match result {
+                    Ok(Some((id, _))) => app.artist_mix(id),
+                    Ok(None) => app.notify(format!("No encontré a {name} en YouTube Music")),
+                    Err(error) => app.notify(format!("YouTube: {error}")),
+                })
+            });
+        });
+    }
+
+    /// Does `action` (play, shuffle, play-next, enqueue, save) with an online list's songs,
+    /// fetching the list first when needed.
+    fn with_list(&mut self, target: Target, action: String) {
+        if let Some(list) = self.online_lists.get(&target).cloned() {
+            let tracks: Vec<Track> = list.tracks.iter().map(|t| self.yt_track(t)).collect();
+            match action.as_str() {
+                "play" => {
+                    self.play_list(tracks, 0, false);
+                    self.notify(format!("Reproduciendo «{}»", list.name));
+                }
+                "shuffle" => self.play_list(tracks, 0, true),
+                "play-next" => self.insert_next(tracks),
+                "enqueue" => self.append(tracks),
+                "save" => self.save_online_list(&target),
+                _ => {}
+            }
+            return;
+        }
+        self.notify("Cargando de YouTube Music…".into());
+        online::list(target.clone(), move |result| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| match result {
+                    Ok(list) => {
+                        app.online_lists.insert(target.clone(), list);
+                        app.with_list(target, action);
+                    }
+                    Err(error) => app.notify(format!("YouTube: {error}")),
+                })
+            });
+        });
+    }
+
+    /// A mix built from one song (YouTube Music's "Comenzar mix"). A song only on disk is
+    /// looked up on YouTube first.
+    fn song_mix(&mut self, track: &Track) {
+        let id = match &track.source {
+            Source::YouTube { id, .. } => Some(id.clone()),
+            Source::File(path) => self.yt_ids.get(path).cloned(),
+        };
+        let title = track.title.clone();
+        if let Some(id) = id {
+            return self.with_list(Target::SongRadio(id, title), "play".into());
+        }
+        self.notify(format!("Buscando «{title}» en YouTube Music…"));
+        online::search(format!("{} {}", track.artist, track.title), move |result| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| match result.map(|found| found.tracks.into_iter().next()) {
+                    Ok(Some(first)) => app.with_list(Target::SongRadio(first.id, title), "play".into()),
+                    Ok(None) => app.notify(format!("No encontré «{title}» en YouTube Music")),
+                    Err(error) => app.notify(format!("YouTube: {error}")),
+                })
+            });
+        });
+    }
+
+    fn home_activate(&mut self, shelf: usize, card: usize) {
+        let Some(target) = self.home_targets.get(shelf).and_then(|row| row.get(card)).cloned() else { return };
+        match target {
+            HomeTarget::Recent(i) => {
+                let tracks = self.home_recent.clone();
+                self.play_list(tracks, i, false);
+            }
+            HomeTarget::Favorite(i) => {
+                let tracks = self.home_favorites.clone();
+                self.play_list(tracks, i, false);
+            }
+            HomeTarget::Card(Target::Artist(id)) => match id.strip_prefix(LOCAL_ARTIST) {
+                Some(key) => self.go(View::Artist(key.to_string())),
+                None => self.go(View::OnlineArtist(id)),
+            },
+            HomeTarget::Card(target) => self.go(View::OnlineList(target)),
+            HomeTarget::Online(list, i) => {
+                if let Some(tracks) = self.home_online.get(list).cloned() {
+                    self.play_list(tracks, i, false);
+                }
+            }
+        }
+    }
+
+    /// "Buenos días" / "Buenas tardes" / "Buenas noches", by the local clock.
+    fn greeting(&self) -> &'static str {
+        let hour = ((stats::now() as i64 + self.utc_offset).rem_euclid(86_400)) / 3600;
+        match hour {
+            5..=11 => "Buenos días",
+            12..=18 => "Buenas tardes",
+            _ => "Buenas noches",
+        }
+    }
+
+    // ---- listening statistics --------------------------------------------------------------
+
+    /// A track started sounding: the previous listen is recorded and this one begins.
+    fn begin_listen(&mut self, id: TrackId, duration: f64) {
+        self.end_listen(false);
+        if !self.settings.stats {
+            return;
+        }
+        let Some(track) = self.ids.get(&id).and_then(|&i| self.queue.get(i)).cloned() else { return };
+        self.listening = Some(Listening {
+            id,
+            key: self.song_key(&track.source),
+            duration: if duration > 0.0 { duration } else { track.duration },
+            track,
+            started: stats::now(),
+            heard: 0.0,
+            last: 0.0,
+        });
+    }
+
+    fn listen_progress(&mut self, id: TrackId, position: f64, duration: f64) {
+        let Some(listen) = self.listening.as_mut().filter(|l| l.id == id) else { return };
+        // Normal playback moves a fraction of a second per tick; a seek jumps and counts nothing.
+        let step = position - listen.last;
+        if step > 0.0 && step <= 2.0 {
+            listen.heard += step;
+        }
+        listen.last = position;
+        if duration > 0.0 {
+            listen.duration = duration;
+        }
+    }
+
+    /// Records the current listen (a second or more), counted as a play after 30 s or half.
+    fn end_listen(&mut self, wait: bool) {
+        let Some(listen) = self.listening.take() else { return };
+        if listen.heard < 1.0 {
+            return;
+        }
+        let needed = if listen.duration > 0.0 { stats::COUNT_AFTER.min(listen.duration * 0.5) } else { stats::COUNT_AFTER };
+        let genre = match &listen.track.source {
+            Source::File(path) => self.songs.iter().find(|s| &s.path == path).map(|s| s.genre.clone()).unwrap_or_default(),
+            Source::YouTube { .. } => String::new(),
+        };
+        let record = stats::Listen {
+            t: listen.started,
+            k: listen.key.clone(),
+            title: listen.track.title.clone(),
+            artist: listen.track.artist.clone(),
+            genre,
+            secs: listen.heard as f32,
+            counted: listen.heard >= needed,
+            item: listen.track.to_item(),
+        };
+        self.song_stats.entry(listen.key).or_default().add(&record);
+        self.home_stamp = None;
+        stats::record(record, wait);
+    }
+
+    /// "12 veces · 41 min · ayer" for a row's menu.
+    fn stats_line(&self, track: &Track) -> String {
+        if self.song_stats.is_empty() {
+            return String::new();
+        }
+        self.song_stats.get(&self.song_key(&track.source)).map(|s| s.line(stats::now(), self.utc_offset)).unwrap_or_default()
+    }
+
+    /// Recomputes the statistics view in the background (the whole history is read each time:
+    /// a year of heavy listening is about a megabyte).
+    fn refresh_stats(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        ui.set_stats_period(self.stats_period as i32);
+        if !self.settings.stats {
+            return;
+        }
+        ui.set_stats_loading(true);
+        let days = stats::PERIODS[self.stats_period].1;
+        let offset = self.utc_offset;
+        std::thread::spawn(move || {
+            let summary = stats::summarize(&stats::load(), days, stats::now(), offset, index::split_artists);
+            let _ = slint::invoke_from_event_loop(move || with_app(|app| app.show_stats(summary)));
+        });
+    }
+
+    fn show_stats(&mut self, summary: stats::Summary) {
+        let Some(ui) = self.ui() else { return };
+        ui.set_stats_loading(false);
+        ui.set_stats_tiles(strings([
+            stats::duration(summary.secs).replace("menos de 1 min", "0 min"),
+            summary.plays.to_string(),
+            summary.songs.to_string(),
+            summary.streak.to_string(),
+        ]));
+        let library = self.library_map();
+        let prefer_opus = self.settings.prefer_opus;
+        let tracks: Vec<Option<Track>> = summary
+            .tracks
+            .iter()
+            .chain(&summary.artists)
+            .map(|top| top.item.as_ref().map(|item| Track::from_item(item, prefer_opus, &library)))
+            .collect();
+        drop(library);
+        let value = |top: &stats::Top| {
+            let times = match top.plays {
+                1 => "1 vez".to_string(),
+                n => format!("{n} veces"),
+            };
+            format!("{times} · {}", stats::duration(top.secs))
+        };
+        let share = |top: &stats::Top, first: Option<&stats::Top>| match first {
+            Some(first) if first.plays > 0 => top.plays as f32 / first.plays as f32,
+            Some(first) if first.secs > 0.0 => (top.secs / first.secs) as f32,
+            _ => 0.0,
+        };
+        self.stats_art.clear();
+        self.stats_tracks.clear();
+        let mut songs = Vec::new();
+        for (row, top) in summary.tracks.iter().enumerate() {
+            let track = tracks[row].clone();
+            let art = track.as_ref().and_then(|t| self.art_for(&t.art_key, &t.art));
+            if let (None, Some(t)) = (&art, &track) {
+                self.stats_art.push((0, row, t.art_key.clone()));
+            }
+            songs.push(StatRow {
+                title: top.title.as_str().into(),
+                subtitle: top.subtitle.as_str().into(),
+                value: value(top).into(),
+                has_cover: art.is_some(),
+                cover: art.unwrap_or_default(),
+                share: share(top, summary.tracks.first()),
+                round: false,
+            });
+            if let Some(track) = track {
+                self.stats_tracks.push(track);
+            }
+        }
+        let mut artists = Vec::new();
+        for (row, top) in summary.artists.iter().enumerate() {
+            let track = tracks[summary.tracks.len() + row].clone();
+            let art = track.as_ref().and_then(|t| self.art_for(&t.art_key, &t.art));
+            if let (None, Some(t)) = (&art, &track) {
+                self.stats_art.push((1, row, t.art_key.clone()));
+            }
+            artists.push(StatRow {
+                title: top.title.as_str().into(),
+                subtitle: top.subtitle.as_str().into(),
+                value: value(top).into(),
+                has_cover: art.is_some(),
+                cover: art.unwrap_or_default(),
+                share: share(top, summary.artists.first()),
+                round: true,
+            });
+        }
+        self.stats_artist_names = summary.artists.iter().map(|a| a.title.clone()).collect();
+        let genres: Vec<StatRow> = summary
+            .genres
+            .iter()
+            .map(|top| StatRow {
+                title: top.title.as_str().into(),
+                subtitle: SharedString::new(),
+                value: value(top).into(),
+                cover: Image::default(),
+                has_cover: false,
+                share: share(top, summary.genres.first()),
+                round: false,
+            })
+            .collect();
+        self.stats_songs.set_vec(songs);
+        self.stats_artists.set_vec(artists);
+        ui.set_stats_genres(ModelRc::new(VecModel::from(genres)));
+    }
+
+    /// An artist from the statistics: their library page, or YouTube Music when not in it.
+    fn open_stats_artist(&mut self, row: usize) {
+        let Some(name) = self.stats_artist_names.get(row).cloned() else { return };
+        let key = normalize(&name);
+        if self.group_list(&View::Artists).iter().any(|g| g.key == key) {
+            self.go(View::Artist(key));
+        } else {
+            self.open_artist_named(name);
+        }
+    }
+
+    // ---- files from Explorer ----------------------------------------------------------------------
+
+    /// What a later launch of Koda sent (see platform::first_instance): files to open, or "show".
+    fn instance_message(&mut self, message: String) {
+        let mut lines = message.lines();
+        let kind = lines.next().unwrap_or("show").to_string();
+        let paths: Vec<PathBuf> = lines.map(PathBuf::from).filter(|p| p.exists()).collect();
+        if !self.big_picture {
+            self.show_main();
+        }
+        if let Some(ui) = self.ui() {
+            platform::bring_to_front(ui.window());
+        }
+        if !paths.is_empty() {
+            self.open_paths(paths, kind == "enqueue");
+        }
+    }
+
+    /// Files (or folders) from Explorer: a double click, "Abrir con", "Añadir a la cola de Koda" or
+    /// dropped on the window. With several selected, Explorer starts Koda once per file, so they
+    /// gather for a moment into one list.
+    fn open_paths(&mut self, paths: Vec<PathBuf>, enqueue: bool) {
+        let mut files = Vec::new();
+        for path in paths {
+            if path.is_dir() {
+                let mut inside: Vec<PathBuf> = walkdir::WalkDir::new(&path).into_iter().flatten().map(|e| e.into_path()).filter(|p| library::is_audio(p)).collect();
+                inside.sort();
+                files.extend(inside);
+            } else if library::is_audio(&path) {
+                files.push(path);
+            }
+        }
+        if files.is_empty() {
+            return self.notify("No es un archivo de audio".into());
+        }
+        if self.pending_open.is_empty() {
+            self.pending_enqueue = enqueue;
+        }
+        self.pending_open.extend(files);
+        self.open_timer.start(TimerMode::SingleShot, Duration::from_millis(450), || with_app(|app| app.flush_open()));
+    }
+
+    fn flush_open(&mut self) {
+        let paths = std::mem::take(&mut self.pending_open);
+        if paths.is_empty() {
+            return;
+        }
+        let known = self.library_map();
+        let tracks: Vec<Track> = paths.iter().map(|p| Track::from_path(p, &known)).collect();
+        drop(known);
+        let count = tracks.len();
+        if self.pending_enqueue && self.index.is_some() {
+            self.append(tracks);
+            return self.notify(if count == 1 { "Añadida a la cola".into() } else { format!("{count} canciones añadidas a la cola") });
+        }
+        // Like VLC: the list is just what was opened.
+        self.play_list(tracks, 0, false);
+        // In the mode Koda was left in: Big Picture (in its window or full screen), or the
+        // normal window with the queue showing.
+        if self.settings.last_big_picture {
+            Timer::single_shot(Duration::from_millis(500), || with_app(|app| app.set_big_picture(true)));
+        } else if let Some(ui) = self.ui() {
+            if !ui.get_queue_open() {
+                ui.set_queue_open(true);
+            }
+        }
+    }
+
+    // ---- voice assistant -----------------------------------------------------------------------
+
+    fn set_voice(&mut self, on: bool) {
+        self.settings.voice = on;
+        self.persist_soon();
+        if on {
+            self.start_voice();
+        } else {
+            self.assistant = None;
+            self.voice_hotkey = None;
+            self.unduck();
+            self.voice_feedback(0, String::new());
+            if let Some(ui) = self.ui() {
+                ui.set_voice_status(SharedString::new());
+                ui.set_voice_progress(-1.0);
+            }
+        }
+        self.push_settings();
+    }
+
+    fn start_voice(&mut self) {
+        let microphones = voice::microphones();
+        let microphone = if self.settings.voice_mic.is_empty() || !microphones.contains(&self.settings.voice_mic) { String::new() } else { self.settings.voice_mic.clone() };
+        if let Some(ui) = self.ui() {
+            let mut names = vec!["Predeterminado de Windows".to_string()];
+            names.extend(microphones.iter().cloned());
+            let index = microphones.iter().position(|m| *m == microphone).map_or(0, |i| i + 1);
+            ui.set_voice_mics(strings(names));
+            ui.set_set_voice_mic(index as i32);
+            ui.set_voice_status("Preparando…".into());
+        }
+        let assistant = voice::Assistant::start(microphone, |event| {
+            let _ = slint::invoke_from_event_loop(move || with_app(|app| app.voice_event(event)));
+        });
+        assistant.set_vocabulary(self.voice_vocabulary());
+        self.assistant = Some(assistant);
+        self.voice_hotkey = if self.settings.voice_hotkey {
+            platform::Hotkey::register(|| {
+                let _ = slint::invoke_from_event_loop(|| {
+                    with_app(|app| {
+                        if let Some(assistant) = &app.assistant {
+                            assistant.listen_now();
+                        }
+                    })
+                });
+            })
+        } else {
+            None
+        };
+    }
+
+    /// Artist names Whisper should expect, the ones listened to most first (plays weigh more
+    /// than songs owned; followed artists count too): it spells them right then.
+    fn voice_vocabulary(&self) -> String {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for song in &self.songs {
+            let plays = self.song_stats.get(&self.song_key(&Source::File(song.path.clone()))).map_or(0, |s| s.plays as usize);
+            for artist in song.artist.split([',', '&']) {
+                let artist = artist.trim();
+                if !artist.is_empty() {
+                    *counts.entry(artist).or_default() += 1 + 3 * plays;
+                }
+            }
+        }
+        for followed in &self.followed {
+            *counts.entry(followed.name.as_str()).or_default() += 50;
+        }
+        let mut list: Vec<(&str, usize)> = counts.into_iter().collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        list.into_iter().take(40).map(|(name, _)| name).collect::<Vec<_>>().join(", ")
+    }
+
+    fn voice_event(&mut self, event: voice::Event) {
+        if self.assistant.is_none() {
+            return;
+        }
+        let Some(ui) = self.ui() else { return };
+        match event {
+            voice::Event::Status(text) => ui.set_voice_status(text.into()),
+            voice::Event::Progress(progress) => ui.set_voice_progress(progress.unwrap_or(-1.0)),
+            voice::Event::Ready => {
+                let hint = if self.settings.voice_hotkey { " (o pulsa Ctrl+Alt+K)" } else { "" };
+                ui.set_voice_status(format!("Listo: di «Oye Koda» y lo que quieras{hint}.").into());
+                ui.set_voice_size(format_size(voice::size_on_disk()).into());
+            }
+            voice::Event::Failed(error) => {
+                ui.set_voice_status(error.into());
+                ui.set_voice_progress(-1.0);
+                self.unduck();
+                self.voice_feedback(0, String::new());
+                // Turned off and on again (or a restart) tries again.
+                self.assistant = None;
+                self.voice_hotkey = None;
+            }
+            voice::Event::Listening => {
+                self.duck();
+                self.voice_feedback(1, "Te escucho…".into());
+            }
+            voice::Event::Thinking => self.voice_feedback(2, "Un momento…".into()),
+            voice::Event::Heard(text, intent) => {
+                self.unduck();
+                // Heard in conversation (no "Koda" in what was said, and no sense either): quietly
+                // nothing, rather than "No entendí" in the middle of a chat.
+                if matches!(intent, voice::Intent::Unknown(_)) && !voice::intent::calls_koda(&text) {
+                    voice::debug_log("ignorado: no llamaba a Koda");
+                    return self.voice_feedback(0, String::new());
+                }
+                voice::debug_log(&format!("orden: {intent:?}"));
+                self.voice_last = Some(Instant::now());
+                let reply = self.voice_do(intent, &text);
+                voice::debug_log(&format!("respuesta: {reply}"));
+                self.voice_feedback(3, reply);
+            }
+            voice::Event::Missed => {
+                self.unduck();
+                self.voice_feedback(3, "No te escuché".into());
+            }
+        }
+    }
+
+    /// The capsule in the window and in the island: 0 hidden, 1 listening, 2 thinking, 3 answer.
+    fn voice_feedback(&mut self, state: i32, text: String) {
+        self.voice_seq += 1;
+        if let Some(ui) = self.ui() {
+            ui.set_voice_state(state);
+            ui.set_voice_text(text.as_str().into());
+        }
+        self.island.set_voice_state(state);
+        self.island.set_voice_text(text.into());
+        if state == 3 {
+            let seq = self.voice_seq;
+            Timer::single_shot(Duration::from_millis(2800), move || {
+                with_app(|app| {
+                    if app.voice_seq == seq {
+                        app.voice_feedback(0, String::new());
+                    }
+                })
+            });
+        }
+    }
+
+    fn output_volume(&self, volume: f32) -> f32 {
+        if std::env::var_os("ZUNO_MUTE").is_some() {
+            0.0
+        } else {
+            volume / 100.0
+        }
+    }
+
+    /// The music goes down while the assistant listens (Ajustes), and back up after: a smooth
+    /// fade both ways (down in 0.4 s to 35 %, up a little slower), never a jump.
+    fn duck(&mut self) {
+        if !self.settings.voice_duck || self.voice_ducked {
+            return;
+        }
+        self.voice_ducked = true;
+        self.fade_music(0.35, 400);
+    }
+
+    fn unduck(&mut self) {
+        if self.voice_ducked {
+            self.voice_ducked = false;
+            self.fade_music(1.0, 800);
+        }
+    }
+
+    fn fade_music(&mut self, target: f32, millis: u64) {
+        self.duck_fade = Some((self.duck_level, target, Instant::now(), Duration::from_millis(millis)));
+        if !self.duck_timer.running() {
+            self.duck_timer.start(TimerMode::Repeated, Duration::from_millis(16), || with_app(|app| app.fade_step()));
+        }
+    }
+
+    fn fade_step(&mut self) {
+        let Some((from, to, started, length)) = self.duck_fade else {
+            self.duck_timer.stop();
+            return;
+        };
+        let t = (started.elapsed().as_secs_f32() / length.as_secs_f32()).min(1.0);
+        // Ease in and out.
+        let eased = t * t * (3.0 - 2.0 * t);
+        self.duck_level = from + (to - from) * eased;
+        self.engine.send(Command::Volume(self.output_volume(self.settings.volume) * self.duck_level));
+        if t >= 1.0 {
+            self.duck_fade = None;
+            self.duck_timer.stop();
+        }
+    }
+
+    fn set_volume(&mut self, volume: f32) {
+        let volume = volume.clamp(0.0, 100.0).round();
+        self.settings.volume = volume;
+        self.engine.send(Command::Volume(self.output_volume(volume) * self.duck_level));
+        if let Some(ui) = self.ui() {
+            ui.set_volume(volume);
+        }
+        self.persist_soon();
+    }
+
+    /// Does what was asked; returns the answer to show.
+    fn voice_do(&mut self, intent: voice::Intent, text: &str) -> String {
+        use voice::Intent as I;
+        let current = self.index.and_then(|i| self.queue.get(i)).cloned();
+        match intent {
+            I::VolumeUp(step) => {
+                self.set_volume(self.settings.volume + step);
+                format!("Volumen {:.0} %", self.settings.volume)
+            }
+            I::VolumeDown(step) => {
+                self.set_volume(self.settings.volume - step);
+                format!("Volumen {:.0} %", self.settings.volume)
+            }
+            I::VolumeSet(volume) => {
+                self.set_volume(volume);
+                format!("Volumen {:.0} %", self.settings.volume)
+            }
+            I::Mute => {
+                if self.settings.volume > 0.0 {
+                    self.voice_unmute_to = Some(self.settings.volume);
+                }
+                self.set_volume(0.0);
+                "Silencio".into()
+            }
+            I::Unmute => {
+                let volume = self.voice_unmute_to.take().unwrap_or(60.0);
+                self.set_volume(volume);
+                format!("Volumen {volume:.0} %")
+            }
+            I::Next => {
+                self.next();
+                "Siguiente canción".into()
+            }
+            I::Previous => {
+                self.previous();
+                "Canción anterior".into()
+            }
+            I::Pause => {
+                if self.playing {
+                    self.engine.send(Command::Pause);
+                }
+                "En pausa".into()
+            }
+            I::Resume => {
+                if !self.playing {
+                    self.toggle_play();
+                }
+                "Reproduciendo".into()
+            }
+            I::Restart => {
+                self.engine.send(Command::Seek(0.0));
+                "Desde el principio".into()
+            }
+            I::Like | I::Unlike => {
+                let want = matches!(intent, I::Like);
+                let Some(track) = current else { return "No suena nada".into() };
+                if self.is_favorite(&track) != want {
+                    self.toggle_favorite(&track);
+                }
+                if want { "Guardada en Mis favoritos".into() } else { "Quitada de Mis favoritos".into() }
+            }
+            I::Shuffle => {
+                let said = voice::intent::normalise(text);
+                let off = ["desactiv", "quita", "apaga", "sin "].iter().any(|w| said.contains(w));
+                let on = !off && ["activ", "pon ", "enciende", "mezcla"].iter().any(|w| said.contains(w));
+                if (off && self.settings.shuffle) || (on && !self.settings.shuffle) || (!on && !off) {
+                    self.toggle_shuffle();
+                }
+                if self.settings.shuffle { "Aleatorio activado".into() } else { "Aleatorio desactivado".into() }
+            }
+            I::Repeat => {
+                let said = voice::intent::normalise(text);
+                let off = ["desactiv", "quita", "apaga", "sin "].iter().any(|w| said.contains(w));
+                // "Repite esta", "en bucle": this song; "repite la lista": the list; off: no repeat.
+                let wanted = if off {
+                    0
+                } else if said.contains("lista") || said.contains("todo") {
+                    1
+                } else {
+                    2
+                };
+                for _ in 0..3 {
+                    if self.settings.repeat == wanted {
+                        break;
+                    }
+                    self.cycle_repeat();
+                }
+                match self.settings.repeat {
+                    1 => "Repetir la lista".into(),
+                    2 => "Repetir esta canción".into(),
+                    _ => "Sin repetir".into(),
+                }
+            }
+            I::Lyrics => {
+                if self.big_picture {
+                    self.settings.big_lyrics = !self.settings.big_lyrics;
+                    self.persist_soon();
+                    self.push_settings();
+                    self.ensure_lyrics();
+                } else {
+                    let open = !self.lyrics_open;
+                    if let Some(ui) = self.ui() {
+                        ui.set_lyrics_open(open);
+                    }
+                    self.lyrics_toggled(open);
+                }
+                "Letra".into()
+            }
+            I::FullScreen => {
+                // "Pantalla completa" means the whole screen, even if Big Picture was last left
+                // in its window ("big picture" / "modo cine" keep that choice).
+                let said = voice::intent::normalise(text);
+                let whole = said.contains("pantalla completa") || said.contains("full screen") || said.contains("fullscreen");
+                if whole && self.settings.big_windowed {
+                    self.settings.big_windowed = false;
+                    self.persist_soon();
+                    self.push_settings();
+                }
+                if self.big_picture {
+                    if let Some(ui) = self.ui() {
+                        ui.window().set_fullscreen(!self.settings.big_windowed);
+                    }
+                } else {
+                    self.set_big_picture(true);
+                }
+                "Pantalla completa".into()
+            }
+            I::ExitFullScreen => {
+                self.set_big_picture(false);
+                "Vista normal".into()
+            }
+            I::WhatsPlaying => match current {
+                Some(track) => format!("Suena «{}» de {}", track.title, track.artist),
+                None => "No suena nada".into(),
+            },
+            I::Play(query) => self.voice_play(&query),
+            I::PlayFavorites => {
+                let tracks = self.tracks_of(&View::Playlist(playlists::FAVORITES));
+                if tracks.is_empty() {
+                    return "Aún no tienes favoritos".into();
+                }
+                self.play_list(tracks, 0, true);
+                "Tus favoritos, en aleatorio".into()
+            }
+            I::PlayLibrary => {
+                if self.songs.is_empty() {
+                    return "Tu biblioteca está vacía".into();
+                }
+                let tracks: Vec<Track> = self.songs.iter().map(Track::from_song).collect();
+                self.play_list(tracks, 0, true);
+                "Tu música, en aleatorio".into()
+            }
+            I::Mix(query) => {
+                if query.is_empty() {
+                    let Some(track) = current else { return "No suena nada".into() };
+                    self.song_mix(&track);
+                    format!("Mix de «{}»", track.title)
+                } else {
+                    // A misheard name ("deathpilly lex") snaps to the artist it sounds like.
+                    let name = self.sounds_like_artist(&voice::intent::normalise(&query)).unwrap_or(query);
+                    self.artist_mix_by_name(name.clone());
+                    format!("Mix de {name}")
+                }
+            }
+            I::Unknown(heard) => {
+                // Just a name ("Foster The People"): that artist, if it is one of the library's.
+                match self.sounds_like_artist(&heard).filter(|_| !heard.is_empty() && heard.split(' ').count() <= 5) {
+                    Some(name) if similarity(&heard, &voice::intent::normalise(&name)) >= 0.6 => self.voice_play(&name),
+                    _ => {
+                        // "…por lo que, Don Bidon, de A$AP Rocky": the end of what was said may name
+                        // a song of the library clearly enough.
+                        let words: Vec<&str> = heard.split(' ').collect();
+                        // An artist at the end ("…homba pix the foster the people"): theirs, or
+                        // their mix when a word sounds like one ("mix", "pix", "miks").
+                        let artist = (0..words.len().min(6)).find_map(|k| {
+                            let tail = words[k..].join(" ");
+                            let tail = tail.strip_prefix("the ").or_else(|| tail.strip_prefix("de ")).unwrap_or(&tail).to_string();
+                            self.sounds_like_artist(&tail).filter(|name| similarity(&tail, &voice::intent::normalise(name)) >= 0.85)
+                        });
+                        if let Some(name) = artist {
+                            let mixish = words.iter().any(|w| matches!(*w, "mix" | "pix" | "miks" | "mics" | "mis" | "radio"));
+                            return if mixish {
+                                self.artist_mix_by_name(name.clone());
+                                format!("Mix de {name}")
+                            } else {
+                                self.voice_play(&name)
+                            };
+                        }
+                        let found = (0..words.len().min(6))
+                            .filter_map(|k| self.best_song(&spoken(&words[k..].join(" "))))
+                            .max_by(|a, b| a.0.total_cmp(&b.0))
+                            .filter(|(score, _)| *score >= 0.9);
+                        match found {
+                            Some((_, index)) => {
+                                let tracks: Vec<Track> = self.songs.iter().map(Track::from_song).collect();
+                                let title = self.songs[index].title.clone();
+                                self.play_list(tracks, index, false);
+                                format!("Reproduciendo «{title}»")
+                            }
+                            None => format!("No entendí «{}»", text.trim().trim_end_matches('.')),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The library (or followed) artist a heard name sounds like, if one is close enough.
+    fn sounds_like_artist(&self, heard: &str) -> Option<String> {
+        let heard_sound = phonetic(heard);
+        let mut best: Option<(f32, String)> = None;
+        let names = self
+            .songs
+            .iter()
+            .flat_map(|s| s.artist.split([',', '&']).map(|a| a.trim().to_string()).collect::<Vec<_>>())
+            .chain(self.followed.iter().map(|f| f.name.clone()));
+        for name in names {
+            let normal = voice::intent::normalise(&name);
+            let score = similarity(heard, &normal).max(sound_alike(&heard_sound, &phonetic(&normal)));
+            if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                best = Some((score, name));
+            }
+        }
+        best.filter(|(score, _)| *score >= 0.6).map(|(_, name)| name)
+    }
+
+    /// "Pon Easier de 5 Seconds of Summer", "pon algo de Coldplay": the library first (a song by
+    /// its title, or everything by an artist), then YouTube Music.
+    /// The library song a spoken name means: "100 drums de amaarae" (100DRUM), "don bidon de a$ap
+    /// rocky" (Don't Be Dumb). A strong title wins even if the artist came out wrong.
+    fn best_song(&self, q: &str) -> Option<(f32, usize)> {
+        let split = q.rsplit_once(" de ").or_else(|| q.rsplit_once(" the "));
+        let mut best: Option<(f32, usize)> = None;
+        for (i, song) in self.songs.iter().enumerate() {
+            // Each part counts: "DON'T BE DUMB / TRIP BABY", "AIR FORCE (BLACK DEMARCO)".
+            let mut parts: Vec<String> = song.title.split(['/', '|', '(', ')']).map(|p| bare_title(&voice::intent::normalise(p))).filter(|p| !p.is_empty()).collect();
+            parts.push(bare_title(&voice::intent::normalise(&song.title)));
+            let mut song_best = 0.0f32;
+            for title in &parts {
+            let title = title.as_str();
+            let score = match split {
+                Some((t, a)) => {
+                    let artist = voice::intent::normalise(&song.artist);
+                    let by_title = name_score(t, title);
+                    (0.6 * by_title + 0.4 * name_score(a, &artist)).max(0.9 * by_title).max(name_score(q, title))
+                }
+                None => {
+                    // No "de": "100 drums amaray" may still be the title then the artist, split
+                    // anywhere, or both run together.
+                    let artist = voice::intent::normalise(&song.artist);
+                    let words: Vec<&str> = q.split(' ').collect();
+                    let mut score = name_score(q, title).max(0.9 * name_score(q, &format!("{title} {artist}")));
+                    for k in 1..words.len() {
+                        let (t, a) = (words[..k].join(" "), words[k..].join(" "));
+                        let by_title = name_score(&t, title);
+                        score = score.max(0.6 * by_title + 0.4 * name_score(&a, &artist));
+                    }
+                    score
+                }
+            };
+            song_best = song_best.max(score);
+            }
+            if best.is_none_or(|(b, _)| song_best > b) {
+                best = Some((song_best, i));
+            }
+        }
+        best
+    }
+
+    fn voice_play(&mut self, query: &str) -> String {
+        // "ánbum", "albun": "álbum" misheard.
+        let q = spoken(&voice::intent::normalise(query))
+            .split(' ')
+            .map(|w| if matches!(w, "anbum" | "albun" | "ambum" | "albo" | "abum") { "album" } else { w })
+            .collect::<Vec<_>>()
+            .join(" ");
+        // "el álbum Sacred Hearts Club (de Foster The People)": an album of the library, matched by
+        // its words or by how it sounds ("sacrite herz" ≈ "sacred hearts"), played in order.
+        if let Some(rest) = ["el album de ", "album de ", "el album ", "album ", "el disco de ", "disco de ", "el disco "].iter().find_map(|p| q.strip_prefix(p)) {
+            // The artist, when the library knows them, comes out of the album's name whatever joins
+            // them ("sacred hair snoop the foster the people"); else the last "de" / "the".
+            let known = self
+                .songs
+                .iter()
+                .flat_map(|s| s.artist.split([',', '&']).map(|a| voice::intent::normalise(a.trim())).collect::<Vec<_>>())
+                .filter(|a| a.len() >= 4 && rest.contains(a.as_str()))
+                .max_by_key(|a| a.len());
+            let (album_q, artist_q) = match known {
+                Some(artist) => {
+                    let album = rest.replace(&artist, " ");
+                    let album = album.trim().trim_end_matches(" de").trim_end_matches(" the").trim_end_matches(" del").trim().to_string();
+                    (album, Some(artist))
+                }
+                None => match rest.rsplit_once(" de ").or_else(|| rest.rsplit_once(" the ")) {
+                    Some((album, artist)) => (album.to_string(), Some(artist.to_string())),
+                    None => (rest.to_string(), None),
+                },
+            };
+            let mut best: Option<(f32, usize)> = None;
+            for (i, song) in self.songs.iter().enumerate() {
+                if song.album.is_empty() {
+                    continue;
+                }
+                let album = voice::intent::normalise(&song.album);
+                let bare = bare_title(&album);
+                let mut score = name_score(&album_q, &bare).max(part_of(&album_q, &album));
+                if let Some(artist) = &artist_q {
+                    let by = voice::intent::normalise(&song.artist);
+                    score = (0.75 * score + 0.25 * name_score(artist, &by)).max(0.9 * score);
+                }
+                if best.is_none_or(|(b, _)| score > b) {
+                    best = Some((score, i));
+                }
+            }
+            if let Some((_, index)) = best.filter(|(score, _)| *score >= 0.6) {
+                let song = &self.songs[index];
+                let name = song.album.clone();
+                // A soundtrack split in singles ("X (from GTAVI: The Album)"): every song whose
+                // album names it.
+                let part = album_q.replace(' ', "");
+                let many: Vec<Track> = if part.len() >= 4 {
+                    self.songs.iter().filter(|s| voice::intent::normalise(&s.album).replace(' ', "").contains(&part)).map(Track::from_song).collect()
+                } else {
+                    Vec::new()
+                };
+                if many.len() > 1 {
+                    self.play_list(many, 0, false);
+                    return format!("Reproduciendo «{}»", album_q.to_uppercase());
+                }
+                let tracks = self.tracks_of(&View::Album(song.album_key()));
+                if !tracks.is_empty() {
+                    self.play_list(tracks, 0, false);
+                    return format!("Reproduciendo el álbum «{name}»");
+                }
+            }
+            // Not owned: the album itself from YouTube Music (whole, in order), not a mix.
+            let wanted = match &artist_q {
+                Some(artist) => format!("{album_q} {artist}"),
+                None => album_q.clone(),
+            };
+            let shown = album_q.clone();
+            online::search_album(wanted, move |result| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(|app| match result {
+                        Ok(Some(card)) => {
+                            app.voice_feedback(3, format!("Álbum «{}»", card.title));
+                            app.with_list(card.target, "play".into());
+                        }
+                        Ok(None) => app.voice_feedback(3, format!("No encontré el álbum «{shown}»")),
+                        Err(_) => app.voice_feedback(3, "YouTube Music no respondió".into()),
+                    })
+                });
+            });
+            return format!("Buscando el álbum «{album_q}»…");
+        }
+        let (title_q, artist_q) = match q.rsplit_once(" de ") {
+            Some((title, artist)) => (title.to_string(), Some(artist.to_string())),
+            None => (q.clone(), None),
+        };
+        // An artist on its own: everything by them, shuffled.
+        let by_artist: Vec<usize> = self
+            .songs
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| artist_q.is_none() && s.artist.split([',', '&']).any(|a| similarity(&q, &voice::intent::normalise(a)) >= 0.85))
+            .map(|(i, _)| i)
+            .collect();
+        let _ = &title_q;
+        // An artist of the library named in the request ("don bidon a$ap rocky don bidon"): look
+        // only among their songs, where a looser likeness is enough.
+        let mut named: Option<(String, Vec<usize>)> = None;
+        for song in &self.songs {
+            for artist in song.artist.split([',', '&']) {
+                let normal = voice::intent::normalise(artist.trim());
+                if normal.len() >= 4 && q.contains(&normal) && named.as_ref().is_none_or(|(n, _)| normal.len() > n.len()) {
+                    named = Some((normal, Vec::new()));
+                }
+            }
+        }
+        if let Some((artist, _)) = named {
+            let rest = q.replace(&artist, " ");
+            // Words once each, without the joining "de" / "the".
+            let mut seen = HashSet::new();
+            let rest: Vec<&str> = rest.split(' ').filter(|w| !w.is_empty() && !matches!(*w, "de" | "the" | "del") && seen.insert(*w)).collect();
+            let rest = rest.join(" ");
+            let mut best: Option<(f32, usize)> = None;
+            for (i, song) in self.songs.iter().enumerate() {
+                if !song.artist.split([',', '&']).any(|a| voice::intent::normalise(a.trim()) == artist) {
+                    continue;
+                }
+                for part in song.title.split(['/', '|', '(', ')']) {
+                    let score = name_score(&rest, &bare_title(&voice::intent::normalise(part)));
+                    if best.is_none_or(|(b, _)| score > b) {
+                        best = Some((score, i));
+                    }
+                }
+            }
+            if let Some((_, index)) = best.filter(|(score, _)| *score >= 0.55 && !rest.is_empty()) {
+                let tracks: Vec<Track> = self.songs.iter().map(Track::from_song).collect();
+                let title = self.songs[index].title.clone();
+                self.play_list(tracks, index, false);
+                return format!("Reproduciendo «{title}»");
+            }
+        }
+        let best = self.best_song(&q);
+        if let Some((score, index)) = best.filter(|(s, _)| *s >= 0.78) {
+            if by_artist.is_empty() || score >= 0.95 {
+                let tracks: Vec<Track> = self.songs.iter().map(Track::from_song).collect();
+                let song = &self.songs[index];
+                let answer = format!("Reproduciendo «{}»", song.title);
+                self.play_list(tracks, index, false);
+                return answer;
+            }
+        }
+        if !by_artist.is_empty() {
+            let name = self.songs[by_artist[0]].artist.split([',', '&']).find(|a| similarity(&q, &voice::intent::normalise(a)) >= 0.85).unwrap_or(query).trim().to_string();
+            let tracks: Vec<Track> = by_artist.iter().map(|&i| Track::from_song(&self.songs[i])).collect();
+            self.play_list(tracks, 0, true);
+            return format!("Reproduciendo a {name}");
+        }
+        // Misheard? An English name said in Spanish ("escrímic" for Skrillex) still sounds like
+        // one of the library's artists.
+        if artist_q.is_none() {
+            let heard = phonetic(&q);
+            let mut best: Option<(f32, &str)> = None;
+            for song in &self.songs {
+                for artist in song.artist.split([',', '&']) {
+                    let artist = artist.trim();
+                    let score = sound_alike(&heard, &phonetic(&voice::intent::normalise(artist)));
+                    if best.is_none_or(|(b, _)| score > b) {
+                        best = Some((score, artist));
+                    }
+                }
+            }
+            if let Some((_, artist)) = best.filter(|(score, _)| *score >= 0.6) {
+                let name = artist.to_string();
+                let wanted = voice::intent::normalise(&name);
+                let tracks: Vec<Track> = self
+                    .songs
+                    .iter()
+                    .filter(|s| s.artist.split([',', '&']).any(|a| voice::intent::normalise(a) == wanted))
+                    .map(Track::from_song)
+                    .collect();
+                if !tracks.is_empty() {
+                    self.play_list(tracks, 0, true);
+                    return format!("Reproduciendo a {name}");
+                }
+            }
+        }
+        // Not in the library: YouTube Music, as a radio that starts with it.
+        let shown = query.to_string();
+        online::search(query.to_string(), move |result| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| match result.map(|found| found.tracks.into_iter().next()) {
+                    Ok(Some(first)) => {
+                        // The song asked for plays at once; its mix follows it.
+                        let title = first.title.clone();
+                        let id = first.id.clone();
+                        let track = app.yt_track(&first);
+                        app.play_list(vec![track], 0, false);
+                        app.voice_feedback(3, format!("Reproduciendo «{title}»"));
+                        online::list(Target::SongRadio(id.clone(), title), move |result| {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                with_app(|app| {
+                                    if let Ok(list) = result {
+                                        let rest: Vec<Track> = list.tracks.iter().filter(|t| t.id != id).map(|t| app.yt_track(t)).collect();
+                                        app.append(rest);
+                                    }
+                                })
+                            });
+                        });
+                    }
+                    Ok(None) => app.voice_feedback(3, format!("No encontré «{shown}»")),
+                    Err(_) => app.voice_feedback(3, "YouTube Music no respondió".into()),
+                })
+            });
+        });
+        format!("Buscando «{query}»…")
+    }
+
+    // ---- the queue panel ---------------------------------------------------------------------
+
+    /// A queue row's menu: "a continuación" and "quitar" move or drop it in the queue itself;
+    /// everything else is the song's own menu.
+    fn queue_action(&mut self, row: usize, action: &str) {
+        let Some(&index) = self.order.get(row) else { return };
+        match action {
+            "play-next" => {
+                let Some(current) = self.index else { return };
+                let Some(at) = self.order.iter().position(|&i| i == current) else { return };
+                if row == at {
+                    return;
+                }
+                let item = self.order.remove(row);
+                let at = self.order.iter().position(|&i| i == current).unwrap_or(0);
+                self.order.insert(at + 1, item);
+                self.queue_changed();
+                self.notify("Sonará a continuación".into());
+            }
+            "remove-queue" => {
+                if Some(index) == self.index {
+                    return;
+                }
+                self.order.remove(row);
+                self.queue_changed();
+            }
+            _ => {
+                if let Some(track) = self.queue.get(index).cloned() {
+                    self.track_action(track, action);
+                }
+            }
+        }
+    }
+
+    /// A row dragged to a new place in the queue.
+    fn queue_move(&mut self, from: usize, to: usize) {
+        if from >= self.order.len() || to >= self.order.len() || from == to {
+            return;
+        }
+        let item = self.order.remove(from);
+        self.order.insert(to, item);
+        self.queue_changed();
+    }
+
+    fn queue_changed(&mut self) {
+        self.render_queue();
+        if let Some(current) = self.index {
+            self.preload_after(current);
+        }
+    }
+
+    fn queue_to_playlist(&mut self, row: usize, playlist: i32) {
+        if let Some(track) = self.order.get(row).and_then(|&i| self.queue.get(i)).cloned() {
+            self.add_to_playlist(vec![track], playlist);
+        }
+    }
+
+    // ---- lyrics ------------------------------------------------------------------------------
+
+    fn lyrics_toggled(&mut self, open: bool) {
+        self.lyrics_open = open;
+        if open {
+            self.ensure_lyrics();
+        }
+    }
+
+    /// Looks up the playing song's lyrics when the panel is open and they are not loaded yet.
+    fn ensure_lyrics(&mut self) {
+        let shown = self.lyrics_open || (self.big_picture && self.settings.big_lyrics);
+        if !shown {
+            return;
+        }
+        let Some(track) = self.index.and_then(|i| self.queue.get(i)).cloned() else {
+            if let Some(ui) = self.ui() {
+                ui.set_lyrics_lines(ModelRc::default());
+                ui.set_lyrics_status("Reproduce algo para ver su letra.".into());
+                ui.set_lyrics_source(SharedString::new());
+                ui.set_lyrics_synced(false);
+            }
+            return;
+        };
+        let key = self.song_key(&track.source);
+        if self.lyrics_for.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.lyrics_for = Some(key.clone());
+        self.lyrics = None;
+        self.lyrics_line = None;
+        if let Some(ui) = self.ui() {
+            ui.set_lyrics_lines(ModelRc::default());
+            ui.set_lyrics_current(-1);
+            ui.set_lyrics_synced(false);
+            ui.set_lyrics_source(SharedString::new());
+            ui.set_lyrics_status("Buscando la letra…".into());
+        }
+        let query = lyrics::Query {
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            duration: track.duration,
+            file: match &track.source {
+                Source::File(path) => Some(path.clone()),
+                Source::YouTube { .. } => None,
+            },
+            key: key.clone(),
+        };
+        lyrics::fetch(query, move |found| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    if app.lyrics_for.as_deref() != Some(key.as_str()) {
+                        return; // the song changed meanwhile
+                    }
+                    app.show_lyrics(found);
+                })
+            });
+        });
+    }
+
+    fn show_lyrics(&mut self, found: Option<lyrics::Lyrics>) {
+        let Some(ui) = self.ui() else { return };
+        match &found {
+            Some(lyrics) => {
+                let lines: Vec<LyricLine> = lyrics
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (time, text))| {
+                        // Sung through by the next line, or sooner when an instrumental gap
+                        // follows (about a syllable every 90 ms, at least two seconds).
+                        let next = lyrics.lines.get(i + 1).map_or(time + 6.0, |l| l.0);
+                        let sung = (text.chars().count() as f64 * 0.09).max(2.0);
+                        let end = next.min(time + sung).max(time + 0.3);
+                        LyricLine { text: text.as_str().into(), time: *time as f32, end: end as f32 }
+                    })
+                    .collect();
+                ui.set_lyrics_lines(ModelRc::new(VecModel::from(lines)));
+                ui.set_lyrics_synced(lyrics.synced);
+                ui.set_lyrics_source(lyrics.source.as_str().into());
+                ui.set_lyrics_status(if lyrics.synced { SharedString::new() } else { "Esta letra no está sincronizada.".into() });
+            }
+            None => {
+                ui.set_lyrics_lines(ModelRc::default());
+                ui.set_lyrics_synced(false);
+                ui.set_lyrics_source(SharedString::new());
+                ui.set_lyrics_status("No encontré la letra de esta canción.".into());
+            }
+        }
+        self.lyrics = found;
+        self.lyrics_line = None;
+        self.push_lyrics_offset();
+        self.lyrics_progress(self.position);
+    }
+
+    /// The line being sung, from the playback position (and this song's timing nudge).
+    fn lyrics_progress(&mut self, position: f64) {
+        let Some(lyrics) = &self.lyrics else { return };
+        let offset = self.lyrics_for.as_ref().and_then(|k| self.settings.lyrics_offsets.get(k)).copied().unwrap_or(0.0) as f64;
+        let line = lyrics.line_at(position + offset);
+        if let Some(ui) = self.ui() {
+            ui.set_lyrics_time((position + offset) as f32);
+        }
+        if line != self.lyrics_line {
+            self.lyrics_line = line;
+            if let Some(ui) = self.ui() {
+                ui.set_lyrics_current(line.map_or(-1, |l| l as i32));
+            }
+        }
+    }
+
+    /// Moves this song's lyrics earlier or later (remembered for the song).
+    fn lyrics_nudge(&mut self, step: f32) {
+        let Some(key) = self.lyrics_for.clone() else { return };
+        let offset = self.settings.lyrics_offsets.entry(key.clone()).or_insert(0.0);
+        *offset = ((*offset + step) * 4.0).round() / 4.0;
+        if *offset == 0.0 {
+            self.settings.lyrics_offsets.remove(&key);
+        }
+        self.persist_soon();
+        self.push_lyrics_offset();
+        self.lyrics_progress(self.position);
+    }
+
+    fn push_lyrics_offset(&self) {
+        let offset = self.lyrics_for.as_ref().and_then(|k| self.settings.lyrics_offsets.get(k)).copied().unwrap_or(0.0);
+        if let Some(ui) = self.ui() {
+            ui.set_lyrics_offset(if offset == 0.0 { "0 s".into() } else { format!("{offset:+.2} s").replace('.', ",").into() });
+        }
+    }
+
+    // ---- scroll memory ------------------------------------------------------------------------
+
+    /// Each view (and each album, artist, list, folder) remembers where its list was scrolled.
+    fn view_key(&self, view: &View) -> String {
+        match view {
+            View::Album(k) => format!("album:{k}"),
+            View::Artist(k) => format!("artist:{k}"),
+            View::Genre(k) => format!("genre:{k}"),
+            View::Playlist(id) => format!("playlist:{id}"),
+            View::OnlineArtist(id) => format!("online-artist:{id}"),
+            View::OnlineList(target) => format!("online-list:{target:?}"),
+            View::Folders => format!("folders:{}", self.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default()),
+            other => other.page().to_string(),
+        }
+    }
+
+    fn remember_scroll(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        let key = self.view_key(&self.view);
+        self.scroll_memory.insert(key, ui.get_list_scroll());
+    }
+
+    fn restore_scroll(&self) {
+        let Some(ui) = self.ui() else { return };
+        let saved = self.scroll_memory.get(&self.view_key(&self.view)).copied().unwrap_or(0.0);
+        ui.set_list_scroll(saved);
+        // Once the new list has laid out (a new list starts at the top), put it back again.
+        if saved != 0.0 {
+            Timer::single_shot(Duration::from_millis(30), move || {
+                with_app(|app| {
+                    if let Some(ui) = app.ui() {
+                        ui.set_list_scroll(saved);
+                    }
+                })
+            });
+        }
+    }
+
+    // ---- removing files -----------------------------------------------------------------------
+
+    /// "Enviar a la papelera" (recoverable) or "Eliminar del disco…" (asks first).
+    fn remove_file(&mut self, path: PathBuf, to_bin: bool) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if !to_bin {
+            let answer = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("Eliminar del disco")
+                .set_description(format!("¿Eliminar «{name}» del disco?\n\n{}\n\nNo va a la papelera: no se puede deshacer.", path.display()))
+                .set_buttons(rfd::MessageButtons::OkCancel)
+                .show();
+            if !matches!(answer, rfd::MessageDialogResult::Ok) {
+                return;
+            }
+        }
+        // A song that is playing is held open by the player: move on first.
+        let playing = self.index.and_then(|i| self.queue.get(i)).is_some_and(|t| matches!(&t.source, Source::File(p) if *p == path));
+        if playing {
+            self.next();
+        }
+        std::thread::spawn(move || {
+            // The player lets go of the file a moment after it stops.
+            let mut result = Err(String::new());
+            for _ in 0..12 {
+                result = if to_bin { platform::recycle(&path) } else { std::fs::remove_file(&path).map_err(|e| e.to_string()) };
+                if result.is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| match result {
+                    Ok(()) => {
+                        app.songs.retain(|s| s.path != path);
+                        app.dir_items.retain(|i| i.path != path);
+                        app.render();
+                        app.notify(if to_bin { format!("«{name}» se envió a la papelera") } else { format!("«{name}» se eliminó") });
+                    }
+                    Err(error) => app.notify(format!("No se pudo eliminar «{name}»: {error}")),
+                })
+            });
+        });
+    }
+
+    // ---- YouTube Music pages ---------------------------------------------------------------
+
+    /// Fills the shelf row with the selected tab's cards (only that row is ever built).
+    fn push_shelf(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        let tab = self.shelf_tab.min(self.shelves.len().saturating_sub(1));
+        ui.set_shelf_tabs(strings(self.shelves.iter().map(|(name, _)| name.clone())));
+        ui.set_shelf_tab(tab as i32);
+        let cards = self.shelves.get(tab).map(|(_, cards)| cards.clone()).unwrap_or_default();
+        let mut models = Vec::with_capacity(cards.len());
+        self.shelf_art.clear();
+        self.shelf_views.clear();
+        self.shelf_cards.clear();
+        for card in cards {
+            let key = card.thumbnail.as_ref().map(|url| format!("u:{url}"));
+            let art = match (&key, &card.thumbnail) {
+                (Some(key), Some(url)) => self.art_for(key, &ArtSource::Url(url.clone())),
+                _ => None,
+            };
+            let (kind, on) = match &card.target {
+                Target::Artist(id) => ("artist", self.is_followed(&card.title, id)),
+                _ => ("list", false),
+            };
+            models.push(Card {
+                title: card.title.as_str().into(),
+                subtitle: card.subtitle.as_str().into(),
+                has_cover: art.is_some(),
+                cover: art.unwrap_or_default(),
+                round: kind == "artist",
+                kind: kind.into(),
+                on,
+            });
+            self.shelf_cards.push(card.clone());
+            self.shelf_art.push(key);
+            self.shelf_views.push(match card.target {
+                Target::Artist(id) => match id.strip_prefix(LOCAL_ARTIST) {
+                    Some(key) => View::Artist(key.to_string()),
+                    None => View::OnlineArtist(id),
+                },
+                target => View::OnlineList(target),
+            });
+        }
+        self.shelf.set_vec(models);
+    }
+
+    fn shelf_tab_changed(&mut self, tab: usize) {
+        self.shelf_tab = tab;
+        self.push_shelf();
+    }
+
+    /// While an online page loads (or after it failed): starts the request, sets the message.
+    fn online_placeholder(&mut self, empty_title: &mut String, empty_hint: &mut String) {
+        let view = self.view.clone();
+        let Some(key) = view.online_key() else { return };
+        if self.online_failed.contains(&key) {
+            *empty_title = "No se pudo cargar".into();
+            *empty_hint = "Revisa tu conexión y vuelve a abrirlo.".into();
+            return;
+        }
+        if !self.online_pending.insert(key.clone()) {
+            return;
+        }
+        let finish = move |app: &mut App, error: Option<String>| {
+            app.online_pending.remove(&key);
+            if let Some(error) = error {
+                app.online_failed.insert(key);
+                app.notify(format!("YouTube: {error}"));
+            }
+            if app.view == view {
+                app.render();
+            }
+        };
+        match self.view.clone() {
+            View::OnlineArtist(id) => online::artist(id.clone(), move |result| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(|app| match result {
+                        Ok(page) => {
+                            app.artist_pages.insert(id, page);
+                            finish(app, None);
+                        }
+                        Err(error) => finish(app, Some(error)),
+                    })
+                });
+            }),
+            View::OnlineList(target) => online::list(target.clone(), move |result| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(|app| match result {
+                        Ok(list) => {
+                            app.online_lists.insert(target, list);
+                            finish(app, None);
+                        }
+                        Err(error) => finish(app, Some(error)),
+                    })
+                });
+            }),
+            _ => {}
+        }
+    }
+
+    /// The genre an artist has most in the user's library, if any.
+    fn genre_of(&mut self, artist: &str) -> Option<String> {
+        let wanted = normalize(artist);
+        if let Some(genre) = self.artist_genres.get(&wanted) {
+            return genre.clone();
+        }
+        // Files saved from YouTube can carry the video's category as their genre: not a genre.
+        const CATEGORIES: [&str; 14] = [
+            "music", "games", "gaming", "entertainment", "people & blogs", "film & animation", "comedy",
+            "education", "howto & style", "sports", "travel & events", "news & politics", "science & technology", "other",
+        ];
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for song in &self.songs {
+            if song.artists().iter().any(|a| normalize(a) == wanted) {
+                for genre in song.genres().into_iter().filter(|g| !CATEGORIES.contains(&g.to_lowercase().as_str())) {
+                    *counts.entry(genre).or_default() += 1;
+                }
+            }
+        }
+        let genre = counts.into_iter().max_by_key(|(_, n)| *n).map(|(genre, _)| genre);
+        self.artist_genres.insert(wanted, genre.clone());
+        genre
+    }
+
+    fn fetch_genre(&mut self, genre: String) {
+        if !self.online_pending.insert(format!("genre:{genre}")) {
+            return;
+        }
+        online::genre_playlists(genre.clone(), move |result| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.online_pending.remove(&format!("genre:{genre}"));
+                    // A failure just leaves the shelf out (never retried in a loop).
+                    app.genre_shelves.insert(genre, result.unwrap_or_default());
+                    if matches!(app.view, View::OnlineArtist(_)) {
+                        app.render();
+                    }
+                })
+            });
+        });
+    }
+
+    /// Opens the YouTube Music page of the artist best matching `name`.
+    fn open_artist_named(&mut self, name: String) {
+        self.notify(format!("Buscando a {name} en YouTube Music…"));
+        online::find_artist(name.clone(), move |result| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| match result {
+                    Ok(Some((id, _))) => app.go(View::OnlineArtist(id)),
+                    Ok(None) => app.notify(format!("No encontré a {name} en YouTube Music")),
+                    Err(error) => app.notify(format!("YouTube: {error}")),
+                })
+            });
+        });
+    }
+
+    fn online_action(&mut self, action: &str) {
+        match (action, self.view.clone()) {
+            ("mix", View::OnlineArtist(id)) => {
+                let Some(page) = self.artist_pages.get(&id) else { return };
+                match page.radio_id.clone() {
+                    Some(radio) => {
+                        let name = page.name.clone();
+                        self.go(View::OnlineList(Target::Radio(radio, name)));
+                    }
+                    None => self.notify("Este artista no tiene Mix".into()),
+                }
+            }
+            ("save", View::OnlineList(target)) => self.save_online_list(&target),
+            ("follow", _) => self.toggle_follow(),
+            ("artist-online", View::Artist(key)) => {
+                let view = View::Artist(key.clone());
+                if let Some(name) = self.group_list(&view).into_iter().find(|g| g.key == key).map(|g| g.title) {
+                    self.open_artist_named(name);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The artist on screen (library or YouTube Music): name, channel and picture, if any.
+    fn artist_on_screen(&self) -> Option<(String, Option<String>, Option<String>)> {
+        match &self.view {
+            View::OnlineArtist(id) => self.artist_pages.get(id).map(|p| (p.name.clone(), Some(id.clone()), p.image.clone())),
+            View::Artist(key) => self.group_list(&self.view).into_iter().find(|g| &g.key == key).map(|g| (g.title, None, None)),
+            _ => None,
+        }
+    }
+
+    /// Where the artist on screen is in the followed list.
+    fn following_index(&self) -> Option<usize> {
+        match &self.view {
+            View::OnlineArtist(id) => {
+                let name = self.artist_pages.get(id).map(|p| normalize(&p.name)).unwrap_or_default();
+                follow::position(&self.followed, Some(id), &name, normalize)
+            }
+            View::Artist(key) => follow::position(&self.followed, None, key, normalize),
+            _ => None,
+        }
+    }
+
+    fn toggle_follow(&mut self) {
+        let Some((name, channel, image)) = self.artist_on_screen() else { return };
+        self.set_follow(name, channel, image);
+    }
+
+    fn is_followed(&self, name: &str, id: &str) -> bool {
+        let channel = (!id.starts_with(LOCAL_ARTIST)).then_some(id);
+        follow::position(&self.followed, channel, &normalize(name), normalize).is_some()
+    }
+
+    /// Follows the artist, or stops following them.
+    fn set_follow(&mut self, name: String, channel: Option<String>, image: Option<String>) {
+        match follow::position(&self.followed, channel.as_deref(), &normalize(&name), normalize) {
+            Some(index) => {
+                self.followed.remove(index);
+                self.notify(format!("Dejaste de seguir a {name}"));
+            }
+            None => {
+                let known = channel.is_some();
+                self.followed.insert(0, follow::Followed { name: name.clone(), channel, image, since: stats::now() });
+                self.notify(format!("Sigues a {name}"));
+                // From the library: find the artist on YouTube Music once, for recommendations
+                // and a picture.
+                if !known {
+                    online::find_artist(name.clone(), move |result| {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            with_app(|app| {
+                                if let Ok(Some((id, avatar))) = result {
+                                    let key = normalize(&name);
+                                    if let Some(entry) = app.followed.iter_mut().find(|f| normalize(&f.name) == key && f.channel.is_none()) {
+                                        entry.channel = Some(id);
+                                        entry.image = avatar;
+                                        follow::save(&app.followed);
+                                    }
+                                }
+                            })
+                        });
+                    });
+                }
+            }
+        }
+        follow::save(&self.followed);
+        if let Some(ui) = self.ui() {
+            ui.set_following(self.following_index().is_some());
+        }
+    }
+
+    /// Followed artists as round shelf cards.
+    fn followed_cards(&self) -> Vec<online::Card> {
+        self.followed
+            .iter()
+            .map(|f| online::Card {
+                title: f.name.clone(),
+                subtitle: "Siguiendo".into(),
+                thumbnail: f.image.clone(),
+                target: Target::Artist(match &f.channel {
+                    Some(id) => id.clone(),
+                    None => format!("{LOCAL_ARTIST}{}", normalize(&f.name)),
+                }),
+            })
+            .collect()
+    }
+
+    /// Keeps an online playlist, album or mix as one of the user's lists.
+    fn save_online_list(&mut self, target: &Target) {
+        let Some(list) = self.online_lists.get(target).cloned() else { return };
+        if self.playlists.iter().any(|p| p.name == list.name) {
+            self.notify(format!("«{}» ya está en tus listas", list.name));
+            return;
+        }
+        let prefer_opus = self.settings.prefer_opus;
+        let items: Vec<Item> = list.tracks.iter().map(|t| Track::from_yt(t, prefer_opus).to_item()).collect();
+        self.playlists.push(Playlist { id: playlists::next_id(&self.playlists), name: list.name.clone(), items });
+        self.save_playlists();
+        self.notify(format!("«{}» guardada en tus listas", list.name));
+    }
+
+    fn card_action(&mut self, card: usize, action: &str) {
+        let Some(view) = self.card_views.get(card).cloned() else { return };
+        let tracks = self.tracks_of(&view);
+        match action {
+            "play" => self.play_list(tracks, 0, false),
+            "shuffle" => self.play_list(tracks, 0, true),
+            "play-next" => self.insert_next(tracks),
+            "enqueue" => self.append(tracks),
+            _ => {}
+        }
+    }
+
+    /// Where music that comes from the app is kept: a subfolder of the first library folder,
+    /// so it is indexed but stays apart from the rest.
+    fn save_folder(&self) -> PathBuf {
+        self.settings
+            .library_roots
+            .first()
+            .cloned()
+            .or_else(dirs::audio_dir)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Koda")
+    }
+
+    fn rebuild_fingerprints(&mut self) {
+        self.fingerprints = self
+            .songs
+            .iter()
+            .filter(|s| !s.title.is_empty())
+            .map(|s| (fingerprint(&s.artist, &s.title), s.path.clone()))
+            .collect();
+        self.downloads.retain(|_, path| path.is_file());
+    }
+
+    /// The user's own copy of a YouTube track, if there is one: what Koda saved (exact), or a
+    /// library file with the same artist and title.
+    fn local_copy(&self, id: &str, artist: &str, title: &str) -> Option<PathBuf> {
+        self.downloads
+            .get(id)
+            .filter(|p| p.is_file())
+            .cloned()
+            .or_else(|| self.fingerprints.get(&fingerprint(artist, title)).cloned())
+    }
+
+    /// A YouTube result as a track: played from disk (instantly, offline) when already saved.
+    fn yt_track(&mut self, result: &YtTrack) -> Track {
+        let mut track = Track::from_yt(result, self.settings.prefer_opus);
+        if let Some(path) = self.local_copy(&result.id, &result.artist, &result.title) {
+            self.yt_ids.insert(path.clone(), result.id.clone());
+            track.source = Source::File(path);
+            track.downloaded = true;
+        }
+        track
+    }
+
+    fn clear_cache(&mut self) {
+        youtube::clear_cache();
+        self.art.clear();
+        self.art_requested.clear();
+        self.push_settings();
+        self.refresh_storage();
+        self.notify("Caché borrada".into());
+    }
+
+    /// With auto-save on, a YouTube track is copied into the save folder once its audio has
+    /// fully arrived in the cache (no second download).
+    fn auto_save(&mut self, track: &Track) {
+        if !self.settings.auto_save_youtube {
+            return;
+        }
+        // Saved music is the user's: never deleted to make room, auto-save just stops.
+        // The last measured size: walking the folder here would stall every track start.
+        let limit = limit_bytes(self.settings.save_limit);
+        if limit > 0 && self.storage.saved >= limit {
+            self.notify(format!("La música guardada llegó a su límite de {}: no se guardará más automáticamente", format_bytes(limit)));
+            return;
+        }
+        self.save_youtube(track, false);
+    }
+
+    /// Saves a YouTube track into the music folder in the chosen format, unless the user
+    /// already has it. `explicit` (the Descargar menu) downloads it if it never played.
+    fn save_youtube(&mut self, track: &Track, explicit: bool) {
+        let Source::YouTube { id, prefer_opus } = track.source.clone() else {
+            if explicit && track.downloaded {
+                self.notify(format!("«{}» ya está en tu música", track.title));
+            }
+            return;
+        };
+        if let Some(path) = self.local_copy(&id, &track.artist, &track.title) {
+            if explicit {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.notify(format!("Ya está en tu música: {name}"));
+            }
+            return;
+        }
+        let meta = youtube::SaveMeta {
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            cover_url: match &track.art {
+                ArtSource::Url(url) if !url.is_empty() => Some(url.clone()),
+                _ => None,
+            },
+        };
+        let (dest, format) = (self.save_folder(), youtube::SaveFormat::from_index(self.settings.save_format));
+        if explicit {
+            self.notify(format!("Descargando «{}»…", meta.title));
+        }
+        std::thread::spawn(move || {
+            let result = if explicit {
+                youtube::ensure_cached(&id, prefer_opus).and_then(|_| {
+                    youtube::save_from_cache(&id, prefer_opus, &meta, &dest, format, Duration::ZERO)
+                })
+            } else {
+                youtube::save_from_cache(&id, prefer_opus, &meta, &dest, format, Duration::from_secs(15 * 60))
+            };
+            let title = meta.title.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| match result {
+                    Ok(Some(path)) => {
+                        app.downloads.insert(id, path);
+                        youtube::save_downloads(&app.downloads);
+                        app.notify(format!("Guardada en tu música: «{title}»"));
+                        app.rescan();
+                        app.refresh_storage();
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        if explicit {
+                            app.notify(format!("No se pudo descargar «{title}»: {error}"));
+                        }
+                    }
+                })
+            });
+        });
+    }
+
+    fn download(&mut self, track: Track) {
+        self.save_youtube(&track, true);
+    }
+
+    // ---- queue and play order --------------------------------------------------------------
+
+    /// Play order starting at `start`: shuffled after it when shuffle is on.
+    fn rebuild_order(&mut self, start: usize) {
+        let mut rest: Vec<usize> = (0..self.queue.len()).filter(|&i| i != start).collect();
+        if self.settings.shuffle {
+            shuffle(&mut rest);
+            self.order = std::iter::once(start).chain(rest).collect();
+        } else {
+            self.order = (0..self.queue.len()).collect();
+        }
+        self.render_queue();
+    }
+
+    fn render_queue(&mut self) {
+        let current = self.index;
+        let mut entries = Vec::with_capacity(self.order.len());
+        for &index in &self.order.clone() {
+            let track = self.queue[index].clone();
+            let art = self.art_for(&track.art_key, &track.art);
+            entries.push(track.entry(current == Some(index), art, true));
+        }
+        self.queue_entries.set_vec(entries);
+        self.push_up_next();
+    }
+
+    /// The track after `index` in play order. `user` skips ignore "repeat one".
+    fn after(&self, index: usize, user: bool) -> Option<usize> {
+        if self.settings.repeat == 2 && !user {
+            return Some(index);
+        }
+        let position = self.order.iter().position(|&i| i == index)?;
+        match self.order.get(position + 1) {
+            Some(&next) => Some(next),
+            None if self.settings.repeat != 0 => self.order.first().copied(),
+            None => None,
+        }
+    }
+
+    fn before(&self, index: usize) -> Option<usize> {
+        let position = self.order.iter().position(|&i| i == index)?;
+        match position.checked_sub(1) {
+            Some(p) => self.order.get(p).copied(),
+            None if self.settings.repeat != 0 => self.order.last().copied(),
+            None => None,
+        }
+    }
+
+    fn play_list(&mut self, tracks: Vec<Track>, start: usize, shuffled: bool) {
+        if tracks.is_empty() {
+            return;
+        }
+        // The user chose something new: a fresh start for the failure count.
+        self.failures_in_row = 0;
+        self.queue = tracks;
+        let start = if shuffled {
+            self.settings.shuffle = true;
+            self.push_settings();
+            (random_seed() % self.queue.len() as u64) as usize
+        } else {
+            start.min(self.queue.len() - 1)
+        };
+        self.rebuild_order(start);
+        self.play_index(start);
+    }
+
+    /// "Reproducir a continuación": right after what is playing.
+    fn insert_next(&mut self, tracks: Vec<Track>) {
+        if tracks.is_empty() {
+            return;
+        }
+        let Some(current) = self.index else {
+            return self.play_list(tracks, 0, false);
+        };
+        let first_new = self.queue.len();
+        self.queue.extend(tracks);
+        let position = self.order.iter().position(|&i| i == current).map_or(self.order.len(), |p| p + 1);
+        let new: Vec<usize> = (first_new..self.queue.len()).collect();
+        let n = new.len();
+        self.order.splice(position..position, new);
+        self.render_queue();
+        self.preload_after(current);
+        self.notify(format!("{} a continuación", count(n, "canción", "canciones")));
+    }
+
+    fn append(&mut self, tracks: Vec<Track>) {
+        if tracks.is_empty() {
+            return;
+        }
+        if self.index.is_none() {
+            return self.play_list(tracks, 0, false);
+        }
+        let first_new = self.queue.len();
+        let n = tracks.len();
+        self.queue.extend(tracks);
+        self.order.extend(first_new..self.queue.len());
+        self.render_queue();
+        if let Some(current) = self.index {
+            self.preload_after(current);
+        }
+        self.notify(format!("{} en la cola", count(n, "canción añadida", "canciones añadidas")));
+    }
+
+    fn toggle_shuffle(&mut self) {
+        self.settings.shuffle = !self.settings.shuffle;
+        if let Some(current) = self.index {
+            self.rebuild_order(current);
+            self.preload_after(current);
+        }
+        self.push_settings();
+        self.persist_soon();
+    }
+
+    fn cycle_repeat(&mut self) {
+        self.settings.repeat = (self.settings.repeat + 1) % 3;
+        if let Some(current) = self.index {
+            self.preload_after(current);
+        }
+        self.push_settings();
+        self.persist_soon();
+        let label = ["Repetir: desactivado", "Repetir: toda la cola", "Repetir: una canción"][self.settings.repeat as usize];
+        self.notify(label.into());
+    }
+
+    // ---- playback --------------------------------------------------------------------------
+
+    fn activate_row(&mut self, row: usize) {
+        match self.rows.get(row) {
+            Some(Row::Dir(path)) => {
+                let path = path.clone();
+                self.open_dir(Some(path));
+            }
+            Some(Row::Track(i)) => {
+                let (tracks, start) = (self.tracks.clone(), *i);
+                self.play_list(tracks, start, false);
+            }
+            None => {}
+        }
+    }
+
+    fn play_all(&mut self, shuffled: bool) {
+        let tracks = self.tracks.clone();
+        self.play_list(tracks, 0, shuffled);
+    }
+
+    fn new_id(&mut self, index: usize) -> TrackId {
+        self.next_id += 1;
+        self.ids.insert(self.next_id, index);
+        self.next_id
+    }
+
+    fn play_index(&mut self, index: usize) {
+        let Some(track) = self.queue.get(index).cloned() else { return };
+        trace!("play {}", track.title);
+        let id = self.new_id(index);
+        let loading = matches!(&track.source, Source::YouTube { id, prefer_opus } if youtube::cached(id, *prefer_opus).is_none());
+        self.engine.send(Command::Load { id, source: track.source, autoplay: true, start_at: 0.0 });
+        self.set_current(index);
+        if loading {
+            if let Some(ui) = self.ui() {
+                ui.set_now_artist("Preparando audio de YouTube…".into());
+            }
+        }
+    }
+
+    fn set_current(&mut self, index: usize) {
+        self.index = Some(index);
+        // A new song: its lyrics (if the panel shows them).
+        self.lyrics_for = None;
+        self.lyrics = None;
+        self.lyrics_line = None;
+        let Some(track) = self.queue.get(index).cloned() else { return };
+        let art = self.art_for(&track.art_key, &track.art);
+        self.duration = track.duration;
+        self.position = 0.0;
+        if let Some(ui) = self.ui() {
+            ui.set_now_title(track.title.as_str().into());
+            ui.set_now_badge(format_badge(&track.source).into());
+            ui.set_now_artist(track.byline().into());
+            ui.set_has_now_cover(art.is_some());
+            ui.set_now_cover(art.clone().unwrap_or_default());
+            ui.set_error_text(SharedString::new());
+            ui.set_duration(track.duration.max(1.0) as f32);
+            ui.set_duration_text(library::format_time(track.duration).into());
+            ui.set_position(0.0);
+            ui.set_position_text("0:00".into());
+        }
+        self.mini.set_track_title(track.title.as_str().into());
+        self.mini.set_track_artist(track.byline().into());
+        self.mini.set_has_cover(art.is_some());
+        self.mini.set_cover(art.clone().unwrap_or_default());
+        self.mini.set_progress(0.0);
+        self.island.set_track_title(track.title.as_str().into());
+        self.island.set_track_artist(track.byline().into());
+        self.island.set_has_cover(art.is_some());
+        self.island.set_cover(art.unwrap_or_default());
+        self.island.set_progress(0.0);
+        self.island.set_elapsed("0:00".into());
+        self.island.set_remaining(library::format_time(self.duration.max(0.0)).into());
+        self.update_island();
+        self.apply_accent();
+        if self.big_picture || self.mini_open {
+            self.load_large_art();
+        }
+        self.push_up_next();
+        self.update_system_media();
+        self.push_now_favorite();
+        // Only the playing flag changes: update rows in place instead of re-rendering.
+        for row in 0..self.entries.row_count() {
+            let Some(Row::Track(i)) = self.rows.get(row) else { continue };
+            let Some(mut entry) = self.entries.row_data(row) else { continue };
+            let playing = self.tracks[*i].same(&track);
+            if entry.playing != playing {
+                entry.playing = playing;
+                self.entries.set_row_data(row, entry);
+            }
+        }
+        for (row, &queued) in self.order.iter().enumerate() {
+            if let Some(mut entry) = self.queue_entries.row_data(row) {
+                let playing = queued == index;
+                if entry.playing != playing {
+                    entry.playing = playing;
+                    self.queue_entries.set_row_data(row, entry);
+                }
+            }
+        }
+    }
+
+    fn preload_after(&mut self, index: usize) {
+        match self.after(index, false).and_then(|next| self.queue.get(next).cloned().map(|t| (next, t))) {
+            Some((next, track)) => {
+                self.engine.send(Command::ClearPreload);
+                let id = self.new_id(next);
+                self.engine.send(Command::Preload { id, source: track.source });
+            }
+            None => self.engine.send(Command::ClearPreload),
+        }
+    }
+
+    fn on_event(&mut self, event: Event) {
+        let Some(ui) = self.ui() else { return };
+        match event {
+            Event::Started { id, duration } => {
+                self.failures_in_row = 0;
+                self.ensure_lyrics();
+                self.begin_listen(id, duration);
+                trace!("started id={id}");
+                if let Some(&index) = self.ids.get(&id) {
+                    if self.index != Some(index) {
+                        self.set_current(index);
+                    }
+                    if let Some(track) = self.queue.get(index).cloned() {
+                        ui.set_now_artist(track.byline().into());
+                        self.auto_save(&track);
+                    }
+                    self.preload_after(index);
+                }
+                if duration > 0.0 {
+                    self.duration = duration;
+                    ui.set_duration(duration as f32);
+                    ui.set_duration_text(library::format_time(duration).into());
+                }
+                ui.set_position(0.0);
+                ui.set_position_text("0:00".into());
+            }
+            Event::Position { id, position, duration } => {
+                self.listen_progress(id, position, duration);
+                self.lyrics_progress(position);
+                self.position = position;
+                ui.set_position(position as f32);
+                if duration > 0.0 {
+                    self.duration = duration;
+                    ui.set_duration(duration as f32);
+                    ui.set_duration_text(library::format_time(duration).into());
+                }
+                ui.set_position_text(library::format_time(position).into());
+                if self.duration > 0.0 {
+                    self.island.set_progress((position / self.duration) as f32);
+                    self.mini.set_progress((position / self.duration) as f32);
+                    // The flyout's timeline: now and then, and after a jump.
+                    if (position - self.system_media_position).abs() > 5.0 {
+                        self.system_media_position = position;
+                        let playing = self.playing;
+                        if let Some(media) = &mut self.system_media {
+                            media.playback(playing, position);
+                        }
+                    }
+                    self.island.set_elapsed(library::format_time(position).into());
+                    self.island.set_remaining(library::format_time((self.duration - position).max(0.0)).into());
+                }
+            }
+            Event::Playing(playing) => {
+                self.playing = playing;
+                ui.set_playing(playing);
+                self.island.set_playing(playing);
+                self.mini.set_playing(playing);
+                let position = self.position;
+                if let Some(media) = &mut self.system_media {
+                    media.playback(playing, position);
+                }
+                ui.global::<Spin>().set_playing(playing);
+                self.island.global::<Spin>().set_playing(playing);
+                self.tray.set_playing(playing);
+            }
+            Event::Finished { .. } => {
+                self.end_listen(false);
+                ui.set_position(0.0);
+                // Nothing was preloaded (e.g. the next one failed): continue if the order allows.
+                if let Some(next) = self.index.and_then(|i| self.after(i, false)) {
+                    self.play_index(next);
+                }
+            }
+            Event::Error { id, message } => {
+                ui.set_error_text(message.as_str().into());
+                if let Some(&index) = self.ids.get(&id) {
+                    if Some(index) == self.index {
+                        // Skip a song that fails, but not a whole mix in a row: when YouTube is
+                        // blocking, every skip asks again and keeps the block going.
+                        self.failures_in_row += 1;
+                        if self.failures_in_row >= 2 {
+                            self.notify(message);
+                            self.engine.send(Command::Stop);
+                        } else if let Some(next) = self.after(index, true).filter(|&n| n != index) {
+                            self.play_index(next);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn toggle_play(&mut self) {
+        if self.index.is_some() {
+            self.engine.send(Command::Toggle);
+        } else {
+            self.play_all(false);
+        }
+    }
+
+    fn next(&mut self) {
+        self.failures_in_row = 0;
+        if let Some(next) = self.index.and_then(|i| self.after(i, true)) {
+            self.play_index(next);
+        }
+    }
+
+    fn previous(&mut self) {
+        let Some(index) = self.index else { return };
+        if self.position < 3.0 {
+            if let Some(previous) = self.before(index) {
+                return self.play_index(previous);
+            }
+        }
+        self.engine.send(Command::Seek(0.0));
+    }
+}
+
+/// The GPU scene renderer lives with the window's OpenGL context; the app hands it each frame.
+#[derive(Default)]
+struct SceneState {
+    renderer: Option<scenes::Renderer>,
+    frame: Option<scenes::Frame>,
+}
+
+thread_local! {
+    static SCENE: RefCell<SceneState> = RefCell::default();
+}
+
+/// Draws the visualizer scene into its texture right before Slint paints each frame, in Slint's
+/// own OpenGL context, and puts the texture on screen as an image.
+fn install_scenes(ui: &AppWindow) {
+    let weak = ui.as_weak();
+    let result = ui.window().set_rendering_notifier(move |state, api| match state {
+        slint::RenderingState::RenderingSetup => {
+            if let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = api {
+                let gl = unsafe { glow::Context::from_loader_function_cstr(|name| get_proc_address(name)) };
+                let renderer = unsafe { scenes::Renderer::new(gl) };
+                if let Err(error) = &renderer {
+                    engine::debug!("scenes unavailable: {error}");
+                }
+                SCENE.with(|s| s.borrow_mut().renderer = renderer.ok());
+            }
+        }
+        slint::RenderingState::BeforeRendering => {
+            let Some(ui) = weak.upgrade() else { return };
+            SCENE.with(|s| {
+                let s = &mut *s.borrow_mut();
+                let (Some(frame), Some(renderer)) = (&s.frame, s.renderer.as_mut()) else { return };
+                // Sharp: up to 1920 px wide (beyond that the eye can't tell, the GPU can);
+                // soft: about a third, which the stretch blurs.
+                let size = ui.window().size();
+                let scale = if frame.soft { 0.35 } else { (1920.0 / size.width.max(1) as f32).min(1.0) };
+                let (width, height) = ((size.width as f32 * scale) as u32, (size.height as f32 * scale) as u32);
+                let Some(output) = (unsafe { renderer.render(frame, width, height) }) else { return };
+                let image = |texture| unsafe {
+                    slint::BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(texture, output.size.into())
+                        .origin(slint::BorrowedOpenGLTextureOrigin::BottomLeft)
+                        .build()
+                };
+                ui.set_scene_a(image(output.texture));
+                if let Some(previous) = output.previous {
+                    ui.set_scene_b(image(previous));
+                }
+            });
+        }
+        slint::RenderingState::RenderingTeardown => SCENE.with(|s| *s.borrow_mut() = SceneState::default()),
+        _ => {}
+    });
+    if result.is_err() {
+        engine::debug!("this renderer has no OpenGL: no visualizer scenes");
+    }
+}
+
+fn spawn_art_worker() -> Sender<(String, ArtSource)> {
+    // A few workers: online pages ask for dozens of covers at once, and one download at a time
+    // left shelves grey for seconds.
+    let (tx, rx) = std::sync::mpsc::channel::<(String, ArtSource)>();
+    let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+    for n in 0..4 {
+        let rx = rx.clone();
+        std::thread::Builder::new()
+            .name(format!("zuno-art-{n}"))
+            .spawn(move || loop {
+                let Ok((key, source)) = rx.lock().map_err(|_| ()).and_then(|r| r.recv().map_err(|_| ())) else { return };
+                let pixels = art::load(&key, &source);
+                if slint::invoke_from_event_loop(move || {
+                    with_app(|app| app.art_arrived(key, pixels.map(Image::from_rgba8)));
+                })
+                .is_err()
+                {
+                    return;
+                }
+            })
+            .expect("art thread");
+    }
+    tx
+}
+
+/// How much of `query`'s words `candidate` has (0..1): every query word found (whole, or as the
+/// start of a longer word) counts, and covering more of the candidate scores a little higher.
+fn similarity(query: &str, candidate: &str) -> f32 {
+    let q: Vec<&str> = query.split(' ').filter(|w| !w.is_empty()).collect();
+    let c: Vec<&str> = candidate.split(' ').filter(|w| !w.is_empty()).collect();
+    if q.is_empty() || c.is_empty() {
+        return 0.0;
+    }
+    // The same word, or one the start of the other ("seconds" / "second").
+    let alike = |a: &str, b: &str| a == b || (a.len() >= 4 && b.starts_with(a)) || (b.len() >= 4 && a.starts_with(b));
+    let found = q.iter().filter(|w| c.iter().any(|t| alike(w, t))).count();
+    let covered = c.iter().filter(|t| q.iter().any(|w| alike(w, t))).count();
+    let share = found as f32 / q.len() as f32;
+    share * (0.8 + 0.2 * covered as f32 / c.len() as f32)
+}
+
+/// How well a heard name matches a real one: by its words, or by its sound with the spaces out
+/// ("100 drums" ≈ "100drum", "don bidon" ≈ "dont be dumb").
+fn name_score(heard: &str, real: &str) -> f32 {
+    let compact = |s: &str| phonetic(&s.replace(' ', ""));
+    similarity(heard, real).max(sound_alike(&compact(heard), &compact(real)))
+}
+
+/// An album named by a part of its name ("gta vi" in "last thing you need from gtavi the album").
+fn part_of(heard: &str, real: &str) -> f32 {
+    let (h, r) = (heard.replace(' ', ""), real.replace(' ', ""));
+    if h.len() >= 4 && r.contains(&h) { 0.9 } else { 0.0 }
+}
+
+/// A title without its guests ("blur feat foster the people" → "blur"): a guest's name is not
+/// the song's.
+fn bare_title(title: &str) -> String {
+    [" feat ", " ft ", " featuring ", " with "].iter().fold(title.to_string(), |t, cut| t.split(cut).next().unwrap_or(&t).trim().to_string())
+}
+
+/// What is said for what is written: "cien" → "100", "gta" → "grand theft auto".
+fn spoken(query: &str) -> String {
+    query
+        .split(' ')
+        .map(|w| match w {
+            "cien" => "100",
+            "mil" => "1000",
+            "6" => "vi",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// "212 MB".
+fn format_size(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64).replace('.', ",")
+    } else {
+        format!("{} MB", bytes >> 20)
+    }
+}
+
+fn main() -> Result<(), slint::PlatformError> {
+    // Files from Explorer ("Koda.exe file.mp3", or "--enqueue" for "Añadir a la cola de Koda").
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let enqueue = args.iter().any(|a| a == "--enqueue");
+    let launch_files: Vec<PathBuf> = args.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from).filter(|p| p.exists()).collect();
+    let message = if launch_files.is_empty() {
+        "show".to_string()
+    } else {
+        let kind = if enqueue { "enqueue" } else { "open" };
+        std::iter::once(kind.to_string()).chain(launch_files.iter().map(|p| p.display().to_string())).collect::<Vec<_>>().join("\n")
+    };
+    // Koda is already running: it gets the files (or comes to the front) and this launch ends.
+    if !platform::first_instance(&message) {
+        return Ok(());
+    }
+    platform::register_file_types();
+    platform::precise_timers();
+    // Before any window: Windows names Koda by this (media flyout, taskbar).
+    platform::register_identity(include_bytes!("../ui/icons/koda-256.png"));
+    // ...and finds that name through a Start menu shortcut with the same ID.
+    platform::ensure_start_menu_shortcut();
+    // Menus dark like the rest of the app.
+    platform::dark_menus();
+    let ui = AppWindow::new()?;
+    let island = Island::new()?;
+    let mini = MiniPlayer::new()?;
+    let tray = Tray::new()?;
+    let settings = Settings::load();
+
+    let weak = ui.as_weak();
+    let engine = engine::spawn(move |event| {
+        let _ = weak.upgrade_in_event_loop(move |_| with_app(|app| app.on_event(event)));
+    });
+    // ZUNO_MUTE (testing aid): play silently.
+    let volume = if std::env::var_os("ZUNO_MUTE").is_some() { 0.0 } else { settings.volume / 100.0 };
+    engine.send(Command::Volume(volume));
+    engine.send(Command::Rate(settings.rate));
+    engine.send(Command::Effects(settings.effects.clone()));
+    engine.send(Command::Crossfade(Duration::from_secs_f32(settings.crossfade)));
+
+    let (presets, band_labels) = match vlc::get() {
+        Ok(vlc) => (vlc.equalizer_presets(), vlc.band_frequencies().into_iter().map(band_label).collect()),
+        Err(error) => {
+            ui.set_error_text(error.into());
+            (Vec::new(), ["60", "170", "310", "600", "1k", "3k", "6k", "12k", "14k", "16k"].map(String::from).to_vec())
+        }
+    };
+    ui.set_eq_presets(strings(presets.iter().map(|p| p.name.clone())));
+    ui.set_volume(settings.volume);
+    ui.set_sort_options(strings(SORT_OPTIONS.map(String::from)));
+    ui.set_island_positions(strings(island::POSITIONS.map(String::from)));
+    ui.set_save_formats(strings(SAVE_FORMATS.map(String::from)));
+    ui.set_limit_options(strings(LIMITS.map(|l| l.0.to_string())));
+    youtube::set_cache_limit(limit_bytes(settings.cache_limit));
+
+    let entries = Rc::new(VecModel::<Entry>::default());
+    let cards = Rc::new(VecModel::<Card>::default());
+    let shelf = Rc::new(VecModel::<Card>::default());
+    ui.set_shelf(ModelRc::from(shelf.clone()));
+    let stats_songs = Rc::new(VecModel::<StatRow>::default());
+    let stats_artists = Rc::new(VecModel::<StatRow>::default());
+    ui.set_stats_songs(ModelRc::from(stats_songs.clone()));
+    ui.set_stats_artists(ModelRc::from(stats_artists.clone()));
+    ui.set_stats_periods(strings(stats::PERIODS.iter().map(|p| p.0.to_string())));
+    ui.set_visualizer_names(strings(visual::names()));
+    let queue_entries = Rc::new(VecModel::<Entry>::default());
+    ui.set_entries(ModelRc::from(entries.clone()));
+    ui.set_cards(ModelRc::from(cards.clone()));
+    ui.set_queue_entries(ModelRc::from(queue_entries.clone()));
+    let spectrum_model = Rc::new(VecModel::from(vec![0.0f32; 2 * spectrum::BANDS]));
+    install_scenes(&ui);
+    ui.set_spectrum(ModelRc::from(spectrum_model.clone()));
+    island.set_levels(ModelRc::from(spectrum_model.clone()));
+    let start_dir = settings.last_dir.clone().filter(|d| d.is_dir()).or_else(dirs::audio_dir);
+
+    APP.with(|app| {
+        *app.borrow_mut() = Some(App {
+            ui: ui.as_weak(),
+            island: island.clone_strong(),
+            tray: tray.clone_strong(),
+            engine,
+            draft: settings.effects.clone(),
+            draft_rate: settings.rate,
+            settings,
+            save_timer: Timer::default(),
+            notice_timer: Timer::default(),
+            island_timer: Timer::default(),
+            storage: StorageUsage::default(),
+            storage_busy: false,
+            brand_accent: std::cell::Cell::new(None),
+            accent_now: std::cell::Cell::new(None),
+            accent_to: std::cell::Cell::new(None),
+            accent_timer: Timer::default(),
+            mini: mini.clone_strong(),
+            mini_open: false,
+            big_picture: false,
+            large_art_for: None,
+            analyser: None,
+            system_media: None,
+            favorite_keys: HashSet::new(),
+            system_media_position: 0.0,
+            last_media_action: None,
+            analyser_starting: false,
+            spectrum_timer: Timer::default(),
+            spectrum_levels: [0.0; spectrum::BANDS],
+            beat: spectrum::Beat::default(),
+            spectrum_model: spectrum_model.clone(),
+            presets,
+            band_labels,
+            songs: index::load_cache(),
+            scanning: false,
+            playlists: playlists::load(),
+            downloads: youtube::load_downloads(),
+            fingerprints: HashMap::new(),
+            yt_ids: HashMap::new(),
+            dir: start_dir,
+            dir_items: Vec::new(),
+            folder_meta: HashMap::new(),
+            yt_results: Vec::new(),
+            yt_busy: false,
+            failures_in_row: 0,
+            lyrics_open: false,
+            lyrics_for: None,
+            lyrics: None,
+            lyrics_line: None,
+            scroll_memory: HashMap::new(),
+            assistant: None,
+            voice_hotkey: None,
+            voice_ducked: false,
+            voice_unmute_to: None,
+            voice_seq: 0,
+            voice_last: None,
+            duck_level: 1.0,
+            duck_fade: None,
+            duck_timer: Timer::default(),
+            pending_open: Vec::new(),
+            pending_enqueue: false,
+            open_timer: Timer::default(),
+            director: visual::Director::default(),
+            scene_data: Vec::new(),
+            scene_palette: scenes::colours((0x2d, 0xd4, 0xbf)),
+            scene_palette_for: None,
+            scene_cover: Vec::new(),
+            scene_clock: std::time::Instant::now(),
+            scene_last: std::time::Instant::now(),
+            scene_travel: 0.0,
+            listening: None,
+            song_stats: HashMap::new(),
+            utc_offset: platform::utc_offset(),
+            stats_period: 0,
+            stats_tracks: Vec::new(),
+            stats_artist_names: Vec::new(),
+            stats_songs,
+            stats_artists,
+            stats_art: Vec::new(),
+            yt_artists: Vec::new(),
+            yt_playlists: Vec::new(),
+            artist_pages: HashMap::new(),
+            online_lists: HashMap::new(),
+            artist_genres: HashMap::new(),
+            genre_shelves: HashMap::new(),
+            online_pending: HashSet::new(),
+            online_failed: HashSet::new(),
+            shelves: Vec::new(),
+            shelf_tab: 0,
+            shelf,
+            shelf_art: Vec::new(),
+            shelf_views: Vec::new(),
+            shelf_cards: Vec::new(),
+            header_key: None,
+            followed: follow::load(),
+            home_stamp: None,
+            home_recent: Vec::new(),
+            home_online: Vec::new(),
+            explore: None,
+            explore_loading: false,
+            mood_pages: HashMap::new(),
+            home_favorites: Vec::new(),
+            home_top_artists: Vec::new(),
+            artist_channels: follow::load_channels(),
+            home_models: Vec::new(),
+            home_targets: Vec::new(),
+            home_cards: Vec::new(),
+            home_more: Vec::new(),
+            home_art: Vec::new(),
+            view: View::Home,
+            history: Vec::new(),
+            search: String::new(),
+            tracks: Vec::new(),
+            rows: Vec::new(),
+            card_views: Vec::new(),
+            row_art: Vec::new(),
+            card_art: Vec::new(),
+            entries,
+            cards,
+            art: HashMap::new(),
+            art_requested: HashSet::new(),
+            art_tx: spawn_art_worker(),
+            queue: Vec::new(),
+            order: Vec::new(),
+            index: None,
+            ids: HashMap::new(),
+            next_id: 0,
+            queue_entries,
+            playing: false,
+            position: 0.0,
+            duration: 0.0,
+        })
+    });
+
+    // ---- main window ----
+    ui.on_navigate(|page| with_app(|app| {
+        trace!("nav {page}");
+        let view = match page.as_str() {
+            "home" => View::Home,
+            "albums" => View::Albums,
+            "artists" => View::Artists,
+            "genres" => View::Genres,
+            "youtube" => View::YouTube,
+            "settings" => View::Settings,
+            "stats" => View::Stats,
+            "folders" => {
+                let dir = app.dir.clone();
+                app.open_dir(dir);
+                return;
+            }
+            _ => View::Songs,
+        };
+        app.go(view);
+    }));
+    ui.on_back(|| with_app(App::back));
+    ui.on_action(|| with_app(App::action));
+    ui.on_search(|text| with_app(|app| app.search(text.to_string())));
+    ui.on_activate(|row| with_app(|app| app.activate_row(row as usize)));
+    ui.on_activate_card(|i| with_app(|app| {
+        if let Some(view) = app.card_views.get(i as usize).cloned() {
+            app.go(view);
+        }
+    }));
+    ui.on_play_all(|shuffled| with_app(|app| app.play_all(shuffled)));
+    ui.on_opus_toggled(|on| with_app(|app| app.setting_bool("opus", on)));
+    ui.on_toggle_play(|| with_app(App::toggle_play));
+    ui.on_next(|| with_app(App::next));
+    ui.on_previous(|| with_app(App::previous));
+    ui.on_seek(|seconds| with_app(|app| app.engine.send(Command::Seek(seconds as f64))));
+    ui.on_volume_changed(|volume| with_app(|app| {
+        let volume = volume.round();
+        if volume != app.settings.volume {
+            app.settings.volume = volume;
+            app.engine.send(Command::Volume(volume / 100.0));
+            app.persist_soon();
+        }
+    }));
+    ui.on_effect_toggled(|group, on| with_app(|app| app.effect_toggled(&group, on)));
+    ui.on_effect_changed(|group, index, value| with_app(|app| app.effect_changed(&group, index as usize, value)));
+    ui.on_eq_preset(|index| with_app(|app| app.apply_preset(index as usize)));
+    ui.on_effects_apply(|| with_app(App::effects_apply));
+    ui.on_effects_discard(|| with_app(App::effects_discard));
+    ui.on_sort_changed(|key, descending| with_app(|app| app.sort_changed(key, descending)));
+    ui.on_toggle_shuffle(|| with_app(App::toggle_shuffle));
+    ui.on_cycle_repeat(|| with_app(App::cycle_repeat));
+    ui.on_queue_activate(|row| with_app(|app| {
+        if let Some(&index) = app.order.get(row as usize) {
+            app.play_index(index);
+        }
+    }));
+    ui.on_queue_action(|row, action| with_app(|app| app.queue_action(row.max(0) as usize, &action)));
+    ui.on_queue_to_playlist(|row, playlist| with_app(|app| app.queue_to_playlist(row.max(0) as usize, playlist)));
+    ui.on_queue_move(|from, to| with_app(|app| app.queue_move(from.max(0) as usize, to.max(0) as usize)));
+    ui.on_toggle_queue_compact(|| with_app(|app| {
+        app.settings.queue_compact = !app.settings.queue_compact;
+        app.persist_soon();
+        app.push_settings();
+    }));
+    ui.on_lyrics_toggled(|open| with_app(|app| app.lyrics_toggled(open)));
+    ui.on_home_mood(|index, genre| with_app(|app| app.open_mood(index.max(0) as usize, genre)));
+    ui.on_big_lyrics_toggled(|on| with_app(|app| {
+        app.settings.big_lyrics = on;
+        app.persist_soon();
+        app.push_settings();
+        app.ensure_lyrics();
+    }));
+    ui.on_big_toggle_window(|| with_app(|app| {
+        app.settings.big_windowed = !app.settings.big_windowed;
+        app.persist_soon();
+        app.push_settings();
+        if app.big_picture {
+            if let Some(ui) = app.ui() {
+                ui.window().set_fullscreen(!app.settings.big_windowed);
+            }
+        }
+    }));
+    ui.on_lyrics_nudge(|step| with_app(|app| app.lyrics_nudge(step)));
+    ui.on_setting_bool(|key, value| with_app(|app| app.setting_bool(&key, value)));
+    ui.on_setting_int(|key, value| with_app(|app| app.setting_int(&key, value)));
+    ui.on_setting_float(|key, value| with_app(|app| app.setting_float(&key, value)));
+    ui.on_add_library_folder(|| with_app(App::add_library_folder));
+    ui.on_rescan(|| with_app(App::rescan));
+    ui.on_clear_cache(|| with_app(App::clear_cache));
+    ui.on_set_app_color(|color| with_app(|app| app.set_app_color((color.red(), color.green(), color.blue()))));
+    // Following the Windows accent: pick up a change made in Windows settings within seconds.
+    let accent_watch = Timer::default();
+    accent_watch.start(TimerMode::Repeated, Duration::from_secs(3), || {
+        with_app(|app| {
+            if app.settings.windows_accent {
+                app.apply_accent();
+            }
+        })
+    });
+    ui.on_open_playlist(|i| with_app(|app| app.open_playlist(i as usize)));
+    ui.on_new_playlist(|| with_app(|app| {
+        let index = app.new_playlist(Vec::new());
+        app.open_playlist(index);
+    }));
+    ui.on_rename_playlist(|name| with_app(|app| app.rename_playlist(name.to_string())));
+    ui.on_delete_playlist(|| with_app(App::delete_playlist));
+    ui.on_row_action(|row, action| with_app(|app| app.row_action(row as usize, &action)));
+    ui.on_row_to_playlist(|row, list| with_app(|app| {
+        let tracks = app.row_track(row as usize).into_iter().collect();
+        app.add_to_playlist(tracks, list);
+    }));
+    ui.on_card_action(|card, action| with_app(|app| app.card_action(card as usize, &action)));
+    ui.on_shelf_tab_changed(|tab| with_app(|app| app.shelf_tab_changed(tab.max(0) as usize)));
+    ui.on_activate_shelf(|i| with_app(|app| {
+        if let Some(view) = app.shelf_views.get(i as usize).cloned() {
+            app.go(view);
+        }
+    }));
+    ui.on_online_action(|action| with_app(|app| app.online_action(&action)));
+    ui.on_cycle_visualizer(|step| with_app(|app| {
+        // Through the scenes only (skipping "none"), wrapping around.
+        let count = visual::count() as i32;
+        let current = app.visual_kind() as i32;
+        let next = (current - 1 + step).rem_euclid(count - 1) + 1;
+        app.setting_int("visualizer", next);
+    }));
+    ui.on_home_activate(|shelf, card| with_app(|app| app.home_activate(shelf.max(0) as usize, card.max(0) as usize)));
+    ui.on_home_action(|shelf, card, action| with_app(|app| app.home_action(shelf.max(0) as usize, card.max(0) as usize, &action)));
+    ui.on_home_more(|shelf| with_app(|app| app.home_more(shelf.max(0) as usize)));
+    ui.on_shelf_action(|card, action| with_app(|app| app.shelf_action(card.max(0) as usize, &action)));
+    ui.on_stats_period_changed(|period| with_app(|app| {
+        app.stats_period = (period.max(0) as usize).min(stats::PERIODS.len() - 1);
+        app.refresh_stats();
+    }));
+    ui.on_stats_play(|i| with_app(|app| {
+        let tracks = app.stats_tracks.clone();
+        app.play_list(tracks, i.max(0) as usize, false);
+    }));
+    ui.on_stats_artist(|i| with_app(|app| app.open_stats_artist(i.max(0) as usize)));
+    ui.on_clear_history(|| with_app(|app| {
+        stats::clear();
+        app.song_stats.clear();
+        app.notify("Historial de escucha borrado".into());
+        app.render();
+    }));
+    ui.on_card_to_playlist(|card, list| with_app(|app| {
+        if let Some(view) = app.card_views.get(card as usize).cloned() {
+            let tracks = app.tracks_of(&view);
+            app.add_to_playlist(tracks, list);
+        }
+    }));
+
+    // Closing: keep playing in the tray when background playback is on, otherwise quit.
+    ui.window().on_close_requested(|| {
+        let mut background = false;
+        with_app(|app| background = app.settings.background);
+        if !background {
+            let _ = slint::quit_event_loop();
+        }
+        CloseRequestResponse::HideWindow
+    });
+
+    // ---- island ----
+    island.on_toggle_play(|| with_app(App::toggle_play));
+    island.on_next(|| with_app(App::next));
+    island.on_previous(|| with_app(App::previous));
+    island.on_open_app(|| with_app(|app| app.show_main()));
+    // Grow the clickable shape at once when opening; shrink it once the closing animation is done.
+    island.on_open_changed(|open| with_app(|app| {
+        // Cheap when the style is intact; restores it if the toolkit rewrote it.
+        platform::make_tool_window(app.island.window());
+        app.update_spectrum();
+        if open {
+            app.island_timer.stop();
+            island::shape(&app.island, true);
+        } else {
+            app.island_timer.start(TimerMode::SingleShot, Duration::from_millis(320), || {
+                with_app(|app| {
+                    if !app.island.get_open() {
+                        island::shape(&app.island, false);
+                    }
+                })
+            });
+        }
+    }));
+    island.on_drag_by(|dx, dy| with_app(|app| {
+        trace!("island drag by {dx:.0},{dy:.0}");
+        island::drag_by(&app.island, dx, dy)
+    }));
+    island.on_drag_ended(|| with_app(|app| {
+        trace!("island drag ended");
+        app.settings.island_custom = Some(island::end_drag(&app.island));
+        app.persist_soon();
+    }));
+
+    // ---- Big Picture and mini player ----
+    ui.on_toggle_big_picture(|| with_app(|app| {
+        let on = !app.big_picture;
+        app.set_big_picture(on);
+    }));
+    ui.on_mini_player(|| with_app(App::open_mini));
+    ui.on_toggle_now_favorite(|| with_app(|app| {
+        if let Some(track) = app.index.and_then(|i| app.queue.get(i)).cloned() {
+            app.toggle_favorite(&track);
+        }
+    }));
+    ui.on_play_up_next(|i| with_app(|app| app.play_up_next(i.max(0) as usize)));
+    mini.on_toggle_play(|| with_app(App::toggle_play));
+    mini.on_next(|| with_app(App::next));
+    mini.on_previous(|| with_app(App::previous));
+    mini.on_restore(|| with_app(App::close_mini));
+    mini.on_drag_by(|dx, dy| with_app(|app| mini::drag_by(&app.mini, dx, dy)));
+    // Resized: remember the size and keep the grown window on screen.
+    mini.on_resized(|| with_app(|app| {
+        app.settings.mini_side = app.mini.get_side();
+        app.settings.mini_position = Some(mini::position(&app.mini));
+        mini::place(&app.mini, app.settings.mini_position);
+        app.persist_soon();
+    }));
+    mini.on_drag_ended(|| with_app(|app| {
+        app.settings.mini_position = Some(mini::position(&app.mini));
+        app.persist_soon();
+    }));
+
+    // ---- tray ----
+    tray.on_show_app(|| with_app(|app| app.show_main()));
+    tray.on_toggle_play(|| with_app(App::toggle_play));
+    tray.on_next(|| with_app(App::next));
+    tray.on_previous(|| with_app(App::previous));
+    tray.on_toggle_island(|| with_app(|app| {
+        let on = !app.settings.island;
+        app.setting_bool("island", on);
+    }));
+    tray.on_quit(|| {
+        let _ = slint::quit_event_loop();
+    });
+
+    // With ZUNO_UI_DEBUG: report every time the UI thread stops answering for more than 50 ms,
+    // whatever the cause (our code, layout, rendering).
+    let stall_watch = Timer::default();
+    let frame_report = Timer::default();
+    if ui_debug() {
+        let loop_max = Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let last = std::cell::Cell::new(std::time::Instant::now());
+        let max = loop_max.clone();
+        // Frames per window every 2 s: how many, the longest gap between two, and render time.
+        let main_frames = frame_probe(ui.window());
+        let island_frames = frame_probe(island.window());
+        let (main_probe, island_probe) = (main_frames.clone(), island_frames.clone());
+        stall_watch.start(TimerMode::Repeated, Duration::from_millis(10), move || {
+            let now = std::time::Instant::now();
+            let gap = now - last.replace(now);
+            max.set(max.get().max(gap));
+            if gap.as_millis() > 50 {
+                // Where the stall began relative to each window's last finished frame: a stall
+                // starting right after a frame is the buffer swap waiting on the display.
+                let start = now - gap;
+                let after = |probe: &FrameProbe| match probe.0.borrow().last_frame {
+                    Some(t) if t <= now => format!("{:+} ms", t.saturating_duration_since(start).as_millis() as i64 - start.saturating_duration_since(t).as_millis() as i64),
+                    _ => "-".into(),
+                };
+                trace!("ui-stall {} ms (last frame end vs stall start: main {}, island {})", gap.as_millis(), after(&main_probe), after(&island_probe));
+            }
+        });
+        frame_report.start(TimerMode::Repeated, Duration::from_secs(2), move || {
+            trace!(
+                "frames main {} | island {} | loop max gap {} ms",
+                main_frames.take_report(),
+                island_frames.take_report(),
+                loop_max.replace(Duration::ZERO).as_millis()
+            );
+        });
+    }
+
+    // Testing aid: ZUNO_WINDOW_SIZE=400x820 opens the window at that logical size.
+    if let Some((w, h)) = std::env::var("ZUNO_WINDOW_SIZE").ok().and_then(|v| {
+        let (w, h) = v.split_once('x')?;
+        Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))
+    }) {
+        ui.window().set_size(slint::LogicalSize::new(w, h));
+    }
+    ui.show()?;
+    youtube::update_ytdlp_weekly();
+    // The native window only exists once the event loop runs: register with the system media
+    // controls a moment later.
+    Timer::single_shot(Duration::from_millis(300), || with_app(|app| app.register_system_media(10)));
+    platform::listen_media_keys(|key| {
+        use system_media::Action;
+        let action = match key {
+            platform::MediaKey::PlayPause => Action::Toggle,
+            platform::MediaKey::Next => Action::Next,
+            platform::MediaKey::Previous => Action::Previous,
+            platform::MediaKey::Stop => Action::Stop,
+        };
+        let _ = slint::invoke_from_event_loop(move || with_app(|app| app.media_action(action)));
+    });
+    with_app(|app| {
+        app.rebuild_fingerprints();
+        app.refresh_favorites();
+        app.save_playlists();
+        app.push_settings();
+        app.apply_accent();
+        app.refresh_storage();
+        app.push_effect_models();
+        app.render();
+        app.rescan();
+        app.update_island();
+        app.update_tray();
+        if app.settings.voice {
+            app.start_voice();
+        }
+        if !launch_files.is_empty() {
+            app.open_paths(launch_files.clone(), false);
+        }
+        // Testing aid: start playing the library at once.
+        if std::env::var_os("ZUNO_AUTOPLAY").is_some() {
+            app.go(View::Songs);
+            app.play_all(false);
+            // ZUNO_AUTOPLAY=big / =mini also opens Big Picture / the mini player once it plays.
+            let mode = std::env::var("ZUNO_AUTOPLAY").unwrap_or_default();
+            if mode == "big" || mode == "mini" {
+                Timer::single_shot(Duration::from_secs(3), move || {
+                    with_app(|app| if mode == "big" { app.set_big_picture(true) } else { app.open_mini() })
+                });
+            }
+        }
+        std::thread::spawn(|| {
+            let per_song = stats::per_song(&stats::load());
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.song_stats = per_song;
+                    if !matches!(app.view, View::Settings | View::Stats) {
+                        app.render();
+                    }
+                })
+            });
+        });
+        // For testing: ZUNO_OPEN=yt:<query> opens a YouTube Music search.
+        if let Some(query) = std::env::var("ZUNO_OPEN").ok().and_then(|v| v.strip_prefix("yt:").map(str::to_string)) {
+            app.go(View::YouTube);
+            app.search(query);
+        }
+    });
+
+    // Later launches (another double click in Explorer) hand their files to this one.
+    platform::listen_for_instances(|message| {
+        let _ = slint::invoke_from_event_loop(move || with_app(|app| app.instance_message(message)));
+    });
+    // Files dropped on the window go to the queue, as in VLC.
+    {
+        use slint::winit_030::winit::event::WindowEvent;
+        use slint::winit_030::{WinitWindowAccessor, WinitWindowEventResult};
+        ui.window().on_winit_window_event(|_, event| {
+            match event {
+                WindowEvent::HoveredFile(_) => {
+                    let _ = slint::invoke_from_event_loop(|| with_app(|app| app.ui().map_or((), |ui| ui.set_drop_hover(true))));
+                }
+                WindowEvent::HoveredFileCancelled => {
+                    let _ = slint::invoke_from_event_loop(|| with_app(|app| app.ui().map_or((), |ui| ui.set_drop_hover(false))));
+                }
+                WindowEvent::DroppedFile(path) => {
+                    let path = path.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_app(|app| {
+                            if let Some(ui) = app.ui() {
+                                ui.set_drop_hover(false);
+                            }
+                            app.open_paths(vec![path], true);
+                        })
+                    });
+                }
+                _ => {}
+            }
+            WinitWindowEventResult::Propagate
+        });
+    }
+    ui.on_make_default(|| with_app(|app| {
+        platform::open_default_apps();
+        app.notify("En Windows, elige Koda para cada tipo de archivo de audio".into());
+    }));
+
+    let result = slint::run_event_loop_until_quit();
+    with_app(|app| {
+        app.assistant = None;
+        app.voice_hotkey = None;
+        app.end_listen(true);
+        app.settings.save();
+        app.engine.send(Command::Stop);
+    });
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spoken_names_find_their_songs() {
+        assert!(name_score(&spoken("100 drums"), "100drum") >= 0.8, "{}", name_score("100 drums", "100drum"));
+        assert!(name_score(&spoken("cien drum"), "100drum") >= 0.8);
+        assert!(name_score("don bidon", "dont be dumb") >= 0.6, "{}", name_score("don bidon", "dont be dumb"));
+        assert!(name_score("sacrite herz club", "sacred hearts club") >= 0.6, "{}", name_score("sacrite herz club", "sacred hearts club"));
+        assert!(name_score("easier", "hot soup") < 0.5);
+        assert!(part_of(&spoken("gta 6"), "last thing you need from gtavi the album") >= 0.85);
+        assert!(name_score("the foster the people", &bare_title("blur feat foster the people")) < 0.85);
+        assert!(name_score("conna brisa", "con la brisa") >= 0.78, "{}", name_score("conna brisa", "con la brisa"));
+        let together = 0.9 * name_score("100 drums amaray", "100drum amaarae");
+        assert!(together >= 0.78, "{together}");
+    }
+
+    #[test]
+    fn misheard_names_sound_alike() {
+        let alike = |a: &str, b: &str| sound_alike(&phonetic(a), &phonetic(b));
+        assert!(alike("escrimic", "skrillex") >= 0.6, "{}", alike("escrimic", "skrillex"));
+        assert!(alike("de weekend", "the weeknd") >= 0.6, "{}", alike("de weekend", "the weeknd"));
+        assert!(alike("coldplay", "skrillex") < 0.6);
+        assert!(alike("amarae", "amaarae") >= 0.8);
+    }
+
+    #[test]
+    fn wheel_steps_are_round_numbers() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        assert!(close(nice_step(-20.0, 20.0), 1.0));
+        assert!(close(nice_step(0.0, 1.0), 0.025));
+        assert!(close(nice_step(0.0, 24.0), 0.5));
+    }
+
+    #[test]
+    fn hex_colours_parse_both_ways() {
+        assert_eq!(parse_hex("#2DD4BF"), Some((0x2d, 0xd4, 0xbf)));
+        assert_eq!(parse_hex("f80"), Some((0xff, 0x88, 0x00)));
+        assert_eq!(parse_hex("#12345"), None);
+        assert_eq!(parse_hex("#zzzzzz"), None);
+        assert_eq!(to_hex((0x2d, 0xd4, 0xbf)), "#2dd4bf");
+    }
+
+    #[test]
+    fn fingerprints_ignore_features_and_decoration() {
+        assert_eq!(fingerprint("Foster The People", "Sit Next to Me"), fingerprint("Foster the People", "Sit Next To Me (Official Audio)"));
+        assert_eq!(fingerprint("Rocky & Tokischa", "FLACKITO JODYE (feat. Tokischa)"), fingerprint("Rocky", "Flackito Jodye"));
+        assert_ne!(fingerprint("Coldplay", "Clocks"), fingerprint("Coldplay", "Yellow"));
+    }
+}

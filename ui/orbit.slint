@@ -1,0 +1,396 @@
+// Órbita: the animated wallpaper of Big Picture (Ajustes > Pantalla completa > Fondo animado
+// Órbita). Everything about it lives in this file, so it can keep evolving without touching the
+// rest of the app: the 3D helpers (Stroke, Ring3D) and the scene (Orbit). The app passes it the
+// spectrum levels and the music analysis from Rust (spectrum.rs: `Beat`); it only shares the
+// design tokens.
+//
+// Performance notes, measured in release on an iGPU at 2560x1440:
+// - the cost is the number of shapes (each a path with its own gradient): keep rings at
+//   24-36 segments, and switch off (visible: false) whatever the current mode does not show;
+// - never put `opacity` < 1 on the whole scene: Slint then renders it into an extra full-screen
+//   layer every frame. Darken colours instead (`dim`, `fade`).
+
+import { Theme, Space, Motion, Perf } from "design.slint";
+
+// A straight stroke between two points, the building block of the 3D scene below.
+component Stroke inherits Rectangle {
+    in property <length> x0;
+    in property <length> y0;
+    in property <length> x1;
+    in property <length> y1;
+    in property <length> thickness;
+    in property <brush> paint;
+    /// Round ends (spectrum bars); square ones join into a smooth band (rings).
+    in property <bool> round: true;
+    property <float> dx: (root.x1 - root.x0) / 1px;
+    property <float> dy: (root.y1 - root.y0) / 1px;
+    // The bar is a child: a rotation set on a component's own root is not applied.
+    Rectangle {
+        width: root.thickness;
+        height: max(root.thickness, sqrt(root.dx * root.dx + root.dy * root.dy) * 1px);
+        x: (root.x0 + root.x1) / 2 - self.width / 2;
+        y: (root.y0 + root.y1) / 2 - self.height / 2;
+        // A vertical bar turned by θ points along (−sin θ, cos θ).
+        transform-rotation: atan2(-root.dx, root.dy);
+        border-radius: root.round ? self.width / 2 : 0px;
+        background: root.paint;
+    }
+}
+
+// A metal ring in space: a circle of short strokes turned by `pitch` (about the horizontal axis)
+// and `yaw` (about the vertical axis), seen in perspective from `depth`. Near segments are
+// thicker and brighter, far ones fade; a glint travels round as `roll` turns it.
+component Ring3D inherits Rectangle {
+    in property <length> cx;
+    in property <length> cy;
+    in property <length> radius;
+    in property <length> depth;
+    in property <angle> pitch;
+    in property <angle> yaw;
+    in property <angle> roll;
+    in property <int> count: 48;
+    in property <length> thickness: 3px;
+    in property <color> tint;
+    in property <float> strength: 1;
+    in property <angle> light: -50deg;
+    property <float> cp: cos(root.pitch);
+    property <float> sp: sin(root.pitch);
+    property <float> cw: cos(root.yaw);
+    property <float> sw: sin(root.yaw);
+    for i in root.count: Stroke {
+        property <angle> a0: i * 360deg / root.count + root.roll;
+        // Slightly overlapping segments: a continuous band.
+        property <angle> a1: self.a0 + 360deg / root.count * 1.06;
+        property <float> u0: cos(self.a0) * root.cw + sin(self.a0) * root.sp * root.sw;
+        property <float> v0: sin(self.a0) * root.cp;
+        property <float> w0: -cos(self.a0) * root.sw + sin(self.a0) * root.sp * root.cw;
+        property <float> u1: cos(self.a1) * root.cw + sin(self.a1) * root.sp * root.sw;
+        property <float> v1: sin(self.a1) * root.cp;
+        property <float> w1: -cos(self.a1) * root.sw + sin(self.a1) * root.sp * root.cw;
+        property <float> k0: root.depth / (root.depth + root.radius * self.w0);
+        property <float> k1: root.depth / (root.depth + root.radius * self.w1);
+        // 1 at the front of the ring, 0 at the back.
+        property <float> near: clamp(0.5 - self.w0 * 0.5, 0, 1);
+        property <float> glint: pow(max(0, cos(self.a0 - root.roll - root.light)), 14);
+        x0: root.cx + root.radius * self.u0 * self.k0;
+        y0: root.cy + root.radius * self.v0 * self.k0;
+        x1: root.cx + root.radius * self.u1 * self.k1;
+        y1: root.cy + root.radius * self.v1 * self.k1;
+        thickness: root.thickness * self.k0;
+        round: false;
+        // A metal tube: dark edges, a bright line along the middle (the gradient runs across the
+        // stroke), and a glint that travels round. Opaque colours, darkened instead of made
+        // transparent: overlapping segments then join seamlessly, and nothing needs blending.
+        // (`darker(f)` divides the brightness by 1 + f.)
+        property <float> light: clamp(root.strength * (0.35 + 0.65 * self.near), 0.04, 1);
+        property <float> shine: clamp(self.light * (0.55 + 0.45 * self.glint), 0.04, 1);
+        paint: @linear-gradient(90deg,
+            root.tint.darker(2.2 / self.light - 1) 0%,
+            #ffffff.darker(1 / self.shine - 1) 50%,
+            root.tint.darker(2.2 / self.light - 1) 100%);
+    }
+}
+
+// "Órbita": a metal medallion, tilting slowly in 3D, as an animated wallpaper. It takes turns
+// between three modes every 20 s, the camera moving between them (2.4 s, ease-in-out):
+//   0 the medallion, front on, with its fangs round it;
+//   1 close up inside it: the medallion fills the screen and four bands tumble like an armillary
+//     sphere;
+//   2 the fangs alone, a vortex turning on a tilted plane, opening and closing.
+// Layers a mode does not show are switched off, not just hidden (nothing computed or drawn).
+// From the outside in: metal fangs turning on their own axes, a thick silver band, a row of
+// teeth, a thin accent ring, the spectrum (fine radial bars, or twelve leaves of stacked bars,
+// taking turns), and an inner double ring; one or two gyroscope rings spin through it all. The
+// fangs, the inner ring and the spectrum open and close with the music (bass hits, energy).
+// `bass`, `energy`, `kick` (0..1, a decaying pulse on each bass hit) and `phase` (a turning angle,
+// faster when the music is loud) come from Rust. The 3D is projected here, without a 3D engine.
+export component Orbit inherits Rectangle {
+    in property <[float]> levels;
+    in property <bool> soft;
+    in property <float> bass;
+    in property <float> energy;
+    in property <float> kick;
+    in property <float> phase;
+    in property <string> track-title;
+    in property <string> track-artist;
+    in property <bool> show-title: true;
+    /// Overall brightness (as a wallpaper it sits back). Colours are darkened, not made
+    /// transparent: an `opacity` below 1 here would render the whole scene into an extra
+    /// full-screen layer every frame.
+    in property <float> dim: 1;
+
+    property <float> t: Perf.low ? 0 : animation-tick() / 1s;
+    property <length> s: min(self.width, self.height);
+    property <length> cx: self.width / 2;
+    property <length> cy: self.height / 2;
+    // Medallion radius: breathes slowly and swells on bass hits.
+    property <length> R: root.s * 0.34 * root.zoom * (1 + 0.025 * sin(root.t * 9deg) + 0.03 * root.kick);
+    property <length> depth: root.s * 2.2;
+    // The medallion's tilt (it is seen a little from below, turning).
+    property <angle> tilt: 10deg * sin(root.t * 3.1deg) + 6deg * root.kick;
+    property <angle> turn: 14deg * sin(root.t * 2.3deg + 40deg);
+    property <float> cp: cos(root.tilt);
+    property <float> sp: sin(root.tilt);
+    property <float> cw: cos(root.turn);
+    property <float> sw: sin(root.turn);
+    // Inner ring: opens and closes in long waves and with the energy.
+    property <float> inner: 0.46 + 0.07 * sin(root.t * 7deg) + 0.06 * root.energy;
+    property <color> silver: #dcd8cf;
+    property <float> thin: root.soft ? 2.4 : 1;
+    property <float> fade: (root.soft ? 0.5 : 1) * root.dim;
+    property <int> count: root.levels.length;
+    // The spectrum's two looks take turns every 20 s, offset from the modes.
+    property <bool> leaves: mod(floor((root.t + 10) / 20), 2) == 1;
+    property <int> mode: mod(floor(root.t / 20), 3);
+    // Camera: how big the medallion is on screen, and how much each layer shows.
+    property <float> zoom: root.mode == 1 ? 1.9 : root.mode == 2 ? 0.7 : 1;
+    animate zoom { duration: 2400ms; easing: Motion.ease-in-out; }
+    property <float> medal: root.mode == 2 ? 0 : 1;
+    animate medal { duration: 2400ms; easing: Motion.ease-in-out; }
+    property <float> armillary: root.mode == 1 ? 1 : 0;
+    animate armillary { duration: 2400ms; easing: Motion.ease-in-out; }
+    property <float> vortex: root.mode == 2 ? 1 : 0;
+    animate vortex { duration: 2400ms; easing: Motion.ease-in-out; }
+    clip: true;
+
+    // Fangs: metal cones pointing in, turning on their own axes, opened by the bass. In the
+    // vortex mode they leave the medallion: a wider ring that leans back into an ellipse and
+    // breathes in and out.
+    fangs := Rectangle {
+      width: root.width;
+      height: root.height;
+      transform-origin: { x: root.cx, y: root.cy };
+      transform-scale-y: 1 - root.vortex * (0.45 + 0.25 * sin(root.t * 6deg));
+      transform-rotation: root.vortex * (-18deg + 10deg * sin(root.t * 3deg));
+      for i in 30: Rectangle {
+        property <angle> a: i * 12deg + root.phase * (5 + 20 * root.vortex) * 1deg;
+        property <length> r: root.R * (1.3 + root.vortex * (0.5 + 0.35 * sin((root.t * 9 + i * 12) * 1deg)) + 0.12 * root.bass + 0.07 * root.kick + 0.05 * sin((root.t * 25 + i * 41) * 1deg));
+        property <length> len: root.R * (mod(i, 2) == 0 ? 0.15 : 0.1);
+        width: root.R * 0.05;
+        height: self.len;
+        x: root.cx - self.width / 2;
+        y: root.cy - self.r - self.len;
+        transform-origin: { x: self.width / 2, y: self.r + self.len };
+        transform-rotation: self.a;
+        Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-width: 10;
+            viewbox-height: 40;
+            commands: "M 0 0 L 10 0 L 5 40 Z";
+            // Turning round its own axis: the cone narrows and widens.
+            transform-scale-x: 0.15 + 0.85 * abs(cos((root.t * 70 + i * 47) * 1deg));
+            fill: @linear-gradient(90deg, #4a4741, #f4f1ea 42%, #a29d93 62%, #2e2c29);
+            opacity: root.fade * 0.9;
+        }
+      }
+    }
+
+    // Armillary sphere (close-up mode): two more wide bands tumbling on their own axes.
+    Rectangle {
+        opacity: root.armillary;
+        visible: self.opacity > 0.02;
+        Ring3D {
+            width: parent.width; height: parent.height;
+            cx: root.cx; cy: root.cy; depth: root.depth;
+            radius: root.R * 0.62;
+            pitch: root.phase * 41deg + 20deg;
+            yaw: root.phase * 23deg;
+            roll: 0deg;
+            count: 30;
+            thickness: root.R * 0.05 * root.thin;
+            tint: root.silver;
+            strength: 0.85 * root.fade;
+        }
+        Ring3D {
+            width: parent.width; height: parent.height;
+            cx: root.cx; cy: root.cy; depth: root.depth;
+            radius: root.R * 0.72;
+            pitch: -root.phase * 29deg + 110deg;
+            yaw: root.phase * 37deg + 70deg;
+            roll: 0deg;
+            count: 30;
+            thickness: root.R * 0.04 * root.thin;
+            tint: Theme.accent;
+            strength: 0.7 * root.fade;
+        }
+    }
+
+    // Gyroscope rings spinning through the medallion (off in the vortex mode).
+    Rectangle {
+    opacity: root.medal;
+    visible: self.opacity > 0.02;
+    Ring3D {
+        width: parent.width; height: parent.height;
+        cx: root.cx; cy: root.cy; depth: root.depth;
+        radius: root.R * 1.04;
+        pitch: 0deg;
+        yaw: root.phase * 34deg;
+        roll: 0deg;
+        count: 30;
+        thickness: root.R * 0.035 * root.thin;
+        tint: root.silver;
+        strength: 0.75 * root.fade;
+    }
+    Ring3D {
+        width: parent.width; height: parent.height;
+        cx: root.cx; cy: root.cy; depth: root.depth;
+        radius: root.R * 0.98;
+        pitch: root.phase * 22deg + 60deg;
+        yaw: 35deg;
+        roll: 0deg;
+        count: 30;
+        thickness: root.R * 0.022 * root.thin;
+        tint: root.silver;
+        strength: 0.45 * root.fade;
+    }
+    }
+
+    // The medallion itself (off in the vortex mode).
+    medallion := Rectangle {
+    opacity: root.medal;
+    visible: self.opacity > 0.02;
+    Ring3D {
+        width: parent.width; height: parent.height;
+        cx: root.cx; cy: root.cy; depth: root.depth;
+        radius: root.R;
+        pitch: root.tilt; yaw: root.turn; roll: root.phase * 3deg;
+        count: 36;
+        thickness: root.R * 0.045 * root.thin;
+        tint: root.silver;
+        strength: 0.95 * root.fade;
+    }
+    // Teeth, just inside the band.
+    for i in 40: Rectangle {
+        property <angle> a: i * 360deg / 40 + root.phase * 3deg;
+        property <float> u: cos(self.a) * root.cw + sin(self.a) * root.sp * root.sw;
+        property <float> v: sin(self.a) * root.cp;
+        property <float> w: -cos(self.a) * root.sw + sin(self.a) * root.sp * root.cw;
+        property <length> r: root.R * 0.925;
+        property <float> k: root.depth / (root.depth + self.r * self.w);
+        width: root.R * 0.03 * self.k;
+        height: self.width;
+        x: root.cx + self.r * self.u * self.k - self.width / 2;
+        y: root.cy + self.r * self.v * self.k - self.height / 2;
+        transform-rotation: self.a + 45deg;
+        background: root.silver.with-alpha(root.fade * 0.75);
+    }
+    Ring3D {
+        width: parent.width; height: parent.height;
+        cx: root.cx; cy: root.cy; depth: root.depth;
+        radius: root.R * 0.86;
+        pitch: root.tilt; yaw: root.turn; roll: 0deg;
+        count: 32;
+        thickness: root.R * 0.014 * root.thin;
+        tint: Theme.accent;
+        strength: 0.95 * root.fade;
+    }
+
+    // Spectrum, fine: radial bars from the inner ring out towards the accent ring.
+    Rectangle {
+        opacity: root.leaves ? 0 : 1;
+        visible: self.opacity > 0.01;
+        animate opacity { duration: 900ms; easing: ease-in-out; }
+        for i in 36: Stroke {
+            property <float> level: root.count > 0 ? root.levels[mod(i * 2, root.count)] : 0;
+            property <angle> a: i * 10deg - root.phase * 4deg;
+            property <float> u: cos(self.a) * root.cw + sin(self.a) * root.sp * root.sw;
+            property <float> v: sin(self.a) * root.cp;
+            property <float> w: -cos(self.a) * root.sw + sin(self.a) * root.sp * root.cw;
+            property <length> r0: root.R * (root.inner + 0.03);
+            property <length> r1: self.r0 + root.R * (0.02 + (0.8 - root.inner) * self.level);
+            property <float> k0: root.depth / (root.depth + self.r0 * self.w);
+            property <float> k1: root.depth / (root.depth + self.r1 * self.w);
+            x0: root.cx + self.r0 * self.u * self.k0;
+            y0: root.cy + self.r0 * self.v * self.k0;
+            x1: root.cx + self.r1 * self.u * self.k1;
+            y1: root.cy + self.r1 * self.v * self.k1;
+            thickness: root.R * 0.009 * root.thin;
+            paint: @linear-gradient(0deg, root.silver.with-alpha(root.fade * 0.95), root.silver.with-alpha(root.fade * 0.45));
+        }
+    }
+
+    // Spectrum, leaves: twelve groups of stacked bars across the radius, each bar as long as
+    // one band, so every leaf takes its own shape.
+    Rectangle {
+        opacity: root.leaves ? 1 : 0;
+        visible: self.opacity > 0.01;
+        animate opacity { duration: 900ms; easing: ease-in-out; }
+        for n in 84: Stroke {
+            property <int> leaf: floor(n / 7);
+            property <int> tier: mod(n, 7);
+            property <float> level: root.count > 0 ? root.levels[mod(self.leaf * 3 + self.tier * 5, root.count)] : 0;
+            property <angle> centre: self.leaf * 30deg + root.phase * 4deg;
+            property <length> r: root.R * (root.inner + 0.06 + self.tier * (0.78 - root.inner) / 7);
+            // Half the bar's angular length: leaf-shaped, widest in the middle rows.
+            property <angle> half: (0.004 + 0.075 * self.level * (1 - abs(self.tier - 3) / 4.5)) * 1rad / max(0.3, self.r / root.R);
+            property <angle> a0: self.centre - self.half;
+            property <angle> a1: self.centre + self.half;
+            property <float> u0: cos(self.a0) * root.cw + sin(self.a0) * root.sp * root.sw;
+            property <float> v0: sin(self.a0) * root.cp;
+            property <float> w0: -cos(self.a0) * root.sw + sin(self.a0) * root.sp * root.cw;
+            property <float> u1: cos(self.a1) * root.cw + sin(self.a1) * root.sp * root.sw;
+            property <float> v1: sin(self.a1) * root.cp;
+            property <float> w1: -cos(self.a1) * root.sw + sin(self.a1) * root.sp * root.cw;
+            property <float> k0: root.depth / (root.depth + self.r * self.w0);
+            property <float> k1: root.depth / (root.depth + self.r * self.w1);
+            x0: root.cx + self.r * self.u0 * self.k0;
+            y0: root.cy + self.r * self.v0 * self.k0;
+            x1: root.cx + self.r * self.u1 * self.k1;
+            y1: root.cy + self.r * self.v1 * self.k1;
+            thickness: root.R * 0.022 * root.thin;
+            paint: root.silver.with-alpha(root.fade * (0.45 + 0.5 * self.level));
+        }
+    }
+
+    // Inner double ring, opening and closing.
+    Ring3D {
+        width: parent.width; height: parent.height;
+        cx: root.cx; cy: root.cy; depth: root.depth;
+        radius: root.R * root.inner;
+        pitch: root.tilt; yaw: root.turn; roll: -root.phase * 5deg;
+        count: 28;
+        thickness: root.R * 0.02 * root.thin;
+        tint: root.silver;
+        strength: 0.85 * root.fade;
+    }
+    Ring3D {
+        width: parent.width; height: parent.height;
+        cx: root.cx; cy: root.cy; depth: root.depth;
+        radius: root.R * (root.inner - 0.035);
+        pitch: root.tilt; yaw: root.turn; roll: 0deg;
+        count: 24;
+        thickness: root.R * 0.008 * root.thin;
+        tint: root.silver;
+        strength: 0.6 * root.fade;
+    }
+
+    }
+
+    // The song, in the middle (when shown on its own).
+    if root.show-title: VerticalLayout {
+        x: root.cx - root.R * 0.42;
+        y: root.cy - self.preferred-height / 2;
+        width: root.R * 0.84;
+        spacing: Space.sm;
+        Text {
+            text: root.track-title;
+            font-size: clamp(root.s * 0.045, 22px, 52px);
+            font-weight: 600;
+            letter-spacing: 3px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            overflow: elide;
+            height: min(self.preferred-height, self.font-size * 2.6);
+            color: @linear-gradient(180deg, #ffffff 0%, root.silver 55%, #a8a49c 100%);
+        }
+        Text {
+            text: root.track-artist;
+            font-size: clamp(root.s * 0.02, 13px, 22px);
+            letter-spacing: 2px;
+            horizontal-alignment: center;
+            overflow: elide;
+            color: root.silver.with-alpha(0.75);
+        }
+    }
+}

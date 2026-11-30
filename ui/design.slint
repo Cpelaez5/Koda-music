@@ -1,0 +1,115 @@
+// Geist and Geist Mono (SIL Open Font License, ui/fonts/OFL.txt), embedded in the app.
+import "fonts/Geist-Regular.ttf";
+import "fonts/Geist-Medium.ttf";
+import "fonts/Geist-SemiBold.ttf";
+import "fonts/Geist-Bold.ttf";
+import "fonts/GeistMono-Medium.ttf";
+
+// Koda design system: the only place where colours, spacing, radii, type sizes, motion and
+// breakpoints are defined. Components use these tokens instead of literal values, so one change
+// here restyles the whole app. Rationale and usage rules: docs/DESIGN-SYSTEM.md.
+
+// Colour. One dark palette, one accent. The accent is set from Rust (app colour, Windows accent
+// or the playing cover); every other colour is fixed.
+export global Theme {
+    // Surfaces, from back to front.
+    out property <color> bg: #0e0e11;
+    out property <color> surface: #16161a;
+    out property <color> raised: #1e1e23;
+    out property <color> hover: #26262c;
+    out property <color> line: #2a2a31;
+    // Text, from most to least important.
+    out property <color> text: #ececef;
+    out property <color> muted: #9a9aa3;
+    out property <color> faint: #63636b;
+    // Status.
+    out property <color> danger: #f07a6a;
+    // The Dynamic Island: near black like Apple's, with a hairline so it reads on dark desktops.
+    out property <color> island: #050506;
+    out property <color> island-edge: #ffffff17;
+    out property <color> island-track: #ffffff24;
+    // Dims what is behind a sheet.
+    out property <color> scrim: #00000099;
+    // Aqua: fresh, and nobody else's colour (Spotify green, YouTube/Apple red, Deezer purple).
+    in-out property <color> accent: #2dd4bf;
+    in-out property <color> on-accent: #042f2a;
+}
+
+// Spacing: a 4 px grid.
+export global Space {
+    out property <length> xxs: 2px;
+    out property <length> xs: 4px;
+    out property <length> sm: 8px;
+    out property <length> md: 12px;
+    out property <length> lg: 16px;
+    out property <length> xl: 20px;
+    out property <length> xxl: 24px;
+    out property <length> xxxl: 32px;
+}
+
+// Corners. Controls that are a single line high are pills (height / 2); everything else uses
+// this scale.
+export global Radius {
+    out property <length> xs: 4px;
+    out property <length> sm: 8px;
+    out property <length> md: 12px;
+    out property <length> lg: 16px;
+    out property <length> xl: 24px;
+}
+
+// Type: Geist for everything, Geist Mono for times and counters (fixed-width digits, so a
+// running clock does not jitter). Sizes are named after the role, not the size.
+export global Font {
+    out property <string> family: "Geist";
+    out property <string> mono: "Geist Mono";
+    // Large text is set slightly tighter, as Apple does with SF Pro Display.
+    out property <length> tight: -0.4px;
+    out property <length> micro: 10px;
+    out property <length> caption: 11px;
+    out property <length> small: 12px;
+    out property <length> footnote: 13px;
+    out property <length> body: 14px;
+    out property <length> callout: 15px;
+    out property <length> headline: 17px;
+    out property <length> title: 20px;
+    out property <length> title-large: 22px;
+    out property <length> display: 28px;
+    // Big Picture song title.
+    out property <length> hero: 44px;
+}
+
+// Motion. Short and decisive: feedback under 160 ms, state changes around 200 ms, shape
+// changes (the island) on the iOS sheet curve. Exits are faster than entrances.
+export global Motion {
+    out property <duration> instant: 100ms;
+    out property <duration> fast: 150ms;
+    out property <duration> base: 200ms;
+    out property <duration> slow: 260ms;
+    out property <duration> morph-in: 420ms;
+    out property <duration> morph-out: 300ms;
+    // A new song's cover, backdrop and accent blending in: slow, it is ambience, not feedback.
+    out property <duration> crossfade: 700ms;
+    // Strong ease-out: instant response, soft landing. Entering and pressed states.
+    out property <easing> ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    // Moving across the screen.
+    out property <easing> ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+    // iOS sheet / Dynamic Island curve: fast start, long settle, close to a critically damped spring.
+    out property <easing> morph: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+// Breakpoints, mobile first: the phone layout is the base, wider windows add to it.
+export global Breakpoint {
+    // Below this: bottom tab bar, mini player, panels as full screens.
+    out property <length> phone: 600px;
+    // Below this: icon-only sidebar.
+    out property <length> tablet: 900px;
+    // The narrowest the song list may get beside a side panel; below it the panel takes over.
+    out property <length> min-content: 420px;
+    // Below this, opening the queue or effects folds the sidebar to icons.
+    out property <length> wide-with-panel: 1280px;
+}
+
+// "Modo rendimiento": no continuous animations (spinning covers, scrolling titles, bars).
+export global Perf {
+    in-out property <bool> low;
+}

@@ -1,0 +1,743 @@
+//! YouTube Music: search through RustyPipe (Innertube in Rust), audio through yt-dlp.
+//!
+//! RustyPipe's stream extraction has not kept up with YouTube's player changes (its deobfuscator
+//! fails), while yt-dlp is patched within days of every change. So yt-dlp only resolves and
+//! downloads the audio, streaming it to stdout; Rust buffers it and VLC reads it through
+//! callbacks while it is still arriving. Audio never touches a YouTube player: no ads.
+
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use rustypipe::client::RustyPipe;
+
+use crate::vlc::RandomAccess;
+
+pub struct YouTube {
+    pub(crate) runtime: tokio::runtime::Runtime,
+    pub(crate) client: RustyPipe,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct YtTrack {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: f64,
+    pub thumbnail: Option<String>,
+    /// The artist's YouTube Music channel, for "Ir al artista".
+    #[serde(default)]
+    pub artist_id: Option<String>,
+}
+
+static YT: OnceLock<Result<YouTube, String>> = OnceLock::new();
+
+pub(crate) fn get() -> Result<&'static YouTube, String> {
+    YT.get_or_init(|| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let storage = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc").join("rustypipe");
+        let _ = std::fs::create_dir_all(&storage);
+        let client = RustyPipe::builder().storage_dir(storage).no_botguard().build().map_err(|e| e.to_string())?;
+        Ok(YouTube { runtime, client })
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+/// Music thumbnails are resizable via the URL: ask for one big enough for the grid.
+pub(crate) fn upscale(url: &str) -> String {
+    match url.rfind("=w") {
+        Some(at) if url[at..].contains("-h") => format!("{}=w400-h400-l90-rj", &url[..at]),
+        _ => url.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// yt-dlp
+// ---------------------------------------------------------------------------------------------
+
+/// Where yt-dlp is kept: next to the exe (packaged), the app's bin folder, or PATH.
+pub fn ytdlp_path() -> Option<PathBuf> {
+    crate::platform::tool("yt-dlp.exe").or_else(|| {
+        dirs::data_local_dir().map(|d| d.join("zuno-vlc").join("bin").join("yt-dlp.exe")).filter(|p| p.is_file())
+    })
+}
+
+/// yt-dlp needs a JavaScript runtime for YouTube. A bundled or installed Deno is its default;
+/// otherwise Node, passed with its exact path so a portable copy works without PATH.
+fn js_runtime() -> Option<String> {
+    crate::platform::tool("deno.exe")
+        .map(|deno| format!("deno:{}", deno.display()))
+        .or_else(|| crate::platform::tool("node.exe").map(|node| format!("node:{}", node.display())))
+}
+
+fn ytdlp_command() -> Result<Command, String> {
+    let exe = ytdlp_path().ok_or("Falta yt-dlp.exe (colócalo junto a la app o en %LOCALAPPDATA%\\zuno-vlc\\bin)")?;
+    let mut command = Command::new(exe);
+    command.args(["--no-warnings", "--quiet", "--no-playlist"]);
+    if let Some(runtime) = js_runtime() {
+        command.arg("--js-runtimes").arg(runtime);
+    }
+    // ffmpeg for yt-dlp too, when it is bundled rather than on PATH.
+    if let Some(ffmpeg) = crate::platform::tool("ffmpeg.exe") {
+        if let Some(dir) = ffmpeg.parent() {
+            command.arg("--ffmpeg-location").arg(dir);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    Ok(command)
+}
+
+fn format_selector(prefer_opus: bool) -> &'static str {
+    if prefer_opus {
+        "bestaudio[acodec=opus]/bestaudio"
+    } else {
+        "bestaudio[ext=m4a]/bestaudio"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cache: a track that played once plays instantly afterwards
+// ---------------------------------------------------------------------------------------------
+
+/// Cache budget in bytes; 0 means no limit. Set from the settings.
+static CACHE_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(3 << 30);
+
+pub fn set_cache_limit(bytes: u64) {
+    CACHE_LIMIT.store(bytes, Ordering::Relaxed);
+    std::thread::spawn(prune_cache);
+}
+
+fn cache_dir() -> PathBuf {
+    dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc").join("yt-audio")
+}
+
+fn cache_file(id: &str, prefer_opus: bool) -> PathBuf {
+    let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    cache_dir().join(format!("{safe}.{}", if prefer_opus { "webm" } else { "m4a" }))
+}
+
+/// The cached audio for this track, if it has been played (fully) before.
+pub fn cached(id: &str, prefer_opus: bool) -> Option<PathBuf> {
+    let path = cache_file(id, prefer_opus);
+    path.is_file().then_some(path)
+}
+
+/// Keeps the cache under its limit by dropping the least recently written files.
+pub fn prune_cache() {
+    let limit = CACHE_LIMIT.load(Ordering::Relaxed);
+    if limit == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(cache_dir()) else { return };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            Some((meta.modified().ok()?, meta.len(), e.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    files.sort();
+    for (_, size, path) in files {
+        if total <= limit {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total -= size;
+        }
+    }
+}
+
+/// Keeps yt-dlp current: YouTube changes often, so once a week it updates itself in the
+/// background (a portable copy would otherwise go stale). Silent on failure.
+pub fn update_ytdlp_weekly() {
+    std::thread::spawn(|| {
+        let Some(exe) = ytdlp_path() else { return };
+        let age = std::fs::metadata(&exe).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|age| age < Duration::from_secs(7 * 24 * 3600)) {
+            return;
+        }
+        let mut command = Command::new(&exe);
+        command.arg("-U").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let _ = hidden(&mut command).status();
+        // Mark the check even when already current, so it is not retried at every start.
+        if let Ok(file) = std::fs::File::options().write(true).open(&exe) {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
+    });
+}
+
+/// Bytes used by the app's caches (YouTube audio and artwork thumbnails).
+pub fn cache_size() -> u64 {
+    [cache_dir(), crate::art::cache_root()]
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+/// Empties both caches. Files in use are skipped, not an error.
+pub fn clear_cache() {
+    for dir in [cache_dir(), crate::art::cache_root()] {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.filter_map(Result::ok) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn safe_file_name(text: &str) -> String {
+    text.chars()
+        .map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c })
+        .collect::<String>()
+        .trim()
+        .trim_end_matches('.')
+        .to_string()
+}
+
+/// How a saved track is written to the music folder.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SaveFormat {
+    /// Re-encoded with LAME (VBR ~245 kbps): plays everywhere, Explorer knows it.
+    Mp3,
+    /// AAC in MP4: copied as-is when the stream already is AAC.
+    M4a,
+    /// The original Opus stream, untouched (no quality loss).
+    Opus,
+}
+
+impl SaveFormat {
+    pub fn from_index(index: i32) -> Self {
+        match index {
+            1 => SaveFormat::M4a,
+            2 => SaveFormat::Opus,
+            _ => SaveFormat::Mp3,
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            SaveFormat::Mp3 => "mp3",
+            SaveFormat::M4a => "m4a",
+            SaveFormat::Opus => "opus",
+        }
+    }
+}
+
+pub struct SaveMeta {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub cover_url: Option<String>,
+}
+
+fn has_ffmpeg() -> bool {
+    crate::platform::tool("ffmpeg.exe").is_some()
+}
+
+fn hidden(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
+/// Makes sure the track's audio is in the cache, downloading it with yt-dlp if it never played.
+pub fn ensure_cached(id: &str, prefer_opus: bool) -> Result<PathBuf, String> {
+    match download(id, prefer_opus, None) {
+        Err(error) if is_bot_check(&error) => download(id, prefer_opus, Some(FALLBACK_CLIENTS)).map_err(|e| explain(&e)),
+        other => other.map_err(|e| explain(&e)),
+    }
+}
+
+/// YouTube clients tried when the default ones are asked to "confirm you're not a bot". They
+/// are checked separately, so one of them usually still answers.
+const FALLBACK_CLIENTS: &str = "youtube:player_client=web_music,mweb,android_vr";
+
+/// YouTube's temporary block after many requests in a row from one connection.
+fn is_bot_check(error: &str) -> bool {
+    error.contains("not a bot") || error.contains("Sign in to confirm")
+}
+
+/// yt-dlp's English errors, said plainly.
+fn explain(error: &str) -> String {
+    if is_bot_check(error) {
+        "YouTube frenó las descargas desde tu conexión por un rato (pide verificar que no eres un bot). Vuelve a intentarlo en unos minutos".into()
+    } else if error.contains("Video unavailable") || error.contains("not available") {
+        "Esta canción no está disponible en YouTube".into()
+    } else {
+        error.trim_start_matches("ERROR: ").to_string()
+    }
+}
+
+fn download(id: &str, prefer_opus: bool, clients: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(path) = cached(id, prefer_opus) {
+        return Ok(path);
+    }
+    let target = cache_file(id, prefer_opus);
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let partial = target.with_extension("download");
+    let mut command = ytdlp_command()?;
+    if let Some(clients) = clients {
+        command.arg("--extractor-args").arg(clients);
+    }
+    let output = command
+        .args(["--no-part", "--force-overwrites", "-f", format_selector(prefer_opus), "-o"])
+        .arg(&partial)
+        .arg(format!("https://music.youtube.com/watch?v={id}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() || !partial.is_file() {
+        let _ = std::fs::remove_file(&partial);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(stderr.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("la descarga falló").to_string());
+    }
+    std::fs::rename(&partial, &target).map_err(|e| e.to_string())?;
+    prune_cache();
+    Ok(target)
+}
+
+/// Writes a cached track into `dest` as "Artist - Title.<format>" with tags and, for MP3/M4A,
+/// the cover embedded. Waits up to `wait` for a still-filling cache (auto-save while playing).
+/// Returns the new file, or `None` when it already exists or the cache never completed.
+pub fn save_from_cache(
+    id: &str,
+    prefer_opus: bool,
+    meta: &SaveMeta,
+    dest: &std::path::Path,
+    format: SaveFormat,
+    wait: Duration,
+) -> Result<Option<PathBuf>, String> {
+    let deadline = Instant::now() + wait;
+    let source = loop {
+        if let Some(path) = cached(id, prefer_opus) {
+            break path;
+        }
+        if Instant::now() > deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    };
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    let stem = safe_file_name(&format!("{} - {}", meta.artist, meta.title));
+    if !has_ffmpeg() {
+        // Without ffmpeg the stream is kept as it came, with an extension players understand.
+        let target = dest.join(format!("{stem}.{}", if prefer_opus { "webm" } else { "m4a" }));
+        if target.exists() {
+            return Ok(None);
+        }
+        std::fs::copy(&source, &target).map_err(|e| e.to_string())?;
+        return Ok(Some(target));
+    }
+    let target = dest.join(format!("{stem}.{}", format.extension()));
+    if target.exists() {
+        return Ok(None);
+    }
+
+    // Audio only: ffmpeg converts (or copies) the stream; tags and cover are written by lofty
+    // afterwards, the same way for every format.
+    let mut command = Command::new(crate::platform::tool("ffmpeg.exe").ok_or("falta ffmpeg")?);
+    command.args(["-v", "error", "-y", "-i"]).arg(&source).args(["-map", "0:a", "-vn", "-map_metadata", "-1"]);
+    match format {
+        SaveFormat::Mp3 => {
+            command.args(["-c:a", "libmp3lame", "-q:a", "0"]);
+        }
+        SaveFormat::M4a if !prefer_opus => {
+            command.args(["-c:a", "copy"]);
+        }
+        SaveFormat::M4a => {
+            command.args(["-c:a", "aac", "-b:a", "256k"]);
+        }
+        SaveFormat::Opus => {
+            command.args(["-c:a", "copy"]);
+        }
+    }
+    command.arg(&target).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if !hidden(&mut command).status().is_ok_and(|s| s.success()) {
+        let _ = std::fs::remove_file(&target);
+        return Err("ffmpeg no pudo guardar la canción".into());
+    }
+
+    let details = fetch_details(id);
+    let cover = meta.cover_url.as_deref().and_then(fetch_cover);
+    if let Err(error) = write_tags(&target, id, meta, &details, cover) {
+        eprintln!("[koda] tags not written for {}: {error}", target.display());
+    }
+    Ok(Some(target))
+}
+
+/// What YouTube Music knows beyond the search result. Every field is optional.
+#[derive(Default, Debug)]
+pub struct Details {
+    pub year: Option<u32>,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub track_number: Option<u32>,
+    pub genre: Option<String>,
+}
+
+/// Asks yt-dlp for the release metadata (no download). Runs on a background thread.
+fn fetch_details(id: &str) -> Details {
+    let template = "%(release_year,release_date>%Y,upload_date>%Y)s\t%(album)s\t%(album_artist,album_artists.0,artist)s\t%(track_number)s\t%(genre)s";
+    let Ok(mut command) = ytdlp_command() else { return Details::default() };
+    let output = command
+        .args(["--skip-download", "--print", template])
+        .arg(format!("https://music.youtube.com/watch?v={id}"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(output) = output else { return Details::default() };
+    let line = String::from_utf8_lossy(&output.stdout);
+    let fields: Vec<Option<String>> = line
+        .trim()
+        .split('\t')
+        .map(|f| Some(f.trim().to_string()).filter(|v| !v.is_empty() && v != "NA"))
+        .collect();
+    let field = |i: usize| fields.get(i).cloned().flatten();
+    Details {
+        year: field(0).and_then(|y| y.get(..4).and_then(|y| y.parse().ok())),
+        album: field(1),
+        album_artist: field(2),
+        track_number: field(3).and_then(|n| n.parse().ok()),
+        genre: field(4),
+    }
+}
+
+/// The square YouTube Music cover at 1200 px (thumbnail URLs are resizable), as JPEG bytes.
+fn fetch_cover(url: &str) -> Option<Vec<u8>> {
+    let big = match url.rfind("=w") {
+        Some(at) => format!("{}=w1200-h1200-l90-rj", &url[..at]),
+        None => url.to_string(),
+    };
+    let bytes = ureq::get(&big).call().or_else(|_| ureq::get(url).call()).ok()?.body_mut().read_to_vec().ok()?;
+    // Normalised to JPEG: every tag format and every player understands it.
+    let image = image::load_from_memory(&bytes).ok()?.to_rgb8();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 92).encode_image(&image).ok()?;
+    Some(jpeg)
+}
+
+fn write_tags(path: &std::path::Path, id: &str, meta: &SaveMeta, details: &Details, cover: Option<Vec<u8>>) -> Result<(), String> {
+    use lofty::config::WriteOptions;
+    use lofty::file::TaggedFileExt;
+    use lofty::picture::{MimeType, Picture, PictureType};
+    use lofty::prelude::{Accessor, ItemKey, TagExt};
+    use lofty::tag::Tag;
+
+    let mut file = lofty::read_from_path(path).map_err(|e| e.to_string())?;
+    let tag_type = file.primary_tag_type();
+    if file.primary_tag().is_none() {
+        file.insert_tag(Tag::new(tag_type));
+    }
+    let tag = file.primary_tag_mut().ok_or("sin etiqueta")?;
+    tag.set_title(meta.title.clone());
+    tag.set_artist(meta.artist.clone());
+    let album = details.album.clone().filter(|a| !a.is_empty()).unwrap_or_else(|| meta.album.clone());
+    if !album.is_empty() {
+        tag.set_album(album);
+    }
+    if let Some(album_artist) = &details.album_artist {
+        tag.insert_text(ItemKey::AlbumArtist, album_artist.clone());
+    }
+    if let Some(year) = details.year {
+        tag.insert_text(ItemKey::Year, year.to_string());
+        tag.insert_text(ItemKey::RecordingDate, year.to_string());
+    }
+    if let Some(track) = details.track_number {
+        tag.set_track(track);
+    }
+    if let Some(genre) = &details.genre {
+        tag.set_genre(genre.clone());
+    }
+    tag.set_comment(format!("youtube:{id}"));
+    if let Some(cover) = cover {
+        tag.push_picture(Picture::unchecked(cover).pic_type(PictureType::CoverFront).mime_type(MimeType::Jpeg).build());
+    }
+    tag.save_to_path(path, WriteOptions::default()).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------------------------
+// What Koda already saved: YouTube id -> file, so a search can mark (and play) local copies
+// ---------------------------------------------------------------------------------------------
+
+fn downloads_path() -> PathBuf {
+    dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc").join("downloads.json")
+}
+
+pub fn load_downloads() -> std::collections::HashMap<String, PathBuf> {
+    std::fs::read(downloads_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub fn save_downloads(map: &std::collections::HashMap<String, PathBuf>) {
+    let path = downloads_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(json) = serde_json::to_vec_pretty(map) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+/// Starts yt-dlp writing the audio to stdout and returns a buffer VLC can read while it fills.
+/// The size is learned first (through a small side file), so VLC can seek within the stream.
+pub fn open(id: &str, prefer_opus: bool) -> Result<Arc<StreamBuffer>, String> {
+    match stream(id, prefer_opus, None) {
+        Err(error) if is_bot_check(&error) => stream(id, prefer_opus, Some(FALLBACK_CLIENTS)).map_err(|e| explain(&e)),
+        other => other.map_err(|e| explain(&e)),
+    }
+}
+
+fn stream(id: &str, prefer_opus: bool, clients: Option<&str>) -> Result<Arc<StreamBuffer>, String> {
+    let size_file = std::env::temp_dir().join(format!("zuno-vlc-size-{id}-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&size_file);
+    let mut command = ytdlp_command()?;
+    if let Some(clients) = clients {
+        command.arg("--extractor-args").arg(clients);
+    }
+    let mut child = command
+        .args(["--no-part", "--no-simulate", "-f", format_selector(prefer_opus)])
+        .arg("--print-to-file")
+        .arg("%(filesize,filesize_approx)s")
+        .arg(&size_file)
+        .args(["-o", "-"])
+        .arg(format!("https://music.youtube.com/watch?v={id}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("No se pudo iniciar yt-dlp: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let size = loop {
+        if let Some(size) = std::fs::read_to_string(&size_file).ok().and_then(|s| s.trim().parse::<f64>().ok()) {
+            break size as u64;
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            let mut stderr = String::new();
+            if let Some(mut err) = child.stderr.take() {
+                let _ = err.read_to_string(&mut stderr);
+            }
+            let reason = stderr.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("YouTube no entregó el audio");
+            return Err(reason.trim_start_matches("ERROR: ").to_string());
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            return Err("YouTube tardó demasiado en responder".into());
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    let _ = std::fs::remove_file(&size_file);
+
+    let stdout = child.stdout.take().ok_or("yt-dlp sin salida")?;
+    let buffer = StreamBuffer::new(size, Some(child), Some(cache_file(id, prefer_opus)));
+    let writer = buffer.clone();
+    std::thread::Builder::new()
+        .name("zuno-ytdlp".into())
+        .spawn(move || writer.fill_from(stdout))
+        .map_err(|e| e.to_string())?;
+    Ok(buffer)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Growing buffer read by VLC
+// ---------------------------------------------------------------------------------------------
+
+pub struct StreamBuffer {
+    size: u64,
+    state: Mutex<Body>,
+    ready: Condvar,
+    cancelled: AtomicBool,
+    child: Mutex<Option<Child>>,
+    cache_to: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct Body {
+    bytes: Vec<u8>,
+    done: bool,
+}
+
+impl StreamBuffer {
+    fn new(size: u64, child: Option<Child>, cache_to: Option<PathBuf>) -> Arc<Self> {
+        Arc::new(Self {
+            size,
+            state: Mutex::new(Body { bytes: Vec::with_capacity(size.min(64 << 20) as usize), done: false }),
+            ready: Condvar::new(),
+            cancelled: AtomicBool::new(false),
+            child: Mutex::new(child),
+            cache_to,
+        })
+    }
+
+    fn fill_from(&self, mut source: impl Read) {
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            if self.cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            let read = match source.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let Ok(mut body) = self.state.lock() else { return };
+            let before = body.bytes.len() >> 20;
+            body.bytes.extend_from_slice(&chunk[..read]);
+            if body.bytes.len() >> 20 != before {
+                crate::engine::debug!("yt buffer {} MiB / {} MiB", body.bytes.len() >> 20, self.size >> 20);
+            }
+            drop(body);
+            self.ready.notify_all();
+        }
+        if let Ok(mut body) = self.state.lock() {
+            body.done = true;
+            crate::engine::debug!("yt download finished: {} of {} bytes", body.bytes.len(), self.size);
+        }
+        self.ready.notify_all();
+        let finished = match self.child.lock().ok().and_then(|mut c| c.take()) {
+            Some(mut child) => child.wait().is_ok_and(|status| status.success()),
+            None => true,
+        };
+        // Only a complete, cleanly finished download is worth keeping.
+        if finished && !self.cancelled.load(Ordering::Relaxed) {
+            if let (Some(path), Ok(body)) = (&self.cache_to, self.state.lock()) {
+                if !body.bytes.is_empty() {
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let tmp = path.with_extension("part");
+                    if std::fs::write(&tmp, &body.bytes).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+                        drop(body);
+                        prune_cache();
+                    }
+                }
+            }
+        }
+    }
+
+    /// The whole file once it has fully arrived (what a download saves).
+    #[allow(dead_code)]
+    pub fn complete_bytes(&self) -> Option<Vec<u8>> {
+        let body = self.state.lock().ok()?;
+        (body.done && !body.bytes.is_empty()).then(|| body.bytes.clone())
+    }
+}
+
+impl RandomAccess for StreamBuffer {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&self, position: u64, buffer: &mut [u8]) -> Option<usize> {
+        let mut body = self.state.lock().ok()?;
+        loop {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
+            let available = body.bytes.len() as u64;
+            if available > position {
+                let n = buffer.len().min((available - position) as usize);
+                buffer[..n].copy_from_slice(&body.bytes[position as usize..position as usize + n]);
+                return Some(n);
+            }
+            // Finished (or the size was only approximate): that is the end of the file.
+            if body.done || position >= self.size {
+                return Some(0);
+            }
+            crate::engine::debug!("yt read waiting at {position} (have {available}, size {})", self.size);
+            body = self.ready.wait_timeout(body, Duration::from_millis(200)).ok()?.0;
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        if let Ok(mut child) = self.child.lock() {
+            if let Some(child) = child.as_mut() {
+                let _ = child.kill();
+            }
+        }
+        self.ready.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Live network check: `cargo test -- --ignored youtube_live --nocapture`.
+    #[test]
+    #[ignore]
+    fn youtube_live_search_and_play() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::online::search("Coldplay Adventure of a Lifetime".into(), move |r| tx.send(r.map(|f| f.tracks)).unwrap());
+        let tracks = rx.recv().unwrap().expect("search failed");
+        println!("first: {} - {} ({})", tracks[0].artist, tracks[0].title, tracks[0].id);
+        for opus in [true, false] {
+            let started = std::time::Instant::now();
+            let stream = super::open(&tracks[0].id, opus).expect("yt-dlp failed");
+            let vlc = crate::vlc::get().expect("vlc");
+            let player = vlc.player(&crate::vlc::MediaSource::Stream(stream), true).expect("player");
+            player.open(true, std::time::Duration::from_secs(30)).expect("VLC could not open the stream");
+            println!("opus={opus}: ready to play in {:.1}s, length={}s", started.elapsed().as_secs_f32(), player.length_sec());
+        }
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    /// `cargo test -- --ignored save_live --nocapture`: download, save as MP3 and Opus, read back.
+    #[test]
+    #[ignore]
+    fn save_live_with_tags_and_cover() {
+        use lofty::file::TaggedFileExt;
+        use lofty::prelude::{Accessor, ItemKey};
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::online::search("Foster The People Sit Next to Me".into(), move |r| tx.send(r.map(|f| f.tracks)).unwrap());
+        let track = rx.recv().unwrap().unwrap().remove(0);
+        super::ensure_cached(&track.id, true).expect("cache");
+        let dest = std::env::temp_dir().join("koda-save-test");
+        let _ = std::fs::remove_dir_all(&dest);
+        let meta = super::SaveMeta { title: track.title.clone(), artist: track.artist.clone(), album: track.album.clone(), cover_url: track.thumbnail.clone() };
+        for format in [super::SaveFormat::Mp3, super::SaveFormat::Opus] {
+            let path = super::save_from_cache(&track.id, true, &meta, &dest, format, std::time::Duration::ZERO).expect("save").expect("new file");
+            let file = lofty::read_from_path(&path).expect("read back");
+            let tag = file.primary_tag().expect("tag");
+            println!(
+                "{:?}: {} | title={:?} artist={:?} album={:?} album_artist={:?} year={:?} track={:?} genre={:?} pictures={} ({} bytes)",
+                format,
+                path.file_name().unwrap().to_string_lossy(),
+                tag.title(),
+                tag.artist(),
+                tag.album(),
+                tag.get_string(ItemKey::AlbumArtist),
+                tag.get_string(ItemKey::Year),
+                tag.track(),
+                tag.genre(),
+                tag.pictures().len(),
+                tag.pictures().first().map_or(0, |p| p.data().len()),
+            );
+        }
+    }
+}

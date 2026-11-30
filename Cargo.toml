@@ -1,0 +1,65 @@
+[package]
+name = "zuno-vlc"
+version = "0.1.0"
+edition = "2021"
+description = "Reproductor de música nativo en Rust: libVLC + Slint + YouTube (RustyPipe)"
+publish = false
+
+[dependencies]
+slint = { version = "1.18", features = ["raw-window-handle-06", "unstable-winit-030"] }
+raw-window-handle = "0.6"
+libloading = "0.9"
+rfd = "0.18"
+lofty = "0.25"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+walkdir = "2"
+rustypipe = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+ureq = "3"
+arboard = { version = "3", default-features = false }
+cpal = "0.18"
+realfft = "3.5"
+souvlaki = "0.9.3"
+# OpenGL for the visualizer scenes, in the context Slint already draws with (the version Slint uses).
+glow = "0.18"
+# Voice assistant: Whisper (whisper.cpp) writes requests down; archives of the downloaded models.
+whisper-rs = "0.16"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+# Work area (to place the Dynamic Island) and the tool-window style (keeps it off the taskbar).
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi", "Win32_System_Registry", "Win32_Media", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_Time", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Pipes", "Win32_Security", "Win32_System_IO"] }
+
+[features]
+# `cargo run --features live` + SLINT_LIVE_PREVIEW=1: edits to ui/*.slint reload in the running app.
+live = ["slint/live-preview"]
+
+[build-dependencies]
+slint-build = "1.18"
+winresource = "0.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = 3
+
+# Debug builds stay smooth: dependencies optimised, and our own crate (which contains the code
+# Slint generates for the UI) at level 1, still quick to rebuild.
+[profile.dev]
+opt-level = 1
+# Line numbers only (no full debug info): the generated UI code is huge, and full debug info
+# made the build folder grow by tens of gigabytes.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# Slint's winit backend with two small Windows fixes (see the "Koda patch" comments in
+# vendor/i-slint-backend-winit): windows draw on their own frame timer instead of waiting for
+# WM_PAINT, and buffer swaps don't wait for vsync on top of the compositor.
+[patch.crates-io]
+i-slint-backend-winit = { path = "vendor/i-slint-backend-winit" }

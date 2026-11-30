@@ -1,0 +1,20 @@
+# Static C runtime: Koda.exe needs no Visual C++ Redistributable on the target PC.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# whisper.cpp (voice assistant), built by whisper-rs-sys:
+# - libclang (for its bindings) ships in tools/, no LLVM install needed;
+# - the CPU features are set explicitly (MSVC has no "native"): AVX2 + FMA + F16C, every x86-64
+#   CPU since 2013; the assistant checks for AVX2 before using it.
+[env]
+LIBCLANG_PATH = { value = "tools/libclang", relative = true }
+GGML_NATIVE = "OFF"
+GGML_AVX = "ON"
+GGML_AVX2 = "ON"
+GGML_FMA = "ON"
+GGML_F16C = "ON"
+# Koda links the C runtime statically (above); whisper.cpp must too.
+CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
+CMAKE_POLICY_DEFAULT_CMP0091 = "NEW"
+CMAKE_C_FLAGS_RELEASE = "/MT /O2 /Ob2 /DNDEBUG"
+CMAKE_CXX_FLAGS_RELEASE = "/MT /O2 /Ob2 /DNDEBUG"
