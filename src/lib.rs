@@ -5859,7 +5859,8 @@ impl App {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             let dispatched = slint::invoke_from_event_loop(move || {
                 let resp = APP
-                    .with(|cell| cell.borrow_mut().as_mut().map(|app| app.handle_connect_rpc(req)))
+                    // try_borrow_mut: a busy app answers "ocupada" instead of panicking the UI thread.
+                    .with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.as_mut().map(|app| app.handle_connect_rpc(req))))
                     .unwrap_or_else(|| connect::RpcResponse::Error("Aplicación ocupada".into()));
                 let _ = tx.send(resp);
             });
@@ -7185,13 +7186,19 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
         if std::env::var_os("ZUNO_AUTOPLAY").is_some() {
             app.go(View::Songs);
             app.play_all(false);
-            // ZUNO_AUTOPLAY=big / =mini also opens Big Picture / the mini player once it plays.
+            // ZUNO_AUTOPLAY=big / =big_window / =mini also opens Big Picture / the mini player once it plays.
             let mode = std::env::var("ZUNO_AUTOPLAY").unwrap_or_default();
-            if mode == "big" || mode == "mini" {
+            if mode == "big" || mode == "big_window" || mode == "mini" {
                 Timer::single_shot(Duration::from_secs(3), move || {
                     with_app(|app| {
-                        if mode == "big" {
+                        if mode == "big" || mode == "big_window" {
                             app.set_big_picture(true);
+                            #[cfg(feature = "desktop")]
+                            if mode == "big_window" {
+                                if let Some(ui) = app.ui() {
+                                    ui.window().set_fullscreen(false);
+                                }
+                            }
                         } else {
                             #[cfg(feature = "desktop")]
                             app.open_mini();
@@ -7211,10 +7218,35 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
                 })
             });
         });
-        // For testing: ZUNO_OPEN=yt:<query> opens a YouTube Music search.
-        if let Some(query) = std::env::var("ZUNO_OPEN").ok().and_then(|v| v.strip_prefix("yt:").map(str::to_string)) {
-            app.go(View::YouTube);
-            app.search(query);
+        // For testing: ZUNO_OPEN=yt:<query> opens a YouTube Music search, or view:<page> opens a view.
+        if let Ok(open_cmd) = std::env::var("ZUNO_OPEN") {
+            if let Some(query) = open_cmd.strip_prefix("yt:") {
+                app.go(View::YouTube);
+                app.search(query.to_string());
+            } else if let Some(page) = open_cmd.strip_prefix("view:") {
+                let page = page.to_string();
+                Timer::single_shot(Duration::from_millis(1200), move || {
+                    with_app(|app| match page.as_str() {
+                        "home" => app.go(View::Home),
+                        "albums" => app.go(View::Albums),
+                        "artists" => app.go(View::Artists),
+                        "stats" => app.go(View::Stats),
+                        "settings" => app.go(View::Settings),
+                        "effects" => {
+                            if let Some(ui) = app.ui() {
+                                ui.set_effects_open(true);
+                            }
+                        }
+                        "lyrics" => {
+                            if let Some(ui) = app.ui() {
+                                ui.set_lyrics_open(true);
+                            }
+                            app.lyrics_toggled(true);
+                        }
+                        _ => {}
+                    })
+                });
+            }
         }
         if let Some(ver) = updated_to {
             let shown = if ver.is_empty() { update::VERSION.to_string() } else { ver };

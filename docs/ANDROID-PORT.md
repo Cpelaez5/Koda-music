@@ -67,7 +67,7 @@ Todos los archivos de configuración, caché y datos pasan por `paths::{config, 
 - **TLS puro en Rust (`rustls`)**: `rustypipe` se configuró con `default-features = false, features = ["rustls-tls-webpki-roots"]` para evitar dependencias de OpenSSL al cruzar a `aarch64-linux-android`.
 - **`MainActivity.kt` (`NativeActivity`)**: aplica edge-to-edge `WindowInsets` hacia Slint (`nativeSetInsets`), maneja el botón/gesto Atrás mediante `nativeOnBackPressed()` (con `moveTaskToBack(true)` como respaldo para seguir reproduciendo en segundo plano) y solicita permisos en tiempo de ejecución (`READ_MEDIA_AUDIO` / `READ_EXTERNAL_STORAGE` y `POST_NOTIFICATIONS`).
 - **`KodaBridge.kt`**: inicializa y retiene un singleton `LibVLC` pasando `mInstance` a `vlc::init_from_raw`, resuelve audio de YouTube vía `YouTubeExtractor`, consulta carpetas de música en `MediaStore`/`Music`/`Downloads`, gestiona el portapapeles y lanza actualizaciones `.apk` mediante `FileProvider` + `REQUEST_INSTALL_PACKAGES`.
-- **`YouTubeExtractor.kt`**: implementa `Downloader` de `NewPipeExtractor` (`v0.24.5`) con `OkHttp` + desugaring (`desugar_jdk_libs_nio:2.1.4`) y selecciona el stream `OPUS` o `M4A` de mayor bitrate que `src/youtube.rs` lee hacia `StreamBuffer`.
+- **`YouTubeExtractor.kt`**: implementa `Downloader` de `NewPipeExtractor` (`v0.27.1`) con `OkHttp` + desugaring (`desugar_jdk_libs_nio:2.1.4`) y selecciona el stream `OPUS` o `M4A` de mayor bitrate que `src/youtube.rs` lee hacia `StreamBuffer`.
 - **`KodaPlaybackService.kt`**: servicio en primer plano (`foregroundServiceType="mediaPlayback"`) con `MediaSessionCompat`, notificación `MediaStyle`, foco de audio y pausa automática al desconectar auriculares (`ACTION_AUDIO_BECOMING_NOISY`).
 
 ### Compilación local del APK
@@ -78,7 +78,7 @@ Todos los archivos de configuración, caché y datos pasan por `paths::{config, 
 ```
 
 Invariantes importantes que resuelve `scripts/build-android.ps1` (y `.github/workflows/release.yml`):
-1. **`.cargo/config.toml`**: limpia las variables x86/MSVC (`GGML_*`, `CMAKE_*`) antes de ejecutar `cargo ndk -t arm64-v8a -P 26`.
+1. **`.cargo/config.toml`**: sus variables `[env]` solo se aplican si no existen ya en el entorno (hacer `unset` no las desactiva: cargo las vuelve a poner). `GGML_*`/`CMAKE_*` no afectan a Android (whisper.cpp no se compila); `LIBCLANG_PATH` sí: en Windows apunta a `tools/libclang` (correcto) y en el CI de Linux se **define** con el libclang del runner antes de `cargo ndk -t arm64-v8a -P 26`.
 2. **`ANDROID_JAR` explícito**: `cargo ndk -P 26` exporta `ANDROID_PLATFORM=26`; definir `ANDROID_JAR` apuntando a `platforms/android-35/android.jar` permite compilar `i-slint-backend-android-activity` sin instalar el SDK platform 26.
 3. **`rquickjs-sys/bindgen`**: requiere `CLANG_PATH` y `C_INCLUDE_PATH` apuntando a Clang 18 del NDK (`lib/clang/18/include`) para localizar `<stdbool.h>` al generar bindings para `aarch64-linux-android`.
 4. **Parches de `vendor/i-slint-backend-winit`**: están acotados a Windows (`#[cfg(target_os = "windows")]`) y no aplican en `android-activity`.

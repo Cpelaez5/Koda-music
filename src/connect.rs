@@ -108,6 +108,10 @@ impl Default for ConnectStore {
 }
 
 fn store_path() -> PathBuf {
+    // Tests pair, rotate PINs and revoke devices: they must never touch the real pairings.
+    #[cfg(test)]
+    return std::env::temp_dir().join(format!("koda-connect-test-{}.json", std::process::id()));
+    #[cfg(not(test))]
     crate::paths::config().join("connect.json")
 }
 
@@ -1505,5 +1509,8 @@ mod tests {
         assert_ne!(old_pin, new_pin, "PIN must rotate on brute-force lockout");
         let locked_err = pair_with_host(&addr, &new_pin, "LegitDuringLockout").unwrap_err();
         assert!(locked_err.contains("bloqueada") || locked_err.contains("Demasiados intentos"));
+
+        assert!(store_path().starts_with(std::env::temp_dir()), "tests must not write the real connect.json");
+        let _ = std::fs::remove_file(store_path());
     }
 }

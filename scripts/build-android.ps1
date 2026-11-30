@@ -45,7 +45,10 @@ if (-not $env:BINDGEN_EXTRA_CLANG_ARGS) {
     $env:BINDGEN_EXTRA_CLANG_ARGS = $extra
 }
 
-# .cargo/config.toml fija variables x86/MSVC para whisper-rs en Windows; las limpiamos al cruzar a ARM64.
+# Ojo: las variables de [env] en .cargo/config.toml solo se aplican si NO existen en el entorno,
+# así que quitarlas aquí no las desactiva (cargo las vuelve a poner). No importa: GGML_*/CMAKE_*
+# solo afectan a whisper.cpp, que no se compila para Android, y LIBCLANG_PATH (tools/libclang) es
+# justo el libclang de Windows que bindgen necesita en esta máquina para rquickjs-sys.
 Remove-Item Env:GGML_NATIVE, Env:GGML_AVX, Env:GGML_AVX2, Env:GGML_FMA, Env:GGML_F16C, `
     Env:CMAKE_MSVC_RUNTIME_LIBRARY, Env:CMAKE_POLICY_DEFAULT_CMP0091, Env:CMAKE_C_FLAGS_RELEASE, Env:CMAKE_CXX_FLAGS_RELEASE `
     -ErrorAction SilentlyContinue

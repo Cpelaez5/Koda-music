@@ -600,23 +600,96 @@ pub fn open(id: &str, prefer_opus: bool) -> Result<Arc<StreamBuffer>, String> {
     }
 }
 
+/// Size of each HTTP `Range` request while streaming on Android. YouTube serves small ranges at
+/// full speed (one long request is throttled to about playback speed), and each range gets its
+/// own time limit, so a slow or briefly dropped connection never cuts a song short.
+#[cfg(target_os = "android")]
+const RANGE_CHUNK: u64 = 2 << 20;
+
+/// Opens one `Range` request of the stream. Returns the body and the total size of the file
+/// (from `Content-Range`, or `Content-Length` when the server ignored the range).
+#[cfg(target_os = "android")]
+fn open_range(agent: &ureq::Agent, url: &str, user_agent: &str, start: u64, end: u64) -> Result<(ureq::BodyReader<'static>, Option<u64>), String> {
+    let response = agent
+        .get(url)
+        .header("User-Agent", user_agent)
+        .header("Range", &format!("bytes={start}-{end}"))
+        .call()
+        .map_err(|e| format!("Error abriendo stream: {e}"))?;
+    let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let total = if response.status().as_u16() == 206 {
+        // "bytes 0-2097151/3842910"
+        header("content-range").and_then(|v| v.rsplit('/').next().and_then(|t| t.trim().parse::<u64>().ok()))
+    } else if start == 0 {
+        header("content-length").and_then(|v| v.parse::<u64>().ok())
+    } else {
+        return Err(format!("El servidor no aceptó continuar la descarga (HTTP {})", response.status().as_u16()));
+    };
+    Ok((response.into_body().into_reader(), total.filter(|&t| t > 0)))
+}
+
+/// Reads the stream as consecutive `Range` requests, retrying a failed range a couple of times.
+#[cfg(target_os = "android")]
+struct RangeReader {
+    agent: ureq::Agent,
+    url: String,
+    user_agent: String,
+    next: u64,
+    total: u64,
+    current: Option<ureq::BodyReader<'static>>,
+}
+
+#[cfg(target_os = "android")]
+impl Read for RangeReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut retries = 0;
+        loop {
+            if let Some(body) = &mut self.current {
+                match body.read(buf) {
+                    // Size unknown: the one response was the whole file.
+                    Ok(0) if self.total == u64::MAX => return Ok(0),
+                    Ok(0) => self.current = None,
+                    Ok(n) => {
+                        self.next += n as u64;
+                        return Ok(n);
+                    }
+                    // A dropped connection: ask again from where it stopped.
+                    Err(error) if retries < 2 => {
+                        crate::engine::debug!("yt range read failed at {}: {error}", self.next);
+                        self.current = None;
+                        retries += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if self.next >= self.total {
+                return Ok(0);
+            }
+            let end = (self.next + RANGE_CHUNK).min(self.total) - 1;
+            match open_range(&self.agent, &self.url, &self.user_agent, self.next, end) {
+                Ok((body, _)) => self.current = Some(body),
+                Err(_) if retries < 2 => {
+                    retries += 1;
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                Err(error) => return Err(std::io::Error::other(error)),
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 fn android_open(id: &str, prefer_opus: bool) -> Result<Arc<StreamBuffer>, String> {
     let (user_agent, url) = crate::android::resolve_youtube_audio(id, prefer_opus)?;
-    let agent: ureq::Agent = ureq::config::Config::builder().timeout_global(Some(Duration::from_secs(120))).build().into();
-    let response = agent
-        .get(&url)
-        .header("User-Agent", &user_agent)
-        .call()
-        .map_err(|e| format!("Error abriendo stream: {e}"))?;
-    let size = response
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
-        .unwrap_or(u64::MAX);
-    let reader = response.into_body().into_reader();
+    // Per request, not per song: every range is a separate request.
+    let agent: ureq::Agent = ureq::config::Config::builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(90)))
+        .build()
+        .into();
+    let (first, total) = open_range(&agent, &url, &user_agent, 0, RANGE_CHUNK - 1)?;
+    let size = total.unwrap_or(u64::MAX);
+    let reader = RangeReader { agent, url, user_agent, next: 0, total: size, current: Some(first) };
     let buffer = StreamBuffer::new(size, None, Some(cache_file(id, prefer_opus)));
     let writer = buffer.clone();
     std::thread::Builder::new()
@@ -712,13 +785,19 @@ impl StreamBuffer {
 
     fn fill_from(&self, mut source: impl Read) {
         let mut chunk = vec![0u8; 64 * 1024];
+        let mut read_failed = false;
         loop {
             if self.cancelled.load(Ordering::Relaxed) {
                 break;
             }
             let read = match source.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(n) => n,
+                Err(error) => {
+                    crate::engine::debug!("yt download failed: {error}");
+                    read_failed = true;
+                    break;
+                }
             };
             let Ok(mut body) = self.state.lock() else { return };
             let before = body.bytes.len() >> 20;
@@ -734,10 +813,13 @@ impl StreamBuffer {
             crate::engine::debug!("yt download finished: {} of {} bytes", body.bytes.len(), self.size);
         }
         self.ready.notify_all();
-        let finished = match self.child.lock().ok().and_then(|mut c| c.take()) {
-            Some(mut child) => child.wait().is_ok_and(|status| status.success()),
-            None => true,
-        };
+        let finished = !read_failed
+            && match self.child.lock().ok().and_then(|mut c| c.take()) {
+                Some(mut child) => child.wait().is_ok_and(|status| status.success()),
+                // No yt-dlp process to vouch for it (Android): the size the server announced is
+                // the proof that nothing is missing.
+                None => self.size == u64::MAX || self.state.lock().is_ok_and(|body| body.bytes.len() as u64 == self.size),
+            };
         // Only a complete, cleanly finished download is worth keeping.
         if finished && !self.cancelled.load(Ordering::Relaxed) {
             if let (Some(path), Ok(body)) = (&self.cache_to, self.state.lock()) {

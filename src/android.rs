@@ -453,13 +453,12 @@ pub extern "system" fn Java_com_koda_player_KodaBridge_nativeOnBackPressed<'call
 ) -> jboolean {
     let outcome = unowned_env.with_env(|_| -> Result<jboolean, jni::errors::Error> {
         let (tx, rx) = mpsc::sync_channel(1);
+        // Calls `App::system_back` directly: going through `ui.invoke_system_back()` from inside
+        // `with_app` would re-enter `with_app` in the Slint handler, which is a silent no-op, so
+        // Back always reported "unhandled" and sent Koda to the background.
         let dispatched = slint::invoke_from_event_loop(move || {
             let mut handled = false;
-            with_app(|app| {
-                if let Some(ui) = app.ui() {
-                    handled = ui.invoke_system_back();
-                }
-            });
+            with_app(|app| handled = app.system_back());
             let _ = tx.send(handled);
         });
         if dispatched.is_err() {

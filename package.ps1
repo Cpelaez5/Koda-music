@@ -1,4 +1,4 @@
-# Arma Koda listo para copiar a cualquier PC con Windows 10/11 (x64), sin instalar nada.
+﻿# Arma Koda listo para copiar a cualquier PC con Windows 10/11 (x64), sin instalar nada.
 #
 #   .\package.ps1             -> dist\Koda + dist\Koda-<ver>-windows-x64-update.zip
 #   .\package.ps1 -Portable   -> dist\Koda con TODO incluido + zips update y portable + SHA256SUMS.txt
@@ -104,12 +104,16 @@ if ($Portable) {
     # --- yt-dlp -------------------------------------------------------------------------------
     $ytdlp = Join-Path $cache "yt-dlp.exe"
     $installed = Join-Path $env:LOCALAPPDATA "zuno-vlc\bin\yt-dlp.exe"
+    $existingYtdlp = Join-Path $final "yt-dlp.exe"
     if (Test-Path $installed) { Copy-Item $installed $ytdlp -Force }
+    elseif ((-not (Test-Path $ytdlp)) -and (Test-Path $existingYtdlp)) { Copy-Item $existingYtdlp $ytdlp -Force }
     if (-not (Test-Path $ytdlp)) { Invoke-WebRequest "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile $ytdlp }
     Copy-Item $ytdlp $dist
 
     # --- Node.js (JavaScript runtime for yt-dlp) ----------------------------------------------
     $node = Join-Path $cache "node.exe"
+    $existingNode = Join-Path $final "tools\node.exe"
+    if ((-not (Test-Path $node)) -and (Test-Path $existingNode)) { Copy-Item $existingNode $node -Force }
     if (-not (Test-Path $node)) {
         $system = Get-Command node -ErrorAction SilentlyContinue
         if ($system) {
@@ -128,6 +132,12 @@ if ($Portable) {
 
     # --- ffmpeg (essentials build: MP3, AAC and Opus encoders) --------------------------------
     $ffmpeg = Join-Path $cache "ffmpeg.exe"
+    $existingFfmpeg = Join-Path $final "tools\ffmpeg.exe"
+    if ((-not (Test-Path $ffmpeg)) -and (Test-Path $existingFfmpeg)) { Copy-Item $existingFfmpeg $ffmpeg -Force }
+    if (-not (Test-Path $ffmpeg)) {
+        $sysFfmpeg = Get-Command ffmpeg -ErrorAction SilentlyContinue
+        if ($sysFfmpeg -and $sysFfmpeg.Source) { Copy-Item $sysFfmpeg.Source $ffmpeg -Force }
+    }
     if (-not (Test-Path $ffmpeg)) {
         $zip = Join-Path $cache "ffmpeg.zip"
         Invoke-WebRequest "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $zip
@@ -158,6 +168,10 @@ $size = (Get-ChildItem $dist -Recurse -File | Measure-Object Length -Sum).Sum / 
 $running = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($final + "\", [StringComparison]::OrdinalIgnoreCase) }
 if ($running) {
     "Koda se está ejecutando desde $final; esa carpeta no se tocó. La nueva versión quedó en $dist (y en el zip)."
+} elseif (-not $Portable -and (Test-Path $final)) {
+    Copy-Item (Join-Path $dist "Koda.exe"), (Join-Path $dist "LEEME.txt") $final -Force
+    Remove-Item $stage -Recurse -Force
+    "Listo (actualizado en sitio): $final ({0:N0} MB)" -f $size
 } else {
     if (Test-Path $final) { Remove-Item $final -Recurse -Force }
     Move-Item $dist $final
