@@ -47,26 +47,28 @@ jobs:
           }
           "version=$cargoVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Cache libclang (for whisper-rs-sys)
-        id: cache-libclang
-        uses: actions/cache@v4
-        with:
-          path: tools/libclang
-          key: libclang-18.1.1-win-amd64
-
-      - name: Download libclang if not cached
-        if: steps.cache-libclang.outputs.cache-hit != 'true'
+      - name: Prepare libclang (for whisper-rs-sys)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force tools/libclang | Out-Null
-          $whl = Join-Path $env:RUNNER_TEMP "libclang-18.1.1.whl"
-          Invoke-WebRequest "https://files.pythonhosted.org/packages/e1/40/fc1ffbb5f8ec91b86d6ec86e204fc5b3aa678b186f3406d1cb6c9a5e63e4/libclang-18.1.1-py2.py3-none-win_amd64.whl" -OutFile $whl
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zip = [IO.Compression.ZipFile]::OpenRead($whl)
-          $entry = $zip.Entries | Where-Object { $_.Name -eq "libclang.dll" } | Select-Object -First 1
-          if (-not $entry) { throw "libclang.dll no encontrado en el wheel" }
-          [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $PWD "tools\libclang\libclang.dll"), $true)
-          $zip.Dispose()
+          $candidates = @(
+            "C:\Program Files\LLVM\bin\libclang.dll",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin\libclang.dll",
+            "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\x64\bin\libclang.dll",
+            "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\libclang.dll"
+          )
+          $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $found) {
+            $found = Get-ChildItem "C:\Program Files\LLVM", "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter "libclang.dll" -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -notmatch "x86|arm" } | Select-Object -ExpandProperty FullName -First 1
+          }
+          if (-not $found) {
+            python -m pip install --quiet --target "$env:RUNNER_TEMP\py-libclang" libclang
+            $found = Get-ChildItem "$env:RUNNER_TEMP\py-libclang" -Recurse -Filter "libclang.dll" | Select-Object -ExpandProperty FullName -First 1
+          }
+          if (-not $found) { throw "No se encontró libclang.dll en el runner" }
+          Copy-Item $found "tools/libclang/libclang.dll" -Force
+          Write-Host "Using libclang.dll from $found"
 
       - name: Run tests
         shell: cmd
@@ -84,9 +86,16 @@ jobs:
         shell: pwsh
         run: |
           $vlcZip = Join-Path $env:RUNNER_TEMP "vlc-3.0.21-win64.zip"
-          Invoke-WebRequest "https://get.videolan.org/vlc/3.0.21/win64/vlc-3.0.21-win64.zip" -OutFile $vlcZip
           New-Item -ItemType Directory -Force .ci-cache | Out-Null
-          Expand-Archive -Path $vlcZip -DestinationPath .ci-cache -Force
+          try {
+            curl.exe -fL --retry 3 -o $vlcZip "https://download.videolan.org/pub/videolan/vlc/3.0.21/win64/vlc-3.0.21-win64.zip"
+            if ($LASTEXITCODE -ne 0) { throw "curl download.videolan.org falló" }
+            Expand-Archive -Path $vlcZip -DestinationPath .ci-cache -Force
+          } catch {
+            Write-Host "Fallback a choco install vlc..."
+            choco install vlc --no-progress -y
+            Copy-Item "C:\Program Files\VideoLAN\VLC" ".ci-cache\vlc-3.0.21" -Recurse -Force
+          }
 
       - name: Build and package Windows release
         shell: pwsh
@@ -166,7 +175,9 @@ jobs:
           key: android-arm64
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
 
       - name: Verify portable tests
         shell: bash
