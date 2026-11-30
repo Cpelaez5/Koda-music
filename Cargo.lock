@@ -7802,6 +7802,7 @@ name = "zuno-vlc"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "base64 0.22.1",
  "cpal",
  "dirs",
  "glow",
@@ -7813,6 +7814,7 @@ dependencies = [
  "raw-window-handle",
  "realfft",
  "rfd",
+ "ring",
  "rquickjs-sys",
  "rustypipe",
  "serde",

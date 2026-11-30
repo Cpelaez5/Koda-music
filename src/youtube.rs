@@ -309,28 +309,10 @@ fn android_download(id: &str, prefer_opus: bool) -> Result<PathBuf, String> {
     if let Some(path) = cached(id, prefer_opus) {
         return Ok(path);
     }
-    let url = crate::android::resolve_youtube_audio(id, prefer_opus)?;
-    let target = cache_file(id, prefer_opus);
-    if let Some(dir) = target.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let partial = target.with_extension("download");
-    let agent: ureq::Agent = ureq::config::Config::builder().timeout_global(Some(Duration::from_secs(120))).build().into();
-    let response = agent
-        .get(&url)
-        .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
-        .call()
-        .map_err(|e| format!("Error descargando audio: {e}"))?;
-    let mut reader = response.into_body().into_reader();
-    let mut out = std::fs::File::create(&partial).map_err(|e| e.to_string())?;
-    std::io::copy(&mut reader, &mut out).map_err(|e| {
-        let _ = std::fs::remove_file(&partial);
-        e.to_string()
-    })?;
-    drop(out);
-    std::fs::rename(&partial, &target).map_err(|e| e.to_string())?;
+    let base = cache_file(id, prefer_opus);
+    let (_ext, downloaded) = crate::android::download_youtube_audio(id, prefer_opus, &base)?;
     prune_cache();
-    Ok(target)
+    Ok(downloaded)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -468,26 +450,27 @@ fn android_save_to_library(
     let staging_dir = crate::paths::cache().join("save-staging");
     std::fs::create_dir_all(&staging_dir).map_err(|e| e.to_string())?;
 
-    match format {
-        SaveFormat::Opus => {
-            let source = android_download(id, true)?;
-            let saved = crate::android::save_to_music_library(&source, &format!("{stem}.webm"), "audio/webm")?;
-            Ok(Some(saved))
+    let want_opus = format == SaveFormat::Opus;
+    let source = if let Some(existing) = cached(id, want_opus) {
+        existing
+    } else {
+        android_download(id, want_opus)?
+    };
+
+    let is_m4a = source.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("m4a"));
+    if is_m4a {
+        let staged = staging_dir.join(format!("{safe_id}.m4a"));
+        std::fs::copy(&source, &staged).map_err(|e| e.to_string())?;
+        let cover = meta.cover_url.as_deref().and_then(fetch_cover);
+        if let Err(error) = write_tags(&staged, id, meta, &Details::default(), cover) {
+            eprintln!("[koda] android tags not written for {}: {error}", staged.display());
         }
-        // Native YouTube M4A (AAC) needs no ffmpeg transcode, plays everywhere on Android,
-        // and lofty natively writes full MP4 tags + 1200px JPEG cover art into it.
-        SaveFormat::Mp3 | SaveFormat::M4a => {
-            let source = android_download(id, false)?;
-            let staged = staging_dir.join(format!("{safe_id}.m4a"));
-            std::fs::copy(&source, &staged).map_err(|e| e.to_string())?;
-            let cover = meta.cover_url.as_deref().and_then(fetch_cover);
-            if let Err(error) = write_tags(&staged, id, meta, &Details::default(), cover) {
-                eprintln!("[koda] android tags not written for {}: {error}", staged.display());
-            }
-            let saved = crate::android::save_to_music_library(&staged, &format!("{stem}.m4a"), "audio/mp4");
-            let _ = std::fs::remove_file(&staged);
-            saved.map(Some)
-        }
+        let saved = crate::android::save_to_music_library(&staged, &format!("{stem}.m4a"), "audio/mp4");
+        let _ = std::fs::remove_file(&staged);
+        saved.map(Some)
+    } else {
+        let saved = crate::android::save_to_music_library(&source, &format!("{stem}.webm"), "audio/webm")?;
+        Ok(Some(saved))
     }
 }
 
@@ -619,11 +602,11 @@ pub fn open(id: &str, prefer_opus: bool) -> Result<Arc<StreamBuffer>, String> {
 
 #[cfg(target_os = "android")]
 fn android_open(id: &str, prefer_opus: bool) -> Result<Arc<StreamBuffer>, String> {
-    let url = crate::android::resolve_youtube_audio(id, prefer_opus)?;
+    let (user_agent, url) = crate::android::resolve_youtube_audio(id, prefer_opus)?;
     let agent: ureq::Agent = ureq::config::Config::builder().timeout_global(Some(Duration::from_secs(120))).build().into();
     let response = agent
         .get(&url)
-        .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
+        .header("User-Agent", &user_agent)
         .call()
         .map_err(|e| format!("Error abriendo stream: {e}"))?;
     let size = response

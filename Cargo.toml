@@ -37,6 +37,9 @@ glow = "0.18"
 # Voice assistant: Whisper (whisper.cpp) writes requests down; archives of the downloaded models.
 whisper-rs = { version = "0.16", optional = true }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+# Koda Connect: X25519 ECDH, PBKDF2-HMAC-SHA256, HKDF-SHA256 and ChaCha20-Poly1305 AEAD over LAN.
+ring = "0.17"
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 # Work area (to place the Dynamic Island) and the tool-window style (keeps it off the taskbar).

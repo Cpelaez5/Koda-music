@@ -1,0 +1,1509 @@
+//! Koda Connect: secure LAN remote control and bidirectional library metadata sync.
+//!
+//! Security model (zero-trust LAN):
+//! - Disabled by default (`Settings::connect_enabled == false`).
+//! - Accepts connections strictly from loopback or RFC1918 / link-local LAN addresses.
+//! - Rejects browser / DNS-rebinding / CSRF requests (`Origin`, `Referer`, `Sec-Fetch-*`, missing
+//!   `X-Koda-Connect: 1`) and enforces strict timeouts, concurrency limits, and body size caps.
+//! - Mutual authenticated pairing via ephemeral `X25519` ECDH + `PBKDF2-HMAC-SHA256` (100k iter)
+//!   + `HKDF-SHA256` over a 6-digit CSPRNG PIN, with 5-attempt lockout & automatic PIN rotation.
+//! - All post-pairing RPC requests and responses are encrypted and authenticated end-to-end with
+//!   256-bit `ChaCha20-Poly1305` AEAD, bound AAD, 90s timestamp window, and monotonic `(session, seq)`
+//!   replay protection.
+//! - Never accepts or exposes filesystem paths across the network (eliminating path traversal and
+//!   Windows UNC/NTLM leak vectors): local tracks are matched exclusively by `(artist, title)`
+//!   fingerprint against each device's own indexed library.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use ring::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, X25519};
+use ring::hkdf::{KeyType, Salt, HKDF_SHA256};
+use ring::hmac;
+use ring::pbkdf2::{self, PBKDF2_HMAC_SHA256};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+
+use crate::follow::Followed;
+use crate::playlists::{Item, Playlist};
+use crate::stats::Listen;
+
+pub const DEFAULT_TCP_PORT: u16 = 39871;
+pub const DISCOVERY_UDP_PORT: u16 = 39872;
+
+const DISCOVER_MAGIC: &[u8] = b"KODA_DISCOVER_V1";
+const HEADER_PROTOCOL: &str = "x-koda-connect";
+const PBKDF2_ITERATIONS: u32 = 100_000;
+const MAX_PAIR_BODY: usize = 16 * 1024;
+const MAX_RPC_BODY: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 8;
+const MAX_FAILED_PIN_ATTEMPTS: u32 = 5;
+const LOCKOUT_DURATION: Duration = Duration::from_secs(300);
+const CHALLENGE_TTL: Duration = Duration::from_secs(45);
+const TIMESTAMP_SKEW_SECS: u64 = 90;
+
+const MAX_STR_LEN: usize = 512;
+const MAX_PLAYLISTS: usize = 200;
+const MAX_ITEMS_PER_PLAYLIST: usize = 5_000;
+const MAX_FOLLOWED: usize = 2_000;
+const MAX_LISTENS: usize = 25_000;
+
+struct Len32;
+impl KeyType for Len32 {
+    fn len(&self) -> usize {
+        32
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persistent configuration & credentials
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PairedPeer {
+    pub device_id: String,
+    pub device_name: String,
+    pub key_b64: String,
+    pub paired_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedTarget {
+    pub host_id: String,
+    pub host_name: String,
+    pub addr: String,
+    pub device_id: String,
+    pub key_b64: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectStore {
+    pub host_id: String,
+    pub host_name: String,
+    pub pin: String,
+    pub peers: Vec<PairedPeer>,
+    pub target: Option<SavedTarget>,
+}
+
+impl Default for ConnectStore {
+    fn default() -> Self {
+        Self {
+            host_id: random_hex(8),
+            host_name: default_device_name(),
+            pin: generate_pin(),
+            peers: Vec::new(),
+            target: None,
+        }
+    }
+}
+
+fn store_path() -> PathBuf {
+    crate::paths::config().join("connect.json")
+}
+
+impl ConnectStore {
+    pub fn load() -> Self {
+        let mut store: Self = std::fs::read(store_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        if store.host_id.len() < 8 {
+            store.host_id = random_hex(8);
+        }
+        if store.host_name.trim().is_empty() {
+            store.host_name = default_device_name();
+        }
+        if store.pin.len() != 6 || !store.pin.chars().all(|c| c.is_ascii_digit()) {
+            store.pin = generate_pin();
+        }
+        store
+    }
+
+    pub fn save(&self) {
+        let p = store_path();
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
+            let tmp = p.with_extension("json.tmp");
+            if write_private_file(&tmp, &bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
+        }
+    }
+
+    pub fn rotate_pin(&mut self) -> String {
+        self.pin = generate_pin();
+        self.save();
+        self.pin.clone()
+    }
+
+    pub fn revoke_all_peers(&mut self) {
+        self.peers.clear();
+        self.pin = generate_pin();
+        self.save();
+    }
+}
+
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+    }
+}
+
+pub fn default_device_name() -> String {
+    if cfg!(target_os = "android") {
+        return "Koda Android".into();
+    }
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .map(|s| sanitize_str(&s, 48))
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Koda Windows".into())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cryptographic helpers
+// ---------------------------------------------------------------------------------------------
+
+fn rng() -> &'static SystemRandom {
+    static RNG: std::sync::OnceLock<SystemRandom> = std::sync::OnceLock::new();
+    RNG.get_or_init(SystemRandom::new)
+}
+
+fn compute_proof_tag(proof_key: &[u8; 32], label: &[u8]) -> [u8; 32] {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, proof_key);
+    let tag = hmac::sign(&key, label);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
+fn verify_proof_tag(proof_key: &[u8; 32], label: &[u8], provided: &[u8]) -> Result<(), ()> {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, proof_key);
+    hmac::verify(&key, label, provided).map_err(|_| ())
+}
+
+fn fill_random(buf: &mut [u8]) -> Result<(), String> {
+    rng().fill(buf).map_err(|_| "Fallo del generador criptográfico del sistema".into())
+}
+
+fn random_hex(byte_len: usize) -> String {
+    let mut buf = vec![0u8; byte_len];
+    let _ = rng().fill(&mut buf);
+    let mut out = String::with_capacity(byte_len * 2);
+    for b in buf {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Unbiased 6-digit PIN (`100000..=999999`) via CSPRNG rejection sampling.
+pub fn generate_pin() -> String {
+    let mut buf = [0u8; 4];
+    let range: u32 = 900_000;
+    let limit: u32 = u32::MAX - (u32::MAX % range);
+    loop {
+        if rng().fill(&mut buf).is_err() {
+            return "482917".into();
+        }
+        let val = u32::from_le_bytes(buf);
+        if val < limit {
+            return format!("{:06}", 100_000 + (val % range));
+        }
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn derive_pairing_keys(
+    pin: &str,
+    ecdh_shared: &[u8; 32],
+    client_pk: &[u8],
+    server_pk: &[u8],
+    client_nonce: &[u8],
+    server_salt: &[u8],
+) -> Result<([u8; 32], [u8; 32], [u8; 32]), String> {
+    let mut pin_key = [0u8; 32];
+    pbkdf2::derive(
+        PBKDF2_HMAC_SHA256,
+        NonZeroU32::new(PBKDF2_ITERATIONS).unwrap(),
+        server_salt,
+        pin.trim().as_bytes(),
+        &mut pin_key,
+    );
+
+    let mut ikm = Vec::with_capacity(16 + 32 + client_pk.len() + server_pk.len() + client_nonce.len() + server_salt.len());
+    ikm.extend_from_slice(b"KODA-PAIR-V1");
+    ikm.extend_from_slice(ecdh_shared);
+    ikm.extend_from_slice(client_pk);
+    ikm.extend_from_slice(server_pk);
+    ikm.extend_from_slice(client_nonce);
+    ikm.extend_from_slice(server_salt);
+
+    let prk = Salt::new(HKDF_SHA256, &pin_key).extract(&ikm);
+    let expand32 = |label: &[u8]| -> Result<[u8; 32], String> {
+        let mut out = [0u8; 32];
+        prk.expand(&[label], Len32)
+            .and_then(|okm| okm.fill(&mut out))
+            .map_err(|_| "Error derivando claves HKDF".to_string())?;
+        Ok(out)
+    };
+    Ok((expand32(b"client-proof")?, expand32(b"server-proof")?, expand32(b"wrap-key")?))
+}
+
+fn aead_seal(key_bytes: &[u8; 32], aad_str: &str, plaintext: &[u8]) -> Result<(String, String), String> {
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, key_bytes).map_err(|_| "Clave AEAD inválida")?;
+    let key = LessSafeKey::new(unbound);
+    let mut nonce_bytes = [0u8; 12];
+    fill_random(&mut nonce_bytes)?;
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut buf = plaintext.to_vec();
+    key.seal_in_place_append_tag(nonce, Aad::from(aad_str.as_bytes()), &mut buf)
+        .map_err(|_| "Fallo cifrando mensaje")?;
+    Ok((B64.encode(nonce_bytes), B64.encode(buf)))
+}
+
+fn aead_open(key_bytes: &[u8; 32], nonce_b64: &str, aad_str: &str, ciphertext_b64: &str) -> Result<Vec<u8>, String> {
+    let nonce_vec = B64.decode(nonce_b64).map_err(|_| "Nonce inválido")?;
+    let nonce_bytes: [u8; 12] = nonce_vec.try_into().map_err(|_| "Tamaño de nonce inválido")?;
+    let mut buf = B64.decode(ciphertext_b64).map_err(|_| "Texto cifrado inválido")?;
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, key_bytes).map_err(|_| "Clave AEAD inválida")?;
+    let key = LessSafeKey::new(unbound);
+    let plain = key
+        .open_in_place(Nonce::assume_unique_for_key(nonce_bytes), Aad::from(aad_str.as_bytes()), &mut buf)
+        .map_err(|_| "Autenticación criptográfica rechazada (clave inválida o mensaje alterado)")?;
+    Ok(plain.to_vec())
+}
+
+fn decode_key32(b64: &str) -> Result<[u8; 32], String> {
+    let raw = B64.decode(b64).map_err(|_| "Clave codificada inválida")?;
+    raw.try_into().map_err(|_| "Longitud de clave inválida".into())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Network & input validation helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Strictly allows loopback and private LAN / link-local addresses (blocks public WAN traffic).
+pub fn is_private_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                // Carrier-grade NAT / Tailscale / WireGuard local mesh (`100.64.0.0/10`)
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_lan_ip(IpAddr::V4(v4));
+            }
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // Unique Local (fc00::/7)
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // Link-Local (fe80::/10)
+        }
+    }
+}
+
+pub fn local_lan_ip() -> Option<Ipv4Addr> {
+    // Connecting a UDP socket does not send packets; the OS routing table picks our primary LAN IP.
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.168.1.1:80").or_else(|_| sock.connect("10.0.0.1:80")).or_else(|_| sock.connect("1.1.1.1:80")).ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4),
+        _ => None,
+    }
+}
+
+pub fn sanitize_str(input: &str, max_chars: usize) -> String {
+    input
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+pub fn is_valid_yt_id(id: &str) -> bool {
+    (6..=20).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Strips filesystem paths and bounds lengths before any playlist/history data crosses the LAN.
+pub fn sanitize_bundle(mut bundle: SyncBundle) -> SyncBundle {
+    bundle.playlists.truncate(MAX_PLAYLISTS);
+    for pl in &mut bundle.playlists {
+        pl.name = sanitize_str(&pl.name, 120);
+        pl.items.truncate(MAX_ITEMS_PER_PLAYLIST);
+        pl.items.retain_mut(sanitize_item_in_place);
+    }
+    bundle.followed.truncate(MAX_FOLLOWED);
+    for f in &mut bundle.followed {
+        f.name = sanitize_str(&f.name, 120);
+        f.channel = f.channel.take().map(|c| sanitize_str(&c, 64)).filter(|c| !c.is_empty());
+        f.image = f.image.take().map(|u| sanitize_url(&u)).filter(|u| !u.is_empty());
+    }
+    bundle.followed.retain(|f| !f.name.is_empty());
+
+    bundle.listens.truncate(MAX_LISTENS);
+    bundle.listens.retain_mut(|l| {
+        l.title = sanitize_str(&l.title, MAX_STR_LEN);
+        l.artist = sanitize_str(&l.artist, MAX_STR_LEN);
+        l.genre = sanitize_str(&l.genre, 120);
+        if !sanitize_item_in_place(&mut l.item) {
+            return false;
+        }
+        // Normalize listen key so local Windows paths never leak onto Android or vice versa.
+        l.k = match &l.item {
+            Item::YouTube { id, .. } => format!("y:{id}"),
+            Item::Local { artist, title, .. } => {
+                format!("fp:{}\u{1f}{}", artist.trim().to_lowercase(), title.trim().to_lowercase())
+            }
+        };
+        l.t > 0 && l.secs.is_finite() && l.secs >= 0.0 && l.secs <= 86_400.0
+    });
+    bundle
+}
+
+fn sanitize_url(url: &str) -> String {
+    let trimmed = sanitize_str(url, 512);
+    if trimmed.starts_with("https://") {
+        trimmed
+    } else {
+        String::new()
+    }
+}
+
+fn sanitize_item_in_place(item: &mut Item) -> bool {
+    match item {
+        Item::Local { path, title, artist, album, duration, art_key } => {
+            // Never transmit or accept raw filesystem paths (blocks UNC/NTLM leak & path traversal).
+            *path = PathBuf::new();
+            *title = sanitize_str(title, MAX_STR_LEN);
+            *artist = sanitize_str(artist, MAX_STR_LEN);
+            *album = sanitize_str(album, MAX_STR_LEN);
+            *art_key = sanitize_str(art_key, 200);
+            if !duration.is_finite() || *duration < 0.0 || *duration > 86_400.0 {
+                *duration = 0.0;
+            }
+            !title.is_empty()
+        }
+        Item::YouTube { id, title, artist, album, duration, thumbnail } => {
+            if !is_valid_yt_id(id) {
+                return false;
+            }
+            *title = sanitize_str(title, MAX_STR_LEN);
+            *artist = sanitize_str(artist, MAX_STR_LEN);
+            *album = sanitize_str(album, MAX_STR_LEN);
+            *thumbnail = thumbnail.take().map(|u| sanitize_url(&u)).filter(|u| !u.is_empty());
+            if !duration.is_finite() || *duration < 0.0 || *duration > 86_400.0 {
+                *duration = 0.0;
+            }
+            !title.is_empty()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wire messages
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DiscoveredHost {
+    pub host_id: String,
+    pub host_name: String,
+    pub addr: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DiscoveryBeacon {
+    koda: u8,
+    id: String,
+    name: String,
+    port: u16,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "lowercase")]
+enum PairRequest {
+    Init {
+        client_pk: String,
+        client_nonce: String,
+        device_name: String,
+    },
+    Confirm {
+        challenge_id: String,
+        client_proof: String,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum PairResponse {
+    Challenge {
+        challenge_id: String,
+        server_pk: String,
+        server_salt: String,
+    },
+    Paired {
+        server_proof: String,
+        nonce: String,
+        wrapped: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct WrappedCredentials {
+    device_id: String,
+    device_key_b64: String,
+    host_id: String,
+    host_name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct EncryptedEnvelope {
+    device_id: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct EncryptedReply {
+    ok: bool,
+    #[serde(default)]
+    nonce: String,
+    #[serde(default)]
+    ciphertext: String,
+    #[serde(default)]
+    error: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct InnerRequest {
+    ts: u64,
+    session_id: u64,
+    seq: u64,
+    op: RpcRequest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum RpcRequest {
+    GetState,
+    Command(RemoteCmd),
+    Sync(SyncBundle),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum RpcResponse {
+    State(RemoteState),
+    Ack(RemoteState),
+    Synced {
+        bundle: SyncBundle,
+        summary: SyncCounts,
+    },
+    Error(String),
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RemoteState {
+    pub host_name: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub cover_url: Option<String>,
+    pub playing: bool,
+    pub position: f64,
+    pub duration: f64,
+    pub volume: f32,
+    pub shuffle: bool,
+    pub repeat_mode: i32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum RemoteCmd {
+    TogglePlay,
+    Play,
+    Pause,
+    Next,
+    Previous,
+    Seek(f64),
+    Volume(f32),
+    ToggleShuffle,
+    CycleRepeat,
+    PlayTrack {
+        yt_id: Option<String>,
+        title: String,
+        artist: String,
+        album: String,
+        duration: f64,
+        thumbnail: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SyncBundle {
+    pub playlists: Vec<Playlist>,
+    pub followed: Vec<Followed>,
+    pub listens: Vec<Listen>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct SyncCounts {
+    pub playlists: usize,
+    pub favorites: usize,
+    pub artists: usize,
+    pub listens: usize,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Server (Windows / Host)
+// ---------------------------------------------------------------------------------------------
+
+struct PendingChallenge {
+    created: Instant,
+    device_name: String,
+    ecdh_shared: [u8; 32],
+    client_pk: [u8; 32],
+    server_pk: [u8; 32],
+    client_nonce: [u8; 16],
+    server_salt: [u8; 16],
+}
+
+struct ServerSecurity {
+    store: ConnectStore,
+    challenges: HashMap<String, PendingChallenge>,
+    failed_attempts: u32,
+    locked_until: Option<Instant>,
+    /// Anti-replay tracker: `device_id -> (session_id, highest_seq)`.
+    replay: HashMap<String, (u64, u64)>,
+}
+
+pub type AppRpcHandler = Arc<dyn Fn(RpcRequest) -> RpcResponse + Send + Sync + 'static>;
+
+pub struct ServerHandle {
+    stop: Arc<AtomicBool>,
+    port: u16,
+    sec: Arc<Mutex<ServerSecurity>>,
+}
+
+impl ServerHandle {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], self.port)),
+            Duration::from_millis(80),
+        );
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn snapshot_store(&self) -> ConnectStore {
+        self.sec.lock().map(|g| g.store.clone()).unwrap_or_default()
+    }
+
+    pub fn rotate_pin(&self) -> String {
+        if let Ok(mut g) = self.sec.lock() {
+            g.challenges.clear();
+            g.failed_attempts = 0;
+            g.locked_until = None;
+            return g.store.rotate_pin();
+        }
+        generate_pin()
+    }
+
+    pub fn revoke_all(&self) -> ConnectStore {
+        if let Ok(mut g) = self.sec.lock() {
+            g.challenges.clear();
+            g.replay.clear();
+            g.store.revoke_all_peers();
+            return g.store.clone();
+        }
+        ConnectStore::load()
+    }
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub fn start_server(store: ConnectStore, port: u16, handler: AppRpcHandler) -> Result<ServerHandle, String> {
+    let listener = TcpListener::bind(("0.0.0.0", port))
+        .map_err(|e| format!("No se pudo abrir el puerto {port}: {e}"))?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let sec = Arc::new(Mutex::new(ServerSecurity {
+        store,
+        challenges: HashMap::new(),
+        failed_attempts: 0,
+        locked_until: None,
+        replay: HashMap::new(),
+    }));
+
+    // UDP discovery responder (replies only to explicit LAN probes, max ~10 replies/sec).
+    let udp_stop = stop.clone();
+    let udp_sec = sec.clone();
+    std::thread::Builder::new()
+        .name("koda-connect-udp".into())
+        .spawn(move || run_discovery_responder(udp_stop, udp_sec, bound_port))
+        .ok();
+
+    let tcp_stop = stop.clone();
+    let tcp_sec = sec.clone();
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    std::thread::Builder::new()
+        .name("koda-connect-tcp".into())
+        .spawn(move || {
+            while !tcp_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, peer_addr)) => {
+                        if tcp_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if !is_private_lan_ip(peer_addr.ip()) {
+                            continue;
+                        }
+                        if active_conns.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
+                            continue;
+                        }
+                        let guard_count = active_conns.clone();
+                        guard_count.fetch_add(1, Ordering::Relaxed);
+                        let conn_sec = tcp_sec.clone();
+                        let conn_handler = handler.clone();
+                        std::thread::spawn(move || {
+                            let _ = handle_tcp_connection(stream, conn_sec, conn_handler);
+                            guard_count.fetch_sub(1, Ordering::Relaxed);
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(60));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(120)),
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+
+    Ok(ServerHandle { stop, port: bound_port, sec })
+}
+
+fn run_discovery_responder(stop: Arc<AtomicBool>, sec: Arc<Mutex<ServerSecurity>>, tcp_port: u16) {
+    let Ok(sock) = UdpSocket::bind(("0.0.0.0", DISCOVERY_UDP_PORT)) else { return };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(300)));
+    let mut buf = [0u8; 256];
+    let mut last_reply = Instant::now() - Duration::from_secs(1);
+
+    while !stop.load(Ordering::Relaxed) {
+        let Ok((n, src)) = sock.recv_from(&mut buf) else { continue };
+        if !is_private_lan_ip(src.ip()) {
+            continue;
+        }
+        if &buf[..n] != DISCOVER_MAGIC {
+            continue;
+        }
+        if last_reply.elapsed() < Duration::from_millis(100) {
+            continue;
+        }
+        last_reply = Instant::now();
+        let (id, name) = match sec.lock() {
+            Ok(g) => (g.store.host_id.clone(), g.store.host_name.clone()),
+            Err(_) => continue,
+        };
+        let beacon = DiscoveryBeacon { koda: 1, id, name, port: tcp_port };
+        if let Ok(payload) = serde_json::to_vec(&beacon) {
+            let _ = sock.send_to(&payload, src);
+        }
+    }
+}
+
+fn handle_tcp_connection(
+    mut stream: TcpStream,
+    sec: Arc<Mutex<ServerSecurity>>,
+    handler: AppRpcHandler,
+) -> Result<(), String> {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(12)));
+
+    let (path, body) = read_http_request(&mut stream)?;
+    match path.as_str() {
+        "/v1/pair" => {
+            if body.len() > MAX_PAIR_BODY {
+                return write_http_json(&mut stream, 413, &PairResponse::Error { message: "Solicitud demasiado grande".into() });
+            }
+            let resp = process_pair_request(&sec, &body);
+            write_http_json(&mut stream, 200, &resp)
+        }
+        "/v1/rpc" => {
+            let reply = process_rpc_request(&sec, &handler, &body);
+            let status = if reply.ok { 200 } else { 401 };
+            write_http_json(&mut stream, status, &reply)
+        }
+        _ => write_http_json(&mut stream, 404, &EncryptedReply {
+            ok: false,
+            nonce: String::new(),
+            ciphertext: String::new(),
+            error: "Ruta no encontrada".into(),
+        }),
+    }
+}
+
+fn process_pair_request(sec: &Arc<Mutex<ServerSecurity>>, body: &[u8]) -> PairResponse {
+    let Ok(req) = serde_json::from_slice::<PairRequest>(body) else {
+        return PairResponse::Error { message: "Solicitud de vinculación inválida".into() };
+    };
+
+    match req {
+        PairRequest::Init { client_pk, client_nonce, device_name } => {
+            let mut guard = match sec.lock() {
+                Ok(g) => g,
+                Err(_) => return PairResponse::Error { message: "Error interno".into() },
+            };
+            guard.challenges.retain(|_, ch| ch.created.elapsed() < CHALLENGE_TTL);
+            if let Some(until) = guard.locked_until {
+                if Instant::now() < until {
+                    let secs = until.saturating_duration_since(Instant::now()).as_secs().max(1);
+                    return PairResponse::Error {
+                        message: format!("Demasiados intentos fallidos. Espera {secs} s e usa el nuevo PIN en tu PC."),
+                    };
+                }
+                guard.locked_until = None;
+                guard.failed_attempts = 0;
+            }
+            if guard.challenges.len() >= 16 {
+                return PairResponse::Error { message: "Demasiadas vinculaciones pendientes".into() };
+            }
+
+            let Ok(cpk_vec) = B64.decode(client_pk.trim()) else {
+                return PairResponse::Error { message: "Clave pública inválida".into() };
+            };
+            let Ok(cpk_arr): Result<[u8; 32], _> = cpk_vec.try_into() else {
+                return PairResponse::Error { message: "Clave X25519 inválida".into() };
+            };
+            let Ok(cnonce_vec) = B64.decode(client_nonce.trim()) else {
+                return PairResponse::Error { message: "Nonce inválido".into() };
+            };
+            let Ok(cnonce_arr): Result<[u8; 16], _> = cnonce_vec.try_into() else {
+                return PairResponse::Error { message: "Nonce de tamaño inválido".into() };
+            };
+
+            let Ok(server_sk) = EphemeralPrivateKey::generate(&X25519, rng()) else {
+                return PairResponse::Error { message: "Error criptográfico".into() };
+            };
+            let Ok(server_pk_ref) = server_sk.compute_public_key() else {
+                return PairResponse::Error { message: "Error criptográfico".into() };
+            };
+            let mut spk_arr = [0u8; 32];
+            spk_arr.copy_from_slice(server_pk_ref.as_ref());
+
+            let peer_pub = UnparsedPublicKey::new(&X25519, cpk_arr);
+            let Ok(ecdh_shared) = agreement::agree_ephemeral(server_sk, &peer_pub, |shared| {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(shared);
+                out
+            }) else {
+                return PairResponse::Error { message: "Intercambio ECDH rechazado".into() };
+            };
+
+            let mut server_salt = [0u8; 16];
+            if fill_random(&mut server_salt).is_err() {
+                return PairResponse::Error { message: "Error aleatorio".into() };
+            }
+            let challenge_id = random_hex(16);
+            let clean_name = sanitize_str(&device_name, 48);
+            guard.challenges.insert(
+                challenge_id.clone(),
+                PendingChallenge {
+                    created: Instant::now(),
+                    device_name: if clean_name.is_empty() { "Móvil Koda".into() } else { clean_name },
+                    ecdh_shared,
+                    client_pk: cpk_arr,
+                    server_pk: spk_arr,
+                    client_nonce: cnonce_arr,
+                    server_salt,
+                },
+            );
+
+            PairResponse::Challenge {
+                challenge_id,
+                server_pk: B64.encode(spk_arr),
+                server_salt: B64.encode(server_salt),
+            }
+        }
+        PairRequest::Confirm { challenge_id, client_proof } => {
+            // Constant pacing on confirm to blunt timing probes.
+            std::thread::sleep(Duration::from_millis(120));
+
+            let mut guard = match sec.lock() {
+                Ok(g) => g,
+                Err(_) => return PairResponse::Error { message: "Error interno".into() },
+            };
+            let Some(ch) = guard.challenges.remove(challenge_id.trim()) else {
+                return PairResponse::Error { message: "Sesión de vinculación expirada; intenta de nuevo".into() };
+            };
+            if ch.created.elapsed() >= CHALLENGE_TTL {
+                return PairResponse::Error { message: "Sesión de vinculación expirada".into() };
+            }
+
+            let Ok(provided_proof) = B64.decode(client_proof.trim()) else {
+                return PairResponse::Error { message: "Prueba inválida".into() };
+            };
+            let pin = guard.store.pin.clone();
+            let Ok((client_proof_key, server_proof_key, wrap_key)) = derive_pairing_keys(
+                &pin,
+                &ch.ecdh_shared,
+                &ch.client_pk,
+                &ch.server_pk,
+                &ch.client_nonce,
+                &ch.server_salt,
+            ) else {
+                return PairResponse::Error { message: "Error derivando claves".into() };
+            };
+
+            if verify_proof_tag(&client_proof_key, b"KODA-CLIENT-PROOF-V1", &provided_proof).is_err() {
+                guard.failed_attempts += 1;
+                if guard.failed_attempts >= MAX_FAILED_PIN_ATTEMPTS {
+                    guard.locked_until = Some(Instant::now() + LOCKOUT_DURATION);
+                    guard.challenges.clear();
+                    guard.store.rotate_pin();
+                    return PairResponse::Error {
+                        message: "5 intentos fallidos: vinculación bloqueada 5 min y se generó un nuevo PIN en tu PC.".into(),
+                    };
+                }
+                return PairResponse::Error { message: "PIN incorrecto".into() };
+            }
+
+            guard.failed_attempts = 0;
+            guard.locked_until = None;
+
+            let device_id = random_hex(16);
+            let mut device_key = [0u8; 32];
+            if fill_random(&mut device_key).is_err() {
+                return PairResponse::Error { message: "Error generando clave de sesión".into() };
+            }
+            let key_b64 = B64.encode(device_key);
+
+            let creds = WrappedCredentials {
+                device_id: device_id.clone(),
+                device_key_b64: key_b64.clone(),
+                host_id: guard.store.host_id.clone(),
+                host_name: guard.store.host_name.clone(),
+            };
+            let Ok(creds_bytes) = serde_json::to_vec(&creds) else {
+                return PairResponse::Error { message: "Error serializando credenciales".into() };
+            };
+            let aad = format!("KODA-WRAP-V1:{challenge_id}");
+            let Ok((nonce, wrapped)) = aead_seal(&wrap_key, &aad, &creds_bytes) else {
+                return PairResponse::Error { message: "Error cifrando credenciales".into() };
+            };
+
+            // Keep bounded peer list (max 16 devices; replace oldest if full).
+            if guard.store.peers.len() >= 16 {
+                guard.store.peers.remove(0);
+            }
+            guard.store.peers.push(PairedPeer {
+                device_id,
+                device_name: ch.device_name,
+                key_b64,
+                paired_at: now_unix(),
+            });
+            guard.store.save();
+
+            let server_proof = compute_proof_tag(&server_proof_key, b"KODA-SERVER-PROOF-V1");
+            PairResponse::Paired {
+                server_proof: B64.encode(server_proof),
+                nonce,
+                wrapped,
+            }
+        }
+    }
+}
+
+fn process_rpc_request(
+    sec: &Arc<Mutex<ServerSecurity>>,
+    handler: &AppRpcHandler,
+    body: &[u8],
+) -> EncryptedReply {
+    let fail = |msg: &str| EncryptedReply {
+        ok: false,
+        nonce: String::new(),
+        ciphertext: String::new(),
+        error: msg.to_string(),
+    };
+
+    let Ok(env) = serde_json::from_slice::<EncryptedEnvelope>(body) else {
+        return fail("Sobre cifrado inválido");
+    };
+
+    let peer_key = {
+        let Ok(guard) = sec.lock() else { return fail("Error interno") };
+        let Some(peer) = guard.store.peers.iter().find(|p| p.device_id == env.device_id) else {
+            return fail("Dispositivo no vinculado o revocado");
+        };
+        match decode_key32(&peer.key_b64) {
+            Ok(k) => k,
+            Err(e) => return fail(&e),
+        }
+    };
+
+    let req_aad = format!("KODA-RPC-REQ-V1:{}", env.device_id);
+    let plain = match aead_open(&peer_key, &env.nonce, &req_aad, &env.ciphertext) {
+        Ok(p) => p,
+        Err(e) => return fail(&e),
+    };
+
+    let Ok(inner) = serde_json::from_slice::<InnerRequest>(&plain) else {
+        return fail("Carga RPC inválida");
+    };
+
+    let now = now_unix();
+    if now.abs_diff(inner.ts) > TIMESTAMP_SKEW_SECS {
+        return fail("Marca de tiempo fuera de rango (verifica la hora de tus dispositivos)");
+    }
+
+    // Replay check under lock: monotonic `seq` within `session_id`.
+    {
+        let Ok(mut guard) = sec.lock() else { return fail("Error interno") };
+        match guard.replay.get_mut(&env.device_id) {
+            Some((last_session, last_seq)) if *last_session == inner.session_id => {
+                if inner.seq <= *last_seq {
+                    return fail("Paquete repetido rechazado (anti-replay)");
+                }
+                *last_seq = inner.seq;
+            }
+            _ => {
+                guard.replay.insert(env.device_id.clone(), (inner.session_id, inner.seq));
+            }
+        }
+    }
+
+    let op = match inner.op {
+        RpcRequest::Sync(bundle) => RpcRequest::Sync(sanitize_bundle(bundle)),
+        RpcRequest::Command(RemoteCmd::Volume(v)) => RpcRequest::Command(RemoteCmd::Volume(v.clamp(0.0, 200.0))),
+        RpcRequest::Command(RemoteCmd::Seek(s)) => {
+            if !s.is_finite() || s < 0.0 || s > 86_400.0 {
+                return fail("Posición de búsqueda inválida");
+            }
+            RpcRequest::Command(RemoteCmd::Seek(s))
+        }
+        RpcRequest::Command(RemoteCmd::PlayTrack { yt_id, title, artist, album, duration, thumbnail }) => {
+            let clean_yt = yt_id.filter(|id| is_valid_yt_id(id));
+            RpcRequest::Command(RemoteCmd::PlayTrack {
+                yt_id: clean_yt,
+                title: sanitize_str(&title, MAX_STR_LEN),
+                artist: sanitize_str(&artist, MAX_STR_LEN),
+                album: sanitize_str(&album, MAX_STR_LEN),
+                duration: if duration.is_finite() && (0.0..=86_400.0).contains(&duration) { duration } else { 0.0 },
+                thumbnail: thumbnail.map(|u| sanitize_url(&u)).filter(|u| !u.is_empty()),
+            })
+        }
+        other => other,
+    };
+
+    let resp = handler(op);
+    let Ok(resp_bytes) = serde_json::to_vec(&resp) else {
+        return fail("Error serializando respuesta");
+    };
+    let resp_aad = format!("KODA-RPC-RESP-V1:{}", env.nonce);
+    match aead_seal(&peer_key, &resp_aad, &resp_bytes) {
+        Ok((nonce, ciphertext)) => EncryptedReply {
+            ok: true,
+            nonce,
+            ciphertext,
+            error: String::new(),
+        },
+        Err(e) => fail(&e),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Client (Mobile -> Windows)
+// ---------------------------------------------------------------------------------------------
+
+static CLIENT_SESSION_ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+static CLIENT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_client_seq() -> (u64, u64) {
+    let sid = *CLIENT_SESSION_ID.get_or_init(|| {
+        let mut b = [0u8; 8];
+        let _ = rng().fill(&mut b);
+        u64::from_le_bytes(b).max(1)
+    });
+    let seq = CLIENT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    (sid, seq)
+}
+
+pub fn normalize_addr(raw: &str) -> Result<SocketAddr, String> {
+    let trimmed = raw.trim().trim_start_matches("http://").trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Escribe la dirección IP de tu PC (ej. 192.168.1.50)".into());
+    }
+    let with_port = if trimmed.contains(':') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}:{DEFAULT_TCP_PORT}")
+    };
+    let addr: SocketAddr = with_port
+        .parse()
+        .map_err(|_| format!("Dirección IP inválida: «{trimmed}» (usa formato 192.168.x.x o 192.168.x.x:{DEFAULT_TCP_PORT})"))?;
+    if !is_private_lan_ip(addr.ip()) {
+        return Err("Por seguridad, Koda Connect solo permite direcciones de red local (LAN)".into());
+    }
+    Ok(addr)
+}
+
+/// Discovers Koda Windows hosts on the local Wi-Fi via UDP probe + unicast reply (`~650 ms`).
+pub fn discover_hosts() -> Vec<DiscoveredHost> {
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return Vec::new() };
+    let _ = sock.set_broadcast(true);
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(220)));
+
+    let mut targets = vec![SocketAddr::from(([255, 255, 255, 255], DISCOVERY_UDP_PORT))];
+    if let Some(ip) = local_lan_ip() {
+        let oct = ip.octets();
+        targets.push(SocketAddr::from(([oct[0], oct[1], oct[2], 255], DISCOVERY_UDP_PORT)));
+    }
+    for t in &targets {
+        let _ = sock.send_to(DISCOVER_MAGIC, t);
+    }
+
+    let mut found: Vec<DiscoveredHost> = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(650);
+    let mut buf = [0u8; 1024];
+    while Instant::now() < deadline {
+        match sock.recv_from(&mut buf) {
+            Ok((n, src)) => {
+                if !is_private_lan_ip(src.ip()) {
+                    continue;
+                }
+                if let Ok(beacon) = serde_json::from_slice::<DiscoveryBeacon>(&buf[..n]) {
+                    if beacon.koda == 1 && !found.iter().any(|h| h.host_id == beacon.id) {
+                        found.push(DiscoveredHost {
+                            host_id: sanitize_str(&beacon.id, 32),
+                            host_name: sanitize_str(&beacon.name, 48),
+                            addr: SocketAddr::new(src.ip(), beacon.port).to_string(),
+                        });
+                    }
+                }
+            }
+            Err(_) => {
+                // Send one retry half-way through for lossy Wi-Fi.
+                for t in &targets {
+                    let _ = sock.send_to(DISCOVER_MAGIC, t);
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Performs mutual X25519 + PBKDF2-HMAC-SHA256 pairing with a Koda Windows host.
+pub fn pair_with_host(addr_raw: &str, pin: &str, device_name: &str) -> Result<SavedTarget, String> {
+    let addr = normalize_addr(addr_raw)?;
+    let clean_pin = pin.trim();
+    if clean_pin.len() != 6 || !clean_pin.chars().all(|c| c.is_ascii_digit()) {
+        return Err("El PIN debe tener exactamente 6 dígitos".into());
+    }
+
+    let client_sk = EphemeralPrivateKey::generate(&X25519, rng()).map_err(|_| "Error generando clave X25519")?;
+    let client_pk_ref = client_sk.compute_public_key().map_err(|_| "Error calculando clave pública")?;
+    let mut client_pk = [0u8; 32];
+    client_pk.copy_from_slice(client_pk_ref.as_ref());
+
+    let mut client_nonce = [0u8; 16];
+    fill_random(&mut client_nonce)?;
+
+    let init_req = PairRequest::Init {
+        client_pk: B64.encode(client_pk),
+        client_nonce: B64.encode(client_nonce),
+        device_name: sanitize_str(device_name, 48),
+    };
+    let init_resp: PairResponse = http_post_json(addr, "/v1/pair", &init_req, Duration::from_secs(6))?;
+    let (challenge_id, server_pk_b64, server_salt_b64) = match init_resp {
+        PairResponse::Challenge { challenge_id, server_pk, server_salt } => (challenge_id, server_pk, server_salt),
+        PairResponse::Error { message } => return Err(message),
+        PairResponse::Paired { .. } => return Err("Respuesta inesperada del servidor".into()),
+    };
+
+    let spk_vec = B64.decode(server_pk_b64.trim()).map_err(|_| "Clave del servidor inválida")?;
+    let server_pk: [u8; 32] = spk_vec.try_into().map_err(|_| "Longitud X25519 inválida")?;
+    let ssalt_vec = B64.decode(server_salt_b64.trim()).map_err(|_| "Salt del servidor inválido")?;
+    let server_salt: [u8; 16] = ssalt_vec.try_into().map_err(|_| "Longitud de salt inválida")?;
+
+    let peer_pub = UnparsedPublicKey::new(&X25519, server_pk);
+    let ecdh_shared = agreement::agree_ephemeral(client_sk, &peer_pub, |shared| {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(shared);
+        out
+    })
+    .map_err(|_| "Intercambio X25519 rechazado")?;
+
+    let (client_proof_key, server_proof_key, wrap_key) = derive_pairing_keys(
+        clean_pin,
+        &ecdh_shared,
+        &client_pk,
+        &server_pk,
+        &client_nonce,
+        &server_salt,
+    )?;
+
+    let client_proof = compute_proof_tag(&client_proof_key, b"KODA-CLIENT-PROOF-V1");
+    let confirm_req = PairRequest::Confirm {
+        challenge_id: challenge_id.clone(),
+        client_proof: B64.encode(client_proof),
+    };
+    let confirm_resp: PairResponse = http_post_json(addr, "/v1/pair", &confirm_req, Duration::from_secs(8))?;
+    match confirm_resp {
+        PairResponse::Paired { server_proof, nonce, wrapped } => {
+            let srv_proof = B64.decode(server_proof.trim()).map_err(|_| "Prueba del servidor inválida")?;
+            verify_proof_tag(&server_proof_key, b"KODA-SERVER-PROOF-V1", &srv_proof)
+                .map_err(|_| "Autenticación mutua falló: el servidor no demostró conocer el PIN")?;
+
+            let aad = format!("KODA-WRAP-V1:{challenge_id}");
+            let plain = aead_open(&wrap_key, &nonce, &aad, &wrapped)?;
+            let creds: WrappedCredentials =
+                serde_json::from_slice(&plain).map_err(|_| "Credenciales recibidas corruptas")?;
+
+            Ok(SavedTarget {
+                host_id: sanitize_str(&creds.host_id, 32),
+                host_name: sanitize_str(&creds.host_name, 48),
+                addr: addr.to_string(),
+                device_id: creds.device_id,
+                key_b64: creds.device_key_b64,
+            })
+        }
+        PairResponse::Error { message } => Err(message),
+        PairResponse::Challenge { .. } => Err("Respuesta inesperada en confirmación".into()),
+    }
+}
+
+/// Sends an AEAD-encrypted RPC request to a paired Koda Windows host and verifies the encrypted reply.
+pub fn send_rpc(target: &SavedTarget, op: RpcRequest, timeout: Duration) -> Result<RpcResponse, String> {
+    let addr = normalize_addr(&target.addr)?;
+    let key = decode_key32(&target.key_b64)?;
+    let (session_id, seq) = next_client_seq();
+    let op = match op {
+        RpcRequest::Sync(bundle) => RpcRequest::Sync(sanitize_bundle(bundle)),
+        other => other,
+    };
+    let inner = InnerRequest { ts: now_unix(), session_id, seq, op };
+    let plain = serde_json::to_vec(&inner).map_err(|e| e.to_string())?;
+    let req_aad = format!("KODA-RPC-REQ-V1:{}", target.device_id);
+    let (nonce, ciphertext) = aead_seal(&key, &req_aad, &plain)?;
+
+    let env = EncryptedEnvelope {
+        device_id: target.device_id.clone(),
+        nonce: nonce.clone(),
+        ciphertext,
+    };
+    let reply: EncryptedReply = http_post_json(addr, "/v1/rpc", &env, timeout)?;
+    if !reply.ok {
+        return Err(if reply.error.is_empty() { "Solicitud rechazada por la PC".into() } else { reply.error });
+    }
+    let resp_aad = format!("KODA-RPC-RESP-V1:{nonce}");
+    let resp_plain = aead_open(&key, &reply.nonce, &resp_aad, &reply.ciphertext)?;
+    let parsed: RpcResponse = serde_json::from_slice(&resp_plain).map_err(|_| "Respuesta RPC inválida")?;
+    match parsed {
+        RpcResponse::Error(msg) => Err(msg),
+        ok => Ok(ok),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Minimal hardened HTTP/1.1 framing over raw TcpStream (zero browser/CORS surface)
+// ---------------------------------------------------------------------------------------------
+
+fn http_post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
+    addr: SocketAddr,
+    path: &str,
+    payload: &Req,
+    timeout: Duration,
+) -> Result<Resp, String> {
+    let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(2500))
+        .map_err(|_| format!("No se pudo conectar con {addr} (verifica que Koda esté abierto en Windows y con Control Remoto activo)"))?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(timeout));
+    let _ = stream.set_read_timeout(Some(timeout));
+
+    let header = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-Koda-Connect: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).and_then(|_| stream.write_all(&body)).map_err(|e| format!("Error enviando a PC: {e}"))?;
+
+    let resp_body = read_http_response(&mut stream)?;
+    serde_json::from_slice(&resp_body).map_err(|_| "Respuesta inválida del servidor Koda".into())
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Result<(String, Vec<u8>), String> {
+    let mut hdr_buf = Vec::with_capacity(1024);
+    let mut byte = [0u8; 1];
+    while hdr_buf.len() < 8192 {
+        let n = stream.read(&mut byte).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hdr_buf.push(byte[0]);
+        if hdr_buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    if !hdr_buf.ends_with(b"\r\n\r\n") {
+        return Err("Cabecera HTTP incompleta o excesiva".into());
+    }
+
+    let hdr_str = std::str::from_utf8(&hdr_buf).map_err(|_| "Cabecera no UTF-8")?;
+    let mut lines = hdr_str.split("\r\n");
+    let req_line = lines.next().ok_or("Solicitud vacía")?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    if method != "POST" {
+        return Err("Método no permitido".into());
+    }
+
+    let mut content_length: Option<usize> = None;
+    let mut has_protocol_hdr = false;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, val)) = line.split_once(':') else { continue };
+        let key = name.trim().to_ascii_lowercase();
+        let val = val.trim();
+        // Block all browser cross-origin / DNS-rebinding / Fetch requests immediately.
+        if key == "origin" || key == "referer" || key.starts_with("sec-fetch-") {
+            return Err("Solicitudes desde navegadores bloqueadas por seguridad".into());
+        }
+        if key == HEADER_PROTOCOL && val == "1" {
+            has_protocol_hdr = true;
+        }
+        if key == "content-length" {
+            content_length = val.parse::<usize>().ok();
+        }
+    }
+    if !has_protocol_hdr {
+        return Err("Falta cabecera de protocolo Koda Connect".into());
+    }
+    let len = content_length.ok_or("Falta Content-Length")?;
+    if len > MAX_RPC_BODY {
+        return Err("Cuerpo excede el límite máximo permitido".into());
+    }
+
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body).map_err(|e| format!("Cuerpo incompleto: {e}"))?;
+    Ok((path.to_string(), body))
+}
+
+fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    let mut hdr_buf = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    while hdr_buf.len() < 8192 {
+        let n = stream.read(&mut byte).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hdr_buf.push(byte[0]);
+        if hdr_buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let hdr_str = std::str::from_utf8(&hdr_buf).map_err(|_| "Respuesta HTTP inválida")?;
+    let mut content_length: Option<usize> = None;
+    for line in hdr_str.split("\r\n").skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = val.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    let max_len = content_length.unwrap_or(MAX_RPC_BODY).min(MAX_RPC_BODY);
+    let mut body = Vec::with_capacity(max_len.min(65536));
+    stream.take(max_len as u64).read_to_end(&mut body).map_err(|e| e.to_string())?;
+    Ok(body)
+}
+
+fn write_http_json<T: Serialize>(stream: &mut TcpStream, status: u16, payload: &T) -> Result<(), String> {
+    let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let reason = match status {
+        200 => "OK",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        _ => "Error",
+    };
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).and_then(|_| stream.write_all(&body)).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Security & protocol unit tests
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_ip_filter_blocks_public_internet() {
+        assert!(is_private_lan_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_private_lan_ip("192.168.1.44".parse().unwrap()));
+        assert!(is_private_lan_ip("10.0.0.8".parse().unwrap()));
+        assert!(is_private_lan_ip("172.16.5.2".parse().unwrap()));
+        assert!(is_private_lan_ip("100.80.1.2".parse().unwrap()));
+        assert!(!is_private_lan_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_private_lan_ip("1.1.1.1".parse().unwrap()));
+        assert!(!is_private_lan_ip("172.32.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn bundle_sanitizer_strips_local_paths_and_unc_shares() {
+        let dirty = SyncBundle {
+            playlists: vec![Playlist {
+                id: 1,
+                name: "Mix\u{0007}".into(),
+                items: vec![
+                    Item::Local {
+                        path: PathBuf::from(r"\\attacker.evil\smb\steal_ntlm.mp3"),
+                        title: "100DRUM".into(),
+                        artist: "Amaarae".into(),
+                        album: "BLACK STAR".into(),
+                        duration: 224.0,
+                        art_key: "k".into(),
+                    },
+                    Item::YouTube {
+                        id: "../../etc/passwd".into(),
+                        title: "Bad".into(),
+                        artist: "X".into(),
+                        album: String::new(),
+                        duration: 100.0,
+                        thumbnail: Some("http://insecure.example/a.jpg".into()),
+                    },
+                    Item::YouTube {
+                        id: "JseJETvMtHY".into(),
+                        title: "BAILE INoLVIDABLE".into(),
+                        artist: "Bad Bunny".into(),
+                        album: "DtMF".into(),
+                        duration: 360.0,
+                        thumbnail: Some("https://i.ytimg.com/vi/JseJETvMtHY/hqdefault.jpg".into()),
+                    },
+                ],
+            }],
+            followed: vec![],
+            listens: vec![],
+        };
+        let clean = sanitize_bundle(dirty);
+        assert_eq!(clean.playlists[0].name, "Mix");
+        assert_eq!(clean.playlists[0].items.len(), 2, "invalid YouTube ID dropped");
+        match &clean.playlists[0].items[0] {
+            Item::Local { path, title, .. } => {
+                assert!(path.as_os_str().is_empty(), "UNC/filesystem path must be stripped");
+                assert_eq!(title, "100DRUM");
+            }
+            _ => panic!("expected local item"),
+        }
+    }
+
+    #[test]
+    fn pairing_aead_rpc_tamper_and_lockout_end_to_end() {
+        let mut store = ConnectStore::default();
+        store.pin = "654321".into();
+        store.host_name = "TestPC".into();
+
+        let server = start_server(
+            store,
+            0,
+            Arc::new(|op| match op {
+                RpcRequest::GetState => RpcResponse::State(RemoteState {
+                    host_name: "TestPC".into(),
+                    title: "Clocks".into(),
+                    artist: "Coldplay".into(),
+                    playing: true,
+                    volume: 85.0,
+                    ..Default::default()
+                }),
+                RpcRequest::Command(_) => RpcResponse::Ack(RemoteState::default()),
+                RpcRequest::Sync(b) => RpcResponse::Synced {
+                    bundle: b,
+                    summary: SyncCounts { playlists: 1, favorites: 2, artists: 1, listens: 3 },
+                },
+            }),
+        )
+        .expect("bind ephemeral port");
+
+        let addr = format!("127.0.0.1:{}", server.port());
+
+        // Wrong PIN rejected.
+        assert!(pair_with_host(&addr, "000000", "Mi Android").is_err());
+
+        // Correct PIN completes mutual X25519 + PBKDF2 handshake.
+        let target = pair_with_host(&addr, "654321", "Mi Android").expect("pair succeeds");
+        assert_eq!(target.host_name, "TestPC");
+
+        // Encrypted GetState succeeds.
+        match send_rpc(&target, RpcRequest::GetState, Duration::from_secs(3)).expect("rpc ok") {
+            RpcResponse::State(st) => {
+                assert_eq!(st.title, "Clocks");
+                assert!(st.playing);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // Tampered key is cryptographically rejected.
+        let mut forged = target.clone();
+        forged.key_b64 = B64.encode([7u8; 32]);
+        assert!(send_rpc(&forged, RpcRequest::GetState, Duration::from_secs(3)).is_err());
+
+        // 5 wrong PIN attempts trigger lockout + automatic PIN rotation.
+        let old_pin = server.snapshot_store().pin;
+        for _ in 0..5 {
+            let _ = pair_with_host(&addr, "111111", "Attacker");
+        }
+        let new_pin = server.snapshot_store().pin;
+        assert_ne!(old_pin, new_pin, "PIN must rotate on brute-force lockout");
+        let locked_err = pair_with_host(&addr, &new_pin, "LegitDuringLockout").unwrap_err();
+        assert!(locked_err.contains("bloqueada") || locked_err.contains("Demasiados intentos"));
+    }
+}

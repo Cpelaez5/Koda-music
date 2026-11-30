@@ -242,6 +242,51 @@ pub fn summarize(listens: &[Listen], days: u64, now: u64, offset: i64, split_art
     summary
 }
 
+/// Merges incoming listens into disk history without duplicates (matched by `(t, k)`),
+/// sorted chronologically, and written atomically via `.tmp` rename. Returns `(added, total)`.
+pub fn merge_and_save(incoming: &[Listen]) -> (usize, usize) {
+    let mut existing = load();
+    let mut seen: std::collections::HashSet<(u64, String)> =
+        existing.iter().map(|l| (l.t, l.k.clone())).collect();
+    let mut added = 0usize;
+    for l in incoming {
+        if l.t == 0 || l.k.is_empty() || !l.secs.is_finite() || l.secs < 0.0 || l.secs > 86_400.0 {
+            continue;
+        }
+        if seen.insert((l.t, l.k.clone())) {
+            existing.push(l.clone());
+            added += 1;
+        }
+    }
+    if added > 0 {
+        existing.sort_by_key(|l| l.t);
+        let p = path();
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = p.with_extension("jsonl.tmp");
+        if let Ok(mut file) = std::fs::File::create(&tmp) {
+            let mut ok = true;
+            for l in &existing {
+                if let Ok(mut line) = serde_json::to_vec(l) {
+                    line.push(b'\n');
+                    if file.write_all(&line).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            drop(file);
+            if ok {
+                let _ = std::fs::rename(&tmp, &p);
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+    (added, existing.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

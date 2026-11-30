@@ -3,6 +3,7 @@ mod android;
 mod art;
 #[cfg(feature = "desktop")]
 mod brand;
+mod connect;
 mod engine;
 mod follow;
 mod index;
@@ -141,6 +142,8 @@ struct Settings {
     update_auto: bool,
     update_skipped: String,
     update_last_check: u64,
+    /// Koda Connect LAN remote control server (off by default).
+    connect_enabled: bool,
 }
 
 impl Default for Settings {
@@ -198,6 +201,7 @@ impl Default for Settings {
             update_auto: true,
             update_skipped: String::new(),
             update_last_check: 0,
+            connect_enabled: false,
         }
     }
 }
@@ -773,6 +777,16 @@ struct App {
     update_staged: Option<(String, PathBuf)>,
     update_busy: bool,
     update_manual: bool,
+    // Koda Connect (remote control & LAN sync)
+    connect_store: connect::ConnectStore,
+    connect_server: Option<connect::ServerHandle>,
+    connect_remote_active: bool,
+    connect_busy: bool,
+    connect_poll_busy: bool,
+    connect_poll_failures: u32,
+    connect_poll_timer: Timer,
+    connect_hosts: Rc<VecModel<ConnectHost>>,
+    connect_cover_url: Option<String>,
 }
 
 thread_local! {
@@ -1327,6 +1341,7 @@ impl App {
             self.island.global::<Spin>().set_hole(s.spin_hole);
         }
         self.push_storage();
+        self.push_connect();
         ui.global::<Spin>().set_hole(s.spin_hole);
     }
 
@@ -1460,6 +1475,10 @@ impl App {
             }
             "auto-save" => self.settings.auto_save_youtube = value,
             "update-auto" => self.settings.update_auto = value,
+            "connect-enabled" => {
+                self.settings.connect_enabled = value;
+                self.sync_connect_server();
+            }
             "opus" => {
                 self.settings.prefer_opus = value;
                 // Queued YouTube tracks switch format too, starting with the next one.
@@ -4088,6 +4107,14 @@ impl App {
     }
 
     fn set_volume(&mut self, volume: f32) {
+        if self.connect_remote_active {
+            let v = volume.clamp(0.0, 150.0).round();
+            if let Some(ui) = self.ui() {
+                ui.set_volume(v);
+            }
+            self.send_remote_cmd(connect::RemoteCmd::Volume(v));
+            return;
+        }
         let volume = volume.clamp(0.0, 100.0).round();
         self.settings.volume = volume;
         self.engine.send(Command::Volume(self.output_volume(volume) * self.duck_level));
@@ -5403,6 +5430,34 @@ impl App {
         if tracks.is_empty() {
             return;
         }
+        if self.connect_remote_active {
+            let pick = if shuffled {
+                (random_seed() % tracks.len() as u64) as usize
+            } else {
+                start.min(tracks.len() - 1)
+            };
+            let track = &tracks[pick];
+            let yt_id = match &track.source {
+                Source::YouTube { id, .. } => Some(id.clone()),
+                Source::File(path) => self.yt_ids.get(path).cloned().or_else(|| {
+                    self.downloads.iter().find(|(_, p)| *p == path).map(|(id, _)| id.clone())
+                }),
+            };
+            let thumbnail = match &track.art {
+                ArtSource::Url(u) if !u.is_empty() => Some(u.clone()),
+                _ => None,
+            };
+            self.notify(format!("Enviando a PC: «{}»", track.title));
+            self.send_remote_cmd(connect::RemoteCmd::PlayTrack {
+                yt_id,
+                title: track.title.clone(),
+                artist: track.artist.clone(),
+                album: track.album.clone(),
+                duration: track.duration,
+                thumbnail,
+            });
+            return;
+        }
         // The user chose something new: a fresh start for the failure count.
         self.failures_in_row = 0;
         self.queue = tracks;
@@ -5455,6 +5510,10 @@ impl App {
     }
 
     fn toggle_shuffle(&mut self) {
+        if self.connect_remote_active {
+            self.send_remote_cmd(connect::RemoteCmd::ToggleShuffle);
+            return;
+        }
         self.settings.shuffle = !self.settings.shuffle;
         if let Some(current) = self.index {
             self.rebuild_order(current);
@@ -5465,6 +5524,10 @@ impl App {
     }
 
     fn cycle_repeat(&mut self) {
+        if self.connect_remote_active {
+            self.send_remote_cmd(connect::RemoteCmd::CycleRepeat);
+            return;
+        }
         self.settings.repeat = (self.settings.repeat + 1) % 3;
         if let Some(current) = self.index {
             self.preload_after(current);
@@ -5709,6 +5772,10 @@ impl App {
     }
 
     fn toggle_play(&mut self) {
+        if self.connect_remote_active {
+            self.send_remote_cmd(connect::RemoteCmd::TogglePlay);
+            return;
+        }
         if self.index.is_some() {
             self.engine.send(Command::Toggle);
         } else {
@@ -5717,6 +5784,10 @@ impl App {
     }
 
     fn next(&mut self) {
+        if self.connect_remote_active {
+            self.send_remote_cmd(connect::RemoteCmd::Next);
+            return;
+        }
         self.failures_in_row = 0;
         if let Some(next) = self.index.and_then(|i| self.after(i, true)) {
             self.play_index(next);
@@ -5724,6 +5795,10 @@ impl App {
     }
 
     fn previous(&mut self) {
+        if self.connect_remote_active {
+            self.send_remote_cmd(connect::RemoteCmd::Previous);
+            return;
+        }
         let Some(index) = self.index else { return };
         if self.position < 3.0 {
             if let Some(previous) = self.before(index) {
@@ -5731,6 +5806,583 @@ impl App {
             }
         }
         self.engine.send(Command::Seek(0.0));
+    }
+
+    // ---- Koda Connect (secure LAN remote control & sync) -----------------------------------
+
+    fn push_connect(&self) {
+        let Some(ui) = self.ui() else { return };
+        let store = self
+            .connect_server
+            .as_ref()
+            .map(|s| s.snapshot_store())
+            .unwrap_or_else(|| self.connect_store.clone());
+
+        ui.set_set_connect_enabled(self.settings.connect_enabled);
+        let port = self.connect_server.as_ref().map_or(connect::DEFAULT_TCP_PORT, |s| s.port());
+        let ip = connect::local_lan_ip()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "127.0.0.1".into());
+        ui.set_connect_local_addr(format!("{ip}:{port}").into());
+        ui.set_connect_pin(store.pin.into());
+
+        let peers_text = match store.peers.len() {
+            0 => "Ningún dispositivo vinculado todavía".to_string(),
+            1 => format!("1 dispositivo vinculado ({})", store.peers[0].device_name),
+            n => format!("{n} dispositivos vinculados"),
+        };
+        ui.set_connect_peers_text(peers_text.into());
+
+        if let Some(target) = &store.target {
+            ui.set_connect_paired_name(target.host_name.clone().into());
+            ui.set_connect_paired_addr(target.addr.clone().into());
+        } else {
+            ui.set_connect_paired_name(SharedString::new());
+            ui.set_connect_paired_addr(SharedString::new());
+        }
+        ui.set_connect_remote_active(self.connect_remote_active);
+        ui.set_connect_busy(self.connect_busy);
+    }
+
+    fn sync_connect_server(&mut self) {
+        if !self.settings.connect_enabled {
+            self.connect_server = None;
+            self.push_connect();
+            return;
+        }
+        if self.connect_server.is_some() {
+            self.push_connect();
+            return;
+        }
+        let store = self.connect_store.clone();
+        let handler: connect::AppRpcHandler = std::sync::Arc::new(|req| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let dispatched = slint::invoke_from_event_loop(move || {
+                let resp = APP
+                    .with(|cell| cell.borrow_mut().as_mut().map(|app| app.handle_connect_rpc(req)))
+                    .unwrap_or_else(|| connect::RpcResponse::Error("Aplicación ocupada".into()));
+                let _ = tx.send(resp);
+            });
+            if dispatched.is_err() {
+                return connect::RpcResponse::Error("Bucle de eventos no disponible".into());
+            }
+            rx.recv_timeout(Duration::from_secs(8))
+                .unwrap_or_else(|_| connect::RpcResponse::Error("Tiempo de espera agotado en la PC".into()))
+        });
+        match connect::start_server(store, connect::DEFAULT_TCP_PORT, handler) {
+            Ok(srv) => {
+                self.connect_server = Some(srv);
+                self.push_connect();
+            }
+            Err(err) => {
+                self.settings.connect_enabled = false;
+                self.persist_soon();
+                self.push_connect();
+                self.notify(format!("Koda Connect: {err}"));
+            }
+        }
+    }
+
+    fn remote_state_snapshot(&self) -> connect::RemoteState {
+        let track = self.index.and_then(|i| self.queue.get(i));
+        let cover_url = track.and_then(|t| match &t.art {
+            ArtSource::Url(u) if u.starts_with("https://") => Some(u.clone()),
+            _ => None,
+        });
+        connect::RemoteState {
+            host_name: self.connect_store.host_name.clone(),
+            title: track.map(|t| t.title.clone()).unwrap_or_else(|| "Nada en reproducción".into()),
+            artist: track.map(|t| t.byline()).unwrap_or_else(|| "Elige una canción".into()),
+            album: track.map(|t| t.album.clone()).unwrap_or_default(),
+            cover_url,
+            playing: self.playing,
+            position: self.position.max(0.0),
+            duration: self.duration.max(0.0),
+            volume: self.settings.volume,
+            shuffle: self.settings.shuffle,
+            repeat_mode: self.settings.repeat,
+        }
+    }
+
+    fn handle_connect_rpc(&mut self, req: connect::RpcRequest) -> connect::RpcResponse {
+        if let Some(srv) = &self.connect_server {
+            self.connect_store = srv.snapshot_store();
+            self.push_connect();
+        }
+        match req {
+            connect::RpcRequest::GetState => connect::RpcResponse::State(self.remote_state_snapshot()),
+            connect::RpcRequest::Command(cmd) => {
+                match cmd {
+                    connect::RemoteCmd::TogglePlay => self.toggle_play(),
+                    connect::RemoteCmd::Play => {
+                        if !self.playing {
+                            self.toggle_play();
+                        }
+                    }
+                    connect::RemoteCmd::Pause => {
+                        if self.playing {
+                            self.engine.send(Command::Pause);
+                        }
+                    }
+                    connect::RemoteCmd::Next => self.next(),
+                    connect::RemoteCmd::Previous => self.previous(),
+                    connect::RemoteCmd::Seek(s) => self.engine.send(Command::Seek(s)),
+                    connect::RemoteCmd::Volume(v) => {
+                        let v = v.clamp(0.0, 200.0).round();
+                        self.settings.volume = v;
+                        self.engine.send(Command::Volume(v / 100.0));
+                        if let Some(ui) = self.ui() {
+                            ui.set_volume(v);
+                        }
+                        self.persist_soon();
+                    }
+                    connect::RemoteCmd::ToggleShuffle => self.toggle_shuffle(),
+                    connect::RemoteCmd::CycleRepeat => self.cycle_repeat(),
+                    connect::RemoteCmd::PlayTrack { yt_id, title, artist, album, duration, thumbnail } => {
+                        if let Some(id) = yt_id {
+                            let yt = YtTrack {
+                                id,
+                                title,
+                                artist,
+                                album,
+                                duration,
+                                thumbnail,
+                                artist_id: None,
+                            };
+                            let t = self.yt_track(&yt);
+                            self.play_list(vec![t], 0, false);
+                        } else if let Some(local_path) = self.fingerprints.get(&fingerprint(&artist, &title)).cloned() {
+                            let library = self.library_map();
+                            let item = Item::Local {
+                                path: local_path,
+                                title,
+                                artist,
+                                album,
+                                duration,
+                                art_key: String::new(),
+                            };
+                            let t = Track::from_item(&item, self.settings.prefer_opus, &library);
+                            drop(library);
+                            self.play_list(vec![t], 0, false);
+                        } else {
+                            let query = format!("{artist} {title}").trim().to_string();
+                            if !query.is_empty() {
+                                online::search(query, |res| {
+                                    if let Ok(found) = res {
+                                        if let Some(first) = found.tracks.into_iter().next() {
+                                            let _ = slint::invoke_from_event_loop(move || {
+                                                with_app(|app| {
+                                                    let t = app.yt_track(&first);
+                                                    app.play_list(vec![t], 0, false);
+                                                });
+                                            });
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                connect::RpcResponse::Ack(self.remote_state_snapshot())
+            }
+            connect::RpcRequest::Sync(incoming) => {
+                let summary = self.merge_sync_bundle(incoming);
+                let merged = self.export_sync_bundle();
+                connect::RpcResponse::Synced { bundle: merged, summary }
+            }
+        }
+    }
+
+    fn export_sync_bundle(&self) -> connect::SyncBundle {
+        connect::sanitize_bundle(connect::SyncBundle {
+            playlists: self.playlists.clone(),
+            followed: self.followed.clone(),
+            listens: stats::load(),
+        })
+    }
+
+    fn resolve_synced_item(&self, item: Item) -> Item {
+        match item {
+            Item::Local { title, artist, album, duration, art_key, .. } => {
+                let resolved_path = self
+                    .fingerprints
+                    .get(&fingerprint(&artist, &title))
+                    .cloned()
+                    .unwrap_or_default();
+                let resolved_art = if art_key.is_empty() && !album.is_empty() {
+                    format!("{}\u{1f}{}", normalize(&artist), normalize(&album))
+                } else {
+                    art_key
+                };
+                Item::Local {
+                    path: resolved_path,
+                    title,
+                    artist,
+                    album,
+                    duration,
+                    art_key: resolved_art,
+                }
+            }
+            yt @ Item::YouTube { .. } => yt,
+        }
+    }
+
+    fn item_sync_key(item: &Item) -> String {
+        match item {
+            Item::YouTube { id, .. } => format!("y:{id}"),
+            Item::Local { artist, title, .. } => format!("fp:{}", fingerprint(artist, title)),
+        }
+    }
+
+    fn merge_sync_bundle(&mut self, incoming: connect::SyncBundle) -> connect::SyncCounts {
+        let incoming = connect::sanitize_bundle(incoming);
+        let mut counts = connect::SyncCounts::default();
+
+        // 1. Merge playlists ("Mis favoritos" id=0 first, others matched by case-insensitive name).
+        playlists::with_favorites(&mut self.playlists);
+        for remote_pl in incoming.playlists {
+            let is_fav = remote_pl.id == playlists::FAVORITES
+                || remote_pl.name.trim().eq_ignore_ascii_case(playlists::FAVORITES_NAME);
+            let target_idx = if is_fav {
+                Some(0)
+            } else {
+                self.playlists
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .find(|(_, p)| p.name.trim().eq_ignore_ascii_case(remote_pl.name.trim()))
+                    .map(|(i, _)| i)
+            };
+
+            let idx = match target_idx {
+                Some(i) => i,
+                None if !remote_pl.name.trim().is_empty() => {
+                    let id = playlists::next_id(&self.playlists);
+                    self.playlists.push(Playlist {
+                        id,
+                        name: remote_pl.name.trim().to_string(),
+                        items: Vec::new(),
+                    });
+                    counts.playlists += 1;
+                    self.playlists.len() - 1
+                }
+                None => continue,
+            };
+
+            let mut existing_keys: HashSet<String> =
+                self.playlists[idx].items.iter().map(Self::item_sync_key).collect();
+            for raw_item in remote_pl.items {
+                let resolved = self.resolve_synced_item(raw_item);
+                let key = Self::item_sync_key(&resolved);
+                if existing_keys.insert(key) {
+                    self.playlists[idx].items.push(resolved);
+                    if is_fav {
+                        counts.favorites += 1;
+                    }
+                }
+            }
+        }
+        self.save_playlists();
+        self.refresh_favorites();
+
+        // 2. Merge followed artists.
+        for rf in incoming.followed {
+            let pos = follow::position(&self.followed, rf.channel.as_deref(), &normalize(&rf.name), normalize);
+            match pos {
+                Some(i) => {
+                    if self.followed[i].channel.is_none() && rf.channel.is_some() {
+                        self.followed[i].channel = rf.channel;
+                    }
+                    if self.followed[i].image.is_none() && rf.image.is_some() {
+                        self.followed[i].image = rf.image;
+                    }
+                }
+                None => {
+                    self.followed.push(rf);
+                    counts.artists += 1;
+                }
+            }
+        }
+        follow::save(&self.followed);
+
+        // 3. Merge listening history (`history.jsonl`), resolving local song keys when present.
+        let resolved_listens: Vec<stats::Listen> = incoming
+            .listens
+            .into_iter()
+            .map(|mut l| {
+                l.item = self.resolve_synced_item(l.item);
+                if let Item::Local { path, .. } = &l.item {
+                    if !path.as_os_str().is_empty() {
+                        l.k = format!("f:{}", path.to_string_lossy().to_lowercase());
+                    }
+                }
+                l
+            })
+            .collect();
+        let (added_listens, _) = stats::merge_and_save(&resolved_listens);
+        counts.listens = added_listens;
+        if added_listens > 0 {
+            self.song_stats = stats::per_song(&stats::load());
+            self.home_stamp = None;
+        }
+        if self.view == View::Stats {
+            self.refresh_stats();
+        } else {
+            self.render();
+        }
+        counts
+    }
+
+    fn connect_rotate_pin(&mut self) {
+        if let Some(srv) = &self.connect_server {
+            self.connect_store.pin = srv.rotate_pin();
+        } else {
+            self.connect_store.rotate_pin();
+        }
+        self.push_connect();
+        self.notify("Nuevo PIN de vinculación generado".into());
+    }
+
+    fn connect_revoke(&mut self) {
+        if let Some(srv) = &self.connect_server {
+            self.connect_store = srv.revoke_all();
+        } else {
+            self.connect_store.revoke_all_peers();
+        }
+        self.push_connect();
+        self.notify("Dispositivos desvinculados y PIN renovado".into());
+    }
+
+    fn connect_discover(&mut self) {
+        if self.connect_busy {
+            return;
+        }
+        self.connect_busy = true;
+        self.push_connect();
+        std::thread::spawn(|| {
+            let found = connect::discover_hosts();
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.connect_busy = false;
+                    let rows: Vec<ConnectHost> = found
+                        .iter()
+                        .map(|h| ConnectHost {
+                            name: h.host_name.clone().into(),
+                            addr: h.addr.clone().into(),
+                        })
+                        .collect();
+                    if let Some(first) = found.first() {
+                        if let Some(ui) = app.ui() {
+                            if ui.get_connect_addr_input().trim().is_empty() {
+                                ui.set_connect_addr_input(first.addr.clone().into());
+                            }
+                        }
+                    }
+                    let n = rows.len();
+                    app.connect_hosts.set_vec(rows);
+                    app.push_connect();
+                    if n == 0 {
+                        app.notify("No se detectaron PCs automáticamente; verifica el Wi-Fi o escribe la IP".into());
+                    } else {
+                        app.notify(format!("Se encontró {n} equipo(s) en tu Wi-Fi"));
+                    }
+                });
+            });
+        });
+    }
+
+    fn connect_pair(&mut self, addr: String, pin: String) {
+        if self.connect_busy {
+            return;
+        }
+        self.connect_busy = true;
+        self.push_connect();
+        let dev_name = connect::default_device_name();
+        std::thread::spawn(move || {
+            let res = connect::pair_with_host(&addr, &pin, &dev_name);
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.connect_busy = false;
+                    match res {
+                        Ok(target) => {
+                            let host = target.host_name.clone();
+                            app.connect_store.target = Some(target);
+                            app.connect_store.save();
+                            if let Some(ui) = app.ui() {
+                                ui.set_connect_pin_input(SharedString::new());
+                            }
+                            app.connect_set_remote(true);
+                            app.notify(format!("Vinculado de forma segura con {host}"));
+                        }
+                        Err(err) => {
+                            app.push_connect();
+                            app.notify(err);
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn connect_unpair(&mut self) {
+        self.connect_set_remote(false);
+        self.connect_store.target = None;
+        self.connect_store.save();
+        self.push_connect();
+        self.notify("Desvinculado de la PC".into());
+    }
+
+    fn connect_set_remote(&mut self, active: bool) {
+        if active && self.connect_store.target.is_none() {
+            self.notify("Primero vincula tu PC con el PIN de 6 dígitos".into());
+            self.push_connect();
+            return;
+        }
+        self.connect_remote_active = active;
+        self.connect_poll_failures = 0;
+        if active {
+            // Pause local audio on the phone while controlling the PC.
+            if self.playing {
+                self.engine.send(Command::Pause);
+            }
+            self.poll_remote_state();
+            self.connect_poll_timer.start(TimerMode::Repeated, Duration::from_millis(800), || {
+                with_app(App::poll_remote_state);
+            });
+        } else {
+            self.connect_poll_timer.stop();
+            self.connect_cover_url = None;
+        }
+        self.push_connect();
+    }
+
+    fn send_remote_cmd(&mut self, cmd: connect::RemoteCmd) {
+        let Some(target) = self.connect_store.target.clone() else {
+            self.connect_set_remote(false);
+            return;
+        };
+        std::thread::spawn(move || {
+            let res = connect::send_rpc(&target, connect::RpcRequest::Command(cmd), Duration::from_secs(5));
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| match res {
+                    Ok(connect::RpcResponse::Ack(st)) | Ok(connect::RpcResponse::State(st)) => {
+                        app.connect_poll_failures = 0;
+                        app.apply_remote_state(st);
+                    }
+                    Ok(_) => {}
+                    Err(err) => app.notify(format!("Control remoto: {err}")),
+                });
+            });
+        });
+    }
+
+    fn poll_remote_state(&mut self) {
+        if !self.connect_remote_active || self.connect_poll_busy {
+            return;
+        }
+        let Some(target) = self.connect_store.target.clone() else {
+            self.connect_set_remote(false);
+            return;
+        };
+        self.connect_poll_busy = true;
+        std::thread::spawn(move || {
+            let res = connect::send_rpc(&target, connect::RpcRequest::GetState, Duration::from_millis(2200));
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.connect_poll_busy = false;
+                    if !app.connect_remote_active {
+                        return;
+                    }
+                    match res {
+                        Ok(connect::RpcResponse::State(st)) => {
+                            app.connect_poll_failures = 0;
+                            app.apply_remote_state(st);
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            app.connect_poll_failures += 1;
+                            if app.connect_poll_failures >= 5 {
+                                app.connect_set_remote(false);
+                                app.notify("Se perdió la conexión con Koda en tu PC".into());
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn apply_remote_state(&mut self, st: connect::RemoteState) {
+        let Some(ui) = self.ui() else { return };
+        ui.set_now_title(st.title.into());
+        ui.set_now_artist(st.artist.into());
+        ui.set_playing(st.playing);
+        ui.global::<Spin>().set_playing(st.playing);
+        ui.set_position(st.position as f32);
+        ui.set_duration(st.duration.max(1.0) as f32);
+        ui.set_position_text(library::format_time(st.position).into());
+        ui.set_duration_text(library::format_time(st.duration).into());
+        ui.set_volume(st.volume);
+        ui.set_shuffle(st.shuffle);
+        ui.set_repeat_mode(st.repeat_mode);
+        ui.set_has_now(true);
+
+        if st.cover_url != self.connect_cover_url {
+            self.connect_cover_url = st.cover_url.clone();
+            if let Some(url) = st.cover_url {
+                let key = format!("remote:{url}");
+                if let Some(img) = self.art_for(&key, &ArtSource::Url(url)) {
+                    ui.set_now_cover(img);
+                    ui.set_has_now_cover(true);
+                }
+            } else {
+                ui.set_has_now_cover(false);
+            }
+        } else if let Some(url) = &self.connect_cover_url {
+            let key = format!("remote:{url}");
+            if let Some(Some(img)) = self.art.get(&key) {
+                ui.set_now_cover(img.clone());
+                ui.set_has_now_cover(true);
+            }
+        }
+    }
+
+    fn connect_sync(&mut self) {
+        if self.connect_busy {
+            return;
+        }
+        let Some(target) = self.connect_store.target.clone() else {
+            self.notify("Primero vincula tu PC para sincronizar".into());
+            return;
+        };
+        self.connect_busy = true;
+        self.push_connect();
+        let outgoing = self.export_sync_bundle();
+        std::thread::spawn(move || {
+            let res = connect::send_rpc(&target, connect::RpcRequest::Sync(outgoing), Duration::from_secs(20));
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.connect_busy = false;
+                    match res {
+                        Ok(connect::RpcResponse::Synced { bundle, summary: pc_added }) => {
+                            let local_added = app.merge_sync_bundle(bundle);
+                            app.push_connect();
+                            let favs = pc_added.favorites + local_added.favorites;
+                            let lists = pc_added.playlists + local_added.playlists;
+                            let plays = pc_added.listens + local_added.listens;
+                            app.notify(format!(
+                                "Sincronización completa ({favs} fav · {lists} listas · {plays} escuchas nuevas)"
+                            ));
+                        }
+                        Ok(_) => app.push_connect(),
+                        Err(err) => {
+                            app.push_connect();
+                            app.notify(format!("No se pudo sincronizar: {err}"));
+                        }
+                    }
+                });
+            });
+        });
     }
 }
 
@@ -5987,6 +6639,8 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.set_stats_periods(strings(stats::PERIODS.iter().map(|p| p.0.to_string())));
     ui.set_visualizer_names(strings(visual::names()));
     let queue_entries = Rc::new(VecModel::<Entry>::default());
+    let connect_hosts = Rc::new(VecModel::<ConnectHost>::default());
+    ui.set_connect_hosts(ModelRc::from(connect_hosts.clone()));
     ui.set_entries(ModelRc::from(entries.clone()));
     ui.set_cards(ModelRc::from(cards.clone()));
     ui.set_queue_entries(ModelRc::from(queue_entries.clone()));
@@ -6147,6 +6801,15 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             update_staged: None,
             update_busy: false,
             update_manual: false,
+            connect_store: connect::ConnectStore::load(),
+            connect_server: None,
+            connect_remote_active: false,
+            connect_busy: false,
+            connect_poll_busy: false,
+            connect_poll_failures: 0,
+            connect_poll_timer: Timer::default(),
+            connect_hosts,
+            connect_cover_url: None,
         })
     });
 
@@ -6184,8 +6847,18 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.on_toggle_play(|| with_app(App::toggle_play));
     ui.on_next(|| with_app(App::next));
     ui.on_previous(|| with_app(App::previous));
-    ui.on_seek(|seconds| with_app(|app| app.engine.send(Command::Seek(seconds as f64))));
+    ui.on_seek(|seconds| with_app(|app| {
+        if app.connect_remote_active {
+            app.send_remote_cmd(connect::RemoteCmd::Seek(seconds as f64));
+        } else {
+            app.engine.send(Command::Seek(seconds as f64));
+        }
+    }));
     ui.on_volume_changed(|volume| with_app(|app| {
+        if app.connect_remote_active {
+            app.set_volume(volume);
+            return;
+        }
         let volume = volume.round();
         if volume != app.settings.volume {
             app.settings.volume = volume;
@@ -6252,6 +6925,13 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.on_install_update(|| with_app(App::install_update));
     ui.on_skip_update(|ver| with_app(|app| app.skip_update(ver.to_string())));
     ui.on_set_app_color(|color| with_app(|app| app.set_app_color((color.red(), color.green(), color.blue()))));
+    ui.on_connect_rotate_pin(|| with_app(App::connect_rotate_pin));
+    ui.on_connect_revoke(|| with_app(App::connect_revoke));
+    ui.on_connect_discover(|| with_app(App::connect_discover));
+    ui.on_connect_pair(|addr, pin| with_app(|app| app.connect_pair(addr.to_string(), pin.to_string())));
+    ui.on_connect_unpair(|| with_app(App::connect_unpair));
+    ui.on_connect_set_remote(|on| with_app(|app| app.connect_set_remote(on)));
+    ui.on_connect_sync(|| with_app(App::connect_sync));
     // Following the Windows accent: pick up a change made in Windows settings within seconds.
     let accent_watch = Timer::default();
     accent_watch.start(TimerMode::Repeated, Duration::from_secs(3), || {
@@ -6482,6 +7162,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
         app.rebuild_fingerprints();
         app.refresh_favorites();
         app.save_playlists();
+        app.sync_connect_server();
         app.push_settings();
         app.apply_accent();
         app.refresh_storage();

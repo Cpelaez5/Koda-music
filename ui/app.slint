@@ -80,6 +80,53 @@ export struct Param {
     help: string,
 }
 
+export struct ConnectHost {
+    name: string,
+    addr: string,
+}
+
+global GestureLock {
+    in-out property <bool> horizontal: false;
+    in-out property <int> seq: 0;
+    public function lock() {
+        self.horizontal = true;
+        self.seq = mod(self.seq + 1, 100000);
+    }
+}
+
+component PageScroll {
+    out property <length> visible-width: max(50px, flick.width - (Device.touch ? 0px : 10px));
+    in-out property <length> content-y <=> flick.content-y;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    min-height: 50px;
+    min-width: 50px;
+    preferred-width: 100%;
+    preferred-height: 100%;
+
+    flick := Flickable {
+        width: parent.width;
+        height: parent.height;
+        content-width: self.width;
+        interactive: !GestureLock.horizontal;
+        mouse-drag-pan-enabled: false;
+        @children
+    }
+
+    if !Device.touch && flick.content-height > flick.height + 2px: Rectangle {
+        property <length> max-scroll: max(1px, flick.content-height - flick.height);
+        property <length> track-h: max(32px, parent.height - 8px);
+        property <length> thumb-h: clamp(self.track-h * (flick.height / max(1px, flick.content-height)), 28px, self.track-h);
+        x: parent.width - 6px;
+        y: 4px + (self.track-h - self.thumb-h) * clamp(-flick.content-y / self.max-scroll, 0, 1);
+        width: 4px;
+        height: self.thumb-h;
+        border-radius: 2px;
+        background: Theme.line;
+        opacity: 0.75;
+    }
+}
+
 
 export component Icon inherits Image {
     in property <color> tint: Theme.text;
@@ -1092,9 +1139,11 @@ component Shelf inherits VerticalLayout {
     callback action(int, string);
     spacing: Space.sm;
     if root.tabs.length > 1: Flickable {
+        width: 100%;
         height: 34px;
         content-width: max(self.width, pills.preferred-width);
         interactive: self.content-width > self.width;
+        flicked => { GestureLock.lock(); }
         pills := HorizontalLayout {
             x: 0;
             y: 0;
@@ -1118,8 +1167,11 @@ component Shelf inherits VerticalLayout {
         letter-spacing: Font.tight;
     }
     row := Flickable {
+        width: 100%;
         height: root.tile + 52px;
         content-width: root.cards.length * (root.tile + Space.sm);
+        interactive: self.content-width > self.width;
+        flicked => { GestureLock.lock(); }
         for card[i] in root.cards: MediaTile {
             x: i * (root.tile + Space.sm);
             tile: root.tile;
@@ -1230,7 +1282,7 @@ component StatList inherits VerticalLayout {
     }
 }
 
-component StatsView inherits ScrollView {
+component StatsView inherits PageScroll {
     in property <bool> active;
     in property <bool> narrow;
     in property <bool> loading;
@@ -1246,8 +1298,8 @@ component StatsView inherits ScrollView {
     callback open-artist(int);
     callback enable();
     VerticalLayout {
-        padding-right: Space.md;
-        padding-bottom: Space.xl;
+        width: root.visible-width;
+        padding-bottom: Device.touch ? 48px : Space.xl;
         spacing: 28px;
         alignment: start;
         if !root.active: VerticalLayout {
@@ -1261,13 +1313,19 @@ component StatsView inherits ScrollView {
             HorizontalLayout { alignment: start; Button { label: "Encender"; primary: true; clicked => { root.enable(); } } }
         }
         if root.active: Flickable {
-            height: 30px;
-            content-width: pills.preferred-width;
+            width: 100%;
+            height: 34px;
+            content-width: max(self.width, pills.preferred-width);
             interactive: self.content-width > self.width;
+            flicked => { GestureLock.lock(); }
             pills := HorizontalLayout {
-                spacing: 6px;
+                x: 0;
+                y: 0;
+                width: max(parent.width, self.preferred-width);
+                height: parent.height;
+                spacing: Space.sm;
                 alignment: start;
-                for label[i] in root.periods: Pill { label: label; selected: i == root.period; clicked => { root.period-changed(i); } }
+                for label[i] in root.periods: Pill { y: (parent.height - self.height) / 2; label: label; selected: i == root.period; clicked => { root.period-changed(i); } }
             }
         }
         if root.active && !root.narrow && root.tiles.length == 4: HorizontalLayout {
@@ -1316,7 +1374,7 @@ component StatsView inherits ScrollView {
 
 // Inicio: titled rows of cards, one under the other (recently played, followed artists,
 // "Porque te gusta…", discoveries, favourites). Each row scrolls sideways on its own.
-component HomeView inherits ScrollView {
+component HomeView inherits PageScroll {
     in property <[HomeShelf]> shelves;
     in property <length> tile: 148px;
     in property <string> hint;
@@ -1329,15 +1387,17 @@ component HomeView inherits ScrollView {
     callback more(int);
     callback mood(int, bool);
     VerticalLayout {
-        padding-right: Space.md;
-        padding-bottom: Space.xl;
+        width: root.visible-width;
+        padding-bottom: Device.touch ? 48px : Space.xl;
         spacing: 36px;
         alignment: start;
         // "¿Cómo te sientes?": one row of chips, as YouTube Music opens its home.
         if root.moods.length > 0: Flickable {
+            width: 100%;
             height: 40px;
             content-width: max(self.width, chips.preferred-width);
             interactive: self.content-width > self.width;
+            flicked => { GestureLock.lock(); }
             chips := HorizontalLayout {
                 x: 0;
                 y: 0;
@@ -1400,9 +1460,11 @@ component HomeView inherits ScrollView {
             }
             // Cards
             if shelf.style == 0: Flickable {
+                width: 100%;
                 height: root.tile + 52px;
                 content-width: shelf.cards.length * (root.tile + Space.md);
                 interactive: self.content-width > self.width;
+                flicked => { GestureLock.lock(); }
                 for card[i] in shelf.cards: MediaTile {
                     x: i * (root.tile + Space.md);
                     tile: root.tile;
@@ -1414,9 +1476,11 @@ component HomeView inherits ScrollView {
             // Song grid: columns of three rows, scrolling sideways.
             if shelf.style == 1: Flickable {
                 property <length> column: min(340px, max(260px, self.width / 3.2));
+                width: 100%;
                 height: 3 * 56px + 2 * 4px;
                 content-width: ceil(shelf.cards.length / 3) * (self.column + Space.md);
                 interactive: self.content-width > self.width;
+                flicked => { GestureLock.lock(); }
                 for card[i] in shelf.cards: SongCell {
                     x: floor(i / 3) * (parent.column + Space.md);
                     y: mod(i, 3) * 60px;
@@ -1429,9 +1493,11 @@ component HomeView inherits ScrollView {
             // Featured
             if shelf.style == 2: Flickable {
                 property <length> wide: root.narrow ? self.width * 0.86 : max(300px, (self.width - 2 * Space.lg) / 3);
+                width: 100%;
                 height: self.wide * 9 / 16 + 64px;
                 content-width: shelf.cards.length * (self.wide + Space.lg);
                 interactive: self.content-width > self.width;
+                flicked => { GestureLock.lock(); }
                 for card[i] in shelf.cards: HeroTile {
                     x: i * (parent.wide + Space.lg);
                     tile-width: parent.wide;
@@ -1447,9 +1513,11 @@ component HomeView inherits ScrollView {
             Text { text: "Explora géneros"; color: Theme.text; font-size: Font.title; font-weight: 700; letter-spacing: Font.tight; }
             Flickable {
                 property <length> tile-width: root.narrow ? 150px : 184px;
+                width: 100%;
                 height: 2 * 64px + Space.sm;
                 content-width: ceil(root.genres.length / 2) * (self.tile-width + Space.sm);
                 interactive: self.content-width > self.width;
+                flicked => { GestureLock.lock(); }
                 for genre[i] in root.genres: Rectangle {
                     x: floor(i / 2) * (parent.tile-width + Space.sm);
                     y: mod(i, 2) * (64px + Space.sm);
@@ -1897,7 +1965,7 @@ component StorageCard inherits Rectangle {
                 alignment: center;
                 spacing: Space.xxs;
                 Text { text: "Límite"; color: Theme.faint; font-size: Font.caption; }
-                ComboBox { width: 130px; model: root.limit-options; current-index: root.limit; selected => { root.limit-changed(self.current-index); } }
+                ComboBox { width: min(130px, root.width * 0.38); model: root.limit-options; current-index: root.limit; selected => { root.limit-changed(self.current-index); } }
             }
         }
         VerticalLayout {
@@ -1915,8 +1983,9 @@ component StorageCard inherits Rectangle {
                 }
             }
             HorizontalLayout {
-                Text { text: root.usage; color: Theme.text; font-size: Font.small; horizontal-stretch: 1; }
-                Text { text: root.limit-hint; color: Theme.faint; font-size: Font.caption; horizontal-alignment: right; }
+                spacing: Space.sm;
+                Text { text: root.usage; color: Theme.text; font-size: Font.small; overflow: elide; }
+                Text { text: root.limit-hint; color: Theme.faint; font-size: Font.caption; horizontal-alignment: right; horizontal-stretch: 1; wrap: word-wrap; }
             }
         }
         @children
@@ -2050,8 +2119,9 @@ component VoiceSettings inherits VerticalLayout {
     if root.size != "": Text { text: "Modelos de voz en tu equipo: " + root.size; color: Theme.faint; font-size: Font.small; }
 }
 
-component SettingsView inherits ScrollView {
+component SettingsView inherits PageScroll {
     in-out property <int> tab;
+    changed tab => { root.content-y = 0px; }
     in property <bool> desktop: true;
     in property <bool> voice-available: true;
     in property <bool> background;
@@ -2123,14 +2193,38 @@ component SettingsView inherits ScrollView {
     callback setting-float(string, float);
     callback add-folder();
     callback rescan();
+    // Koda Connect (remote control + LAN sync)
+    in property <bool> connect-enabled;
+    in property <string> connect-local-addr;
+    in property <string> connect-pin;
+    in property <string> connect-peers-text;
+    in property <string> connect-paired-name;
+    in property <string> connect-paired-addr;
+    in property <bool> connect-remote-active;
+    in property <bool> connect-busy;
+    in property <[ConnectHost]> connect-hosts;
+    in-out property <string> connect-addr-input;
+    in-out property <string> connect-pin-input;
+    in property <float> volume: 100;
+    callback connect-rotate-pin();
+    callback connect-revoke();
+    callback connect-discover();
+    callback connect-pair(string, string);
+    callback connect-unpair();
+    callback connect-set-remote(bool);
+    callback connect-sync();
+    callback volume-changed(float);
     VerticalLayout {
-        padding-right: Space.md;
+        width: root.visible-width;
+        padding-bottom: Device.touch ? 56px : Space.xxl;
         spacing: 22px;
         alignment: start;
         Flickable {
+            width: 100%;
             height: 34px;
             content-width: max(self.width, tabs.preferred-width);
             interactive: self.content-width > self.width;
+            flicked => { GestureLock.lock(); }
             tabs := HorizontalLayout {
                 x: 0;
                 y: 0;
@@ -2138,14 +2232,183 @@ component SettingsView inherits ScrollView {
                 height: parent.height;
                 spacing: Space.sm;
                 alignment: start;
-                Pill { label: "Reproducción"; selected: root.tab == 0; clicked => { root.tab = 0; } }
-                Pill { label: "Apariencia"; selected: root.tab == 1; clicked => { root.tab = 1; } }
-                if root.desktop: Pill { label: "Isla dinámica"; selected: root.tab == 2; clicked => { root.tab = 2; } }
-                if root.desktop: Pill { label: "Pantalla completa"; selected: root.tab == 5; clicked => { root.tab = 5; } }
-                Pill { label: "Almacenamiento"; selected: root.tab == 3; clicked => { root.tab = 3; } }
-                Pill { label: "Biblioteca"; selected: root.tab == 4; clicked => { root.tab = 4; } }
-                if root.voice-available: Pill { label: "Asistente"; selected: root.tab == 6; clicked => { root.tab = 6; } }
-                Pill { label: "Actualizaciones"; selected: root.tab == 7; clicked => { root.tab = 7; } }
+                Pill { y: (parent.height - self.height) / 2; label: "Reproducción"; selected: root.tab == 0; clicked => { root.tab = 0; } }
+                Pill { y: (parent.height - self.height) / 2; label: "Apariencia"; selected: root.tab == 1; clicked => { root.tab = 1; } }
+                Pill { y: (parent.height - self.height) / 2; label: "Control remoto"; selected: root.tab == 8; clicked => { root.tab = 8; } }
+                if root.desktop: Pill { y: (parent.height - self.height) / 2; label: "Isla dinámica"; selected: root.tab == 2; clicked => { root.tab = 2; } }
+                if root.desktop: Pill { y: (parent.height - self.height) / 2; label: "Pantalla completa"; selected: root.tab == 5; clicked => { root.tab = 5; } }
+                Pill { y: (parent.height - self.height) / 2; label: "Almacenamiento"; selected: root.tab == 3; clicked => { root.tab = 3; } }
+                Pill { y: (parent.height - self.height) / 2; label: "Biblioteca"; selected: root.tab == 4; clicked => { root.tab = 4; } }
+                if root.voice-available: Pill { y: (parent.height - self.height) / 2; label: "Asistente"; selected: root.tab == 6; clicked => { root.tab = 6; } }
+                Pill { y: (parent.height - self.height) / 2; label: "Actualizaciones"; selected: root.tab == 7; clicked => { root.tab = 7; } }
+            }
+        }
+        if root.tab == 8: VerticalLayout {
+            spacing: 20px;
+            if root.desktop: SettingRow {
+                title: "Permitir control remoto en red local";
+                hint: "Deja que Koda en tu teléfono controle este equipo y sincronice listas, favoritos y estadísticas por Wi-Fi.";
+                Switch { checked: root.connect-enabled; toggled(on) => { root.setting-bool("connect-enabled", on); } }
+            }
+            if root.desktop: Rectangle {
+                border-radius: Radius.lg;
+                background: Theme.raised;
+                opacity: root.connect-enabled ? 1 : 0.55;
+                VerticalLayout {
+                    padding: Space.lg;
+                    spacing: Space.md;
+                    Text {
+                        text: root.connect-enabled ? "Servidor activo en " + root.connect-local-addr : "Servidor detenido (actívalo arriba para conectar tu móvil)";
+                        color: root.connect-enabled ? Theme.accent : Theme.muted;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: Space.lg;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "PIN de vinculación"; color: Theme.muted; font-size: Font.small; }
+                            Text {
+                                text: root.connect-pin;
+                                color: Theme.text;
+                                font-family: Font.mono;
+                                font-size: Font.display;
+                                font-weight: 700;
+                                letter-spacing: 3px;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Button { label: "Nuevo PIN"; clicked => { root.connect-rotate-pin(); } }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: Space.md;
+                        Text { text: root.connect-peers-text; color: Theme.muted; font-size: Font.small; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+                        Button { label: "Revocar dispositivos"; clicked => { root.connect-revoke(); } }
+                    }
+                    Text {
+                        text: "Seguridad: cifrado extremo a extremo ChaCha20-Poly1305 + X25519 · bloqueo tras 5 PIN incorrectos · solo red privada LAN.";
+                        color: Theme.faint;
+                        font-size: Font.caption;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+            if !root.desktop && root.connect-paired-name != "": Rectangle {
+                border-radius: Radius.lg;
+                background: Theme.raised;
+                VerticalLayout {
+                    padding: Space.lg;
+                    spacing: Space.md;
+                    Text { text: "Vinculado con " + root.connect-paired-name; color: Theme.text; font-size: Font.headline; font-weight: 700; wrap: word-wrap; }
+                    Text { text: root.connect-paired-addr; color: Theme.muted; font-family: Font.mono; font-size: Font.small; }
+                    SettingRow {
+                        title: "Modo Control Remoto";
+                        hint: root.connect-remote-active ? "Tus toques y controles suenan directamente en tu PC." : "Apagado: la música suena en este teléfono.";
+                        Switch { checked: root.connect-remote-active; toggled(on) => { root.connect-set-remote(on); } }
+                    }
+                    if root.connect-remote-active: SettingRow {
+                        title: "Volumen de la PC";
+                        hint: round(pc-vol.value) + " %";
+                        pc-vol := WheelSlider {
+                            width: min(160px, root.width * 0.44);
+                            minimum: 0;
+                            maximum: 150;
+                            step: 5;
+                            value: root.volume;
+                            changed(v) => { root.volume-changed(v); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: Space.sm;
+                        alignment: start;
+                        Button {
+                            label: root.connect-busy ? "Sincronizando…" : "Sincronizar ahora";
+                            icon: @image-url("icons/arrows-out-simple.svg");
+                            has-icon: false;
+                            primary: true;
+                            enabled: !root.connect-busy;
+                            clicked => { root.connect-sync(); }
+                        }
+                        Button {
+                            label: "Desvincular";
+                            enabled: !root.connect-busy;
+                            clicked => { root.connect-unpair(); }
+                        }
+                    }
+                    Text {
+                        text: "Sincroniza tus listas, Mis favoritos, artistas seguidos y estadísticas sin borrar nada en ninguno de los dos equipos.";
+                        color: Theme.faint;
+                        font-size: Font.caption;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+            if !root.desktop: Rectangle {
+                border-radius: Radius.lg;
+                background: Theme.raised;
+                VerticalLayout {
+                    padding: Space.lg;
+                    spacing: Space.md;
+                    Text {
+                        text: root.connect-paired-name == "" ? "Conectar con Koda para Windows" : "Cambiar de PC";
+                        color: Theme.text;
+                        font-size: Font.callout;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: "En tu PC abre Koda › Ajustes › Control remoto, actívalo y escribe aquí el PIN de 6 dígitos.";
+                        color: Theme.muted;
+                        font-size: Font.small;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        Button {
+                            label: root.connect-busy ? "Buscando…" : "Buscar PCs en Wi-Fi";
+                            enabled: !root.connect-busy;
+                            clicked => { root.connect-discover(); }
+                        }
+                    }
+                    for host[i] in root.connect-hosts: Rectangle {
+                        height: 44px;
+                        border-radius: Radius.sm;
+                        background: h-touch.pressed || h-touch.has-hover ? Theme.hover : Theme.surface;
+                        h-touch := TouchArea { clicked => { root.connect-addr-input = host.addr; } }
+                        HorizontalLayout {
+                            padding-left: Space.md;
+                            padding-right: Space.md;
+                            spacing: Space.sm;
+                            Text { text: host.name; color: Theme.text; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                            Text { text: host.addr; color: Theme.accent; font-family: Font.mono; font-size: Font.small; vertical-alignment: center; }
+                        }
+                    }
+                    LineEdit {
+                        placeholder-text: "IP de tu PC (ej. 192.168.1.50)";
+                        text <=> root.connect-addr-input;
+                    }
+                    LineEdit {
+                        placeholder-text: "PIN de 6 dígitos";
+                        text <=> root.connect-pin-input;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        Button {
+                            label: root.connect-busy ? "Vinculando…" : "Vincular con PC";
+                            primary: true;
+                            enabled: !root.connect-busy;
+                            clicked => { root.connect-pair(root.connect-addr-input, root.connect-pin-input); }
+                        }
+                    }
+                    Text {
+                        text: "Cifrado autenticado ChaCha20-Poly1305 + X25519 en tu Wi-Fi local.";
+                        color: Theme.faint;
+                        font-size: Font.caption;
+                        wrap: word-wrap;
+                    }
+                }
             }
         }
         if root.tab == 7: VerticalLayout {
@@ -2362,7 +2625,7 @@ component SettingsView inherits ScrollView {
                 SettingRow {
                     title: "Formato"; info: "MP3: lo abre cualquier reproductor o auto. M4A (AAC): buena calidad y compatible con dispositivos Apple. Opus: el audio tal como lo entrega YouTube, sin perder calidad, pero algunos reproductores antiguos no lo abren.";
                     hint: root.desktop ? "" : "En Android, M4A (AAC) guarda etiquetas y carátula integradas.";
-                    ComboBox { width: 240px; model: root.save-formats; current-index: root.save-format; selected => { root.setting-int("save-format", self.current-index); } }
+                    ComboBox { width: min(220px, root.width * 0.48); model: root.save-formats; current-index: root.save-format; selected => { root.setting-int("save-format", self.current-index); } }
                 }
             }
             StorageCard {
@@ -2487,12 +2750,23 @@ component SettingsView inherits ScrollView {
             }
         }
         if root.tab == 4: VerticalLayout {
-            spacing: 22px;
-            SettingRow {
+            spacing: 16px;
+            if root.desktop: SettingRow {
                 title: "Carpetas de música";
                 hint: root.library-roots;
                 Button { label: "Volver a escanear"; clicked => { root.rescan(); } }
                 Button { label: "Añadir carpeta"; icon: @image-url("icons/plus.svg"); has-icon: true; clicked => { root.add-folder(); } }
+            }
+            if !root.desktop: VerticalLayout {
+                spacing: Space.md;
+                Text { text: "Carpetas de música"; color: Theme.text; font-weight: 600; }
+                Text { text: root.library-roots; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: Space.sm;
+                    alignment: start;
+                    Button { label: "Volver a escanear"; primary: true; clicked => { root.rescan(); } }
+                    Button { label: "Detectar carpetas"; icon: @image-url("icons/plus.svg"); has-icon: true; clicked => { root.add-folder(); } }
+                }
             }
         }
     }
@@ -3348,6 +3622,40 @@ export component AppWindow inherits Window {
     in property <string> cache-size;
     in property <string> now-badge;
 
+    // Koda Connect (remote control + LAN sync)
+    in-out property <int> settings-tab: 0;
+    in property <bool> set-connect-enabled;
+    in property <string> connect-local-addr;
+    in property <string> connect-pin;
+    in property <string> connect-peers-text;
+    in property <string> connect-paired-name;
+    in property <string> connect-paired-addr;
+    in property <bool> connect-remote-active;
+    in property <bool> connect-busy;
+    in property <[ConnectHost]> connect-hosts;
+    in-out property <string> connect-addr-input;
+    in-out property <string> connect-pin-input;
+    callback connect-rotate-pin();
+    callback connect-revoke();
+    callback connect-discover();
+    callback connect-pair(string, string);
+    callback connect-unpair();
+    callback connect-set-remote(bool);
+    callback connect-sync();
+
+    property <int> seen-lock-seq: 0;
+    Timer {
+        interval: 280ms;
+        running: GestureLock.horizontal;
+        triggered => {
+            if (root.seen-lock-seq == GestureLock.seq) {
+                GestureLock.horizontal = false;
+            } else {
+                root.seen-lock-seq = GestureLock.seq;
+            }
+        }
+    }
+
     // Now playing
     in property <string> now-title: "Nada en reproducción";
     in property <string> now-artist: "Elige una canción para empezar";
@@ -3690,8 +3998,29 @@ export component AppWindow inherits Window {
                     }
 
                     if root.page == "settings": SettingsView {
+                        tab <=> root.settings-tab;
                         vertical-stretch: 1;
                         desktop: root.desktop;
+                        connect-enabled: root.set-connect-enabled;
+                        connect-local-addr: root.connect-local-addr;
+                        connect-pin: root.connect-pin;
+                        connect-peers-text: root.connect-peers-text;
+                        connect-paired-name: root.connect-paired-name;
+                        connect-paired-addr: root.connect-paired-addr;
+                        connect-remote-active: root.connect-remote-active;
+                        connect-busy: root.connect-busy;
+                        connect-hosts: root.connect-hosts;
+                        connect-addr-input <=> root.connect-addr-input;
+                        connect-pin-input <=> root.connect-pin-input;
+                        volume: root.volume;
+                        connect-rotate-pin => { root.connect-rotate-pin(); }
+                        connect-revoke => { root.connect-revoke(); }
+                        connect-discover => { root.connect-discover(); }
+                        connect-pair(a, p) => { root.connect-pair(a, p); }
+                        connect-unpair => { root.connect-unpair(); }
+                        connect-set-remote(on) => { root.connect-set-remote(on); }
+                        connect-sync => { root.connect-sync(); }
+                        volume-changed(v) => { root.volume-changed(v); }
                         voice-available: root.voice-available;
                         background: root.set-background;
                         island: root.set-island;
@@ -3938,12 +4267,13 @@ export component AppWindow inherits Window {
                         Pill { label: "Espacio"; selected: root.effects-tab == 2; clicked => { root.effects-tab = 2; } }
                         Pill { label: "Tono"; selected: root.effects-tab == 3; clicked => { root.effects-tab = 3; } }
                     }
-                    ScrollView {
+                    ef-scroll := PageScroll {
                         vertical-stretch: 1;
                         VerticalLayout {
                             // Extra height stays below the controls instead of pulling them apart.
+                            width: ef-scroll.visible-width;
                             alignment: start;
-                            padding-right: Space.sm;
+                            padding-bottom: Device.touch ? 40px : Space.lg;
                             spacing: 14px;
                             if root.effects-tab == 0: VerticalLayout {
                                 spacing: 14px;
@@ -4079,6 +4409,44 @@ export component AppWindow inherits Window {
                     height: 28px;
                     y: (parent.height - self.height) / 2;
                     clicked => { root.install-update(); }
+                }
+            }
+        }
+
+        // Active remote control pill bar on mobile: shows connected PC, 1-tap sync & switch back.
+        if root.tiny && root.connect-remote-active: Rectangle {
+            height: 36px;
+            background: Theme.raised;
+            Rectangle { y: 0; height: 1px; background: Theme.accent.with-alpha(0.45); }
+            HorizontalLayout {
+                padding-left: Space.md;
+                padding-right: Space.sm;
+                spacing: Space.sm;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.accent; }
+                }
+                Text {
+                    text: "PC: " + root.connect-paired-name;
+                    color: Theme.accent;
+                    font-size: Font.small;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                Button {
+                    label: root.connect-busy ? "…" : "Sincronizar";
+                    height: 26px;
+                    y: (parent.height - self.height) / 2;
+                    enabled: !root.connect-busy;
+                    clicked => { root.connect-sync(); }
+                }
+                Button {
+                    label: "En móvil";
+                    height: 26px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.connect-set-remote(false); }
                 }
             }
         }
@@ -4316,11 +4684,15 @@ export component AppWindow inherits Window {
             // Swallow clicks so they don't close the sheet.
             TouchArea { }
             Flickable {
+                width: parent.width;
+                height: parent.height;
+                content-width: self.width;
                 content-height: sheet-list.preferred-height;
                 sheet-list := VerticalLayout {
                     width: sheet.width;
                     padding: Space.lg;
                     padding-top: Space.sm;
+                    padding-bottom: Space.xl;
                     spacing: Space.xxs;
                     HorizontalLayout {
                         alignment: center;
@@ -4334,7 +4706,8 @@ export component AppWindow inherits Window {
                     NavItem { icon: @image-url("icons/queue.svg"); label: "Cola"; selected: root.queue-open && !root.effects-open; clicked => { root.more-open = false; root.effects-open = false; root.lyrics-open = false; root.queue-open = true; } }
                     NavItem { icon: @image-url("icons/lyrics.svg"); label: "Letra"; selected: root.lyrics-open && !root.queue-open; clicked => { root.more-open = false; root.effects-open = false; root.queue-open = false; root.lyrics-open = true; root.lyrics-toggled(true); } }
                     NavItem { icon: @image-url("icons/sliders-horizontal.svg"); label: "Efectos"; selected: root.effects-open; clicked => { root.more-open = false; root.queue-open = false; root.effects-open = true; } }
-                    NavItem { icon: @image-url("icons/gear-six.svg"); label: "Ajustes"; selected: root.page == "settings"; clicked => { root.go-tab("settings"); } }
+                    NavItem { icon: @image-url("icons/radio.svg"); label: "Control remoto"; selected: root.page == "settings" && root.settings-tab == 8; clicked => { root.settings-tab = 8; root.go-tab("settings"); } }
+                    NavItem { icon: @image-url("icons/gear-six.svg"); label: "Ajustes"; selected: root.page == "settings" && root.settings-tab != 8; clicked => { if (root.settings-tab == 8) { root.settings-tab = 0; } root.go-tab("settings"); } }
                     NavLabel { text: "Listas"; }
                     for name[i] in root.playlist-names: NavItem {
                         icon: i == 0 ? @image-url("icons/heart-fill.svg") : @image-url("icons/playlist.svg");

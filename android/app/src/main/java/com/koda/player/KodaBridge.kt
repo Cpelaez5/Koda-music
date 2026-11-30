@@ -152,6 +152,10 @@ object KodaBridge {
         YouTubeExtractor.resolveAudioUrl(videoId, preferOpus)
 
     @JvmStatic
+    fun downloadYouTubeAudio(videoId: String, preferOpus: Boolean, destPath: String): String =
+        YouTubeExtractor.downloadAudioToFile(videoId, preferOpus, destPath)
+
+    @JvmStatic
     fun updatePlayback(
         title: String,
         artist: String,
@@ -254,21 +258,27 @@ object KodaBridge {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = ctx.contentResolver
             val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-            val relativePath = "${Environment.DIRECTORY_MUSIC}/Koda"
+            val relativePath = "${Environment.DIRECTORY_MUSIC}/Koda/"
 
-            // Reuse existing saved file if already present in Music/Koda.
+            // Reuse existing completed file if already present in Music/Koda, or clear stale pending row.
             runCatching {
                 resolver.query(
                     collection,
-                    arrayOf(MediaStore.Audio.Media.DATA),
+                    arrayOf(MediaStore.Audio.Media._ID, MediaStore.Audio.Media.DATA, MediaStore.Audio.Media.IS_PENDING),
                     "${MediaStore.Audio.Media.DISPLAY_NAME} = ? AND ${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?",
-                    arrayOf(displayName, "$relativePath%"),
+                    arrayOf(displayName, "${Environment.DIRECTORY_MUSIC}/Koda%"),
                     null,
                 )?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val existing = cursor.getString(0)
-                        if (!existing.isNullOrBlank() && File(existing).isFile) {
+                    while (cursor.moveToNext()) {
+                        val rowId = cursor.getLong(0)
+                        val existing = cursor.getString(1)
+                        val pending = cursor.getInt(2)
+                        if (pending == 0 && !existing.isNullOrBlank() && File(existing).isFile) {
                             return "OK:$existing"
+                        }
+                        if (pending != 0) {
+                            val staleUri = Uri.withAppendedPath(collection, rowId.toString())
+                            runCatching { resolver.delete(staleUri, null, null) }
                         }
                     }
                 }

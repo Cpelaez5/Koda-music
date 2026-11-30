@@ -74,7 +74,21 @@ class KodaPlaybackService : Service() {
     private lateinit var session: MediaSessionCompat
     private lateinit var audioManager: AudioManager
     private var focusRequest: AudioFocusRequest? = null
+    private var hasAudioFocus = false
     private val artExecutor = Executors.newSingleThreadExecutor()
+
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                hasAudioFocus = true
+            }
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                hasAudioFocus = false
+                KodaBridge.safeMediaAction(2) // pause when another app takes audio focus
+            }
+        }
+    }
 
     private var currentTitle = "Koda"
     private var currentArtist = ""
@@ -97,6 +111,14 @@ class KodaPlaybackService : Service() {
         super.onCreate()
         createChannel()
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(attrs)
+            .setOnAudioFocusChangeListener(focusListener)
+            .build()
 
         session = MediaSessionCompat(this, "KodaSession").apply {
             setCallback(object : MediaSessionCompat.Callback() {
@@ -161,26 +183,15 @@ class KodaPlaybackService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun requestAudioFocus() {
-        val attrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-            .build()
-        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(attrs)
-            .setOnAudioFocusChangeListener { change ->
-                when (change) {
-                    AudioManager.AUDIOFOCUS_LOSS,
-                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> KodaBridge.safeMediaAction(2)
-                }
-            }
-            .build()
-        focusRequest = req
-        audioManager.requestAudioFocus(req)
+        if (hasAudioFocus) return
+        val req = focusRequest ?: return
+        val res = audioManager.requestAudioFocus(req)
+        hasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
     }
 
     private fun abandonAudioFocus() {
         focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-        focusRequest = null
+        hasAudioFocus = false
     }
 
     private fun loadArtAsync(art: String) {

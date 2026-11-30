@@ -25,6 +25,7 @@ struct BridgeState {
 
 static STATE: OnceLock<BridgeState> = OnceLock::new();
 static LAST_INSETS: Mutex<(f32, f32, f32, f32)> = Mutex::new((0.0, 0.0, 0.0, 0.0));
+static LAST_MEDIA: Mutex<Option<(String, String, String, i64, i64, bool, String)>> = Mutex::new(None);
 
 fn store_insets(top: f32, bottom: f32, left: f32, right: f32) {
     if let Ok(mut guard) = LAST_INSETS.lock() {
@@ -139,8 +140,8 @@ fn with_bridge<T>(
     }
 }
 
-/// Resolves a YouTube audio stream URL through Kotlin's `NewPipeExtractor`.
-pub fn resolve_youtube_audio(video_id: &str, prefer_opus: bool) -> Result<String, String> {
+/// Resolves a YouTube audio `(user_agent, stream_url)` pair through Kotlin's `NewPipeExtractor`.
+pub fn resolve_youtube_audio(video_id: &str, prefer_opus: bool) -> Result<(String, String), String> {
     with_bridge(|env, bridge, _| {
         let id = JString::from_str(env, video_id).map_err(|e| e.to_string())?;
         let val = env
@@ -152,16 +153,53 @@ pub fn resolve_youtube_audio(video_id: &str, prefer_opus: bool) -> Result<String
             )
             .map_err(|e| format!("Error llamando a NewPipeExtractor: {e}"))?;
         let res = jstring_from_val(env, val)?;
-        if let Some(url) = res.strip_prefix("OK:") {
-            if !url.is_empty() {
-                return Ok(url.to_string());
+        if let Some(payload) = res.strip_prefix("OK:") {
+            if let Some((ua, url)) = payload.split_once('\t') {
+                if !url.is_empty() {
+                    return Ok((ua.to_string(), url.to_string()));
+                }
+            } else if !payload.is_empty() {
+                return Ok((
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0".into(),
+                    payload.to_string(),
+                ));
             }
         }
         Err(res.strip_prefix("ERR:").unwrap_or(&res).to_string())
     })
 }
 
-/// Updates Android's `MediaSessionService` notification and lock-screen metadata.
+/// Downloads a YouTube audio stream via Kotlin's chunked `OkHttpClient` with client-matched `User-Agent`
+/// and automatic stream fallback. Returns `(extension, saved_path)`.
+pub fn download_youtube_audio(video_id: &str, prefer_opus: bool, dest_base: &Path) -> Result<(String, PathBuf), String> {
+    with_bridge(|env, bridge, _| {
+        let id = JString::from_str(env, video_id).map_err(|e| e.to_string())?;
+        let dest = JString::from_str(env, dest_base.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
+        let val = env
+            .call_static_method(
+                bridge,
+                jni_str!("downloadYouTubeAudio"),
+                jni_sig!("(Ljava/lang/String;ZLjava/lang/String;)Ljava/lang/String;"),
+                &[
+                    JValue::Object(id.as_ref()),
+                    JValue::Bool(if prefer_opus { JNI_TRUE } else { JNI_FALSE }),
+                    JValue::Object(dest.as_ref()),
+                ],
+            )
+            .map_err(|e| format!("Error descargando con NewPipeExtractor: {e}"))?;
+        let res = jstring_from_val(env, val)?;
+        if let Some(payload) = res.strip_prefix("OK:") {
+            if let Some((ext, path)) = payload.split_once('\t') {
+                if !path.is_empty() {
+                    return Ok((ext.to_string(), PathBuf::from(path)));
+                }
+            }
+        }
+        Err(res.strip_prefix("ERR:").unwrap_or(&res).to_string())
+    })
+}
+
+/// Updates Android's `MediaSessionService` notification and lock-screen metadata (throttled on position ticks).
 pub fn update_media_session(
     title: &str,
     artist: &str,
@@ -171,6 +209,29 @@ pub fn update_media_session(
     playing: bool,
     art: &str,
 ) {
+    if let Ok(mut guard) = LAST_MEDIA.lock() {
+        if let Some((lt, la, lal, ldur, lpos, lplay, lart)) = guard.as_ref() {
+            if lt == title
+                && la == artist
+                && lal == album
+                && *lplay == playing
+                && lart == art
+                && (ldur - duration_ms).abs() < 1000
+                && (lpos - position_ms).abs() < 5000
+            {
+                return;
+            }
+        }
+        *guard = Some((
+            title.to_string(),
+            artist.to_string(),
+            album.to_string(),
+            duration_ms,
+            position_ms,
+            playing,
+            art.to_string(),
+        ));
+    }
     let _ = with_bridge(|env, bridge, _| {
         let j_title = JString::from_str(env, title).map_err(|e| e.to_string())?;
         let j_artist = JString::from_str(env, artist).map_err(|e| e.to_string())?;
