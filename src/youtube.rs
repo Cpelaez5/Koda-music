@@ -43,7 +43,7 @@ pub(crate) fn get() -> Result<&'static YouTube, String> {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        let storage = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc").join("rustypipe");
+        let storage = crate::paths::cache().join("rustypipe");
         let _ = std::fs::create_dir_all(&storage);
         let client = RustyPipe::builder().storage_dir(storage).no_botguard().build().map_err(|e| e.to_string())?;
         Ok(YouTube { runtime, client })
@@ -67,7 +67,8 @@ pub(crate) fn upscale(url: &str) -> String {
 /// Where yt-dlp is kept: next to the exe (packaged), the app's bin folder, or PATH.
 pub fn ytdlp_path() -> Option<PathBuf> {
     crate::platform::tool("yt-dlp.exe").or_else(|| {
-        dirs::data_local_dir().map(|d| d.join("zuno-vlc").join("bin").join("yt-dlp.exe")).filter(|p| p.is_file())
+        let local = crate::paths::data().join("bin").join("yt-dlp.exe");
+        local.is_file().then_some(local)
     })
 }
 
@@ -122,7 +123,7 @@ pub fn set_cache_limit(bytes: u64) {
 }
 
 fn cache_dir() -> PathBuf {
-    dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc").join("yt-audio")
+    crate::paths::cache().join("yt-audio")
 }
 
 fn cache_file(id: &str, prefer_opus: bool) -> PathBuf {
@@ -486,7 +487,7 @@ fn write_tags(path: &std::path::Path, id: &str, meta: &SaveMeta, details: &Detai
 // ---------------------------------------------------------------------------------------------
 
 fn downloads_path() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc").join("downloads.json")
+    crate::paths::config().join("downloads.json")
 }
 
 pub fn load_downloads() -> std::collections::HashMap<String, PathBuf> {

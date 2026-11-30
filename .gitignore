@@ -1,6 +1,7 @@
 /target
 /reference
 /dist
+/.ci-cache
 /tools/libclang/
 *.old.exe
 *.old

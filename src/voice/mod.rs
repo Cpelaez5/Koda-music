@@ -86,7 +86,7 @@ const MODEL_DIR: &str = "vosk-model-small-es-0.42";
 
 /// Where the assistant keeps its models.
 pub fn folder() -> PathBuf {
-    dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc").join("voice")
+    crate::paths::data().join("voice")
 }
 
 /// Space the models take on disk (0 when not downloaded).

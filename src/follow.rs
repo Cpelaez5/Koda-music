@@ -19,7 +19,7 @@ pub struct Followed {
 }
 
 fn path() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc").join("artists.json")
+    crate::paths::config().join("artists.json")
 }
 
 pub fn load() -> Vec<Followed> {

@@ -1,7 +1,7 @@
 ﻿# Arma Koda listo para copiar a cualquier PC con Windows 10/11 (x64), sin instalar nada.
 #
-#   .\package.ps1             -> dist\Koda (solo Koda.exe; usa VLC, yt-dlp, Node y ffmpeg del sistema)
-#   .\package.ps1 -Portable   -> dist\Koda con TODO incluido + dist\Koda-portable.zip
+#   .\package.ps1             -> dist\Koda + dist\Koda-<ver>-windows-x64-update.zip
+#   .\package.ps1 -Portable   -> dist\Koda con TODO incluido + zips update y portable + SHA256SUMS.txt
 #
 # Contenido portable:
 #   Koda.exe            app (runtime de C++ incluido, no necesita Visual C++ Redistributable)
@@ -9,9 +9,19 @@
 #   vlc\                motor de audio (libVLC, solo los plugins de audio)
 #   tools\node.exe      motor JavaScript que yt-dlp necesita para YouTube
 #   tools\ffmpeg.exe    guardar música en MP3/M4A/Opus con etiquetas y carátula
-param([switch]$Portable)
+param(
+    [switch]$Portable,
+    [string]$VlcDir
+)
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 Set-Location $PSScriptRoot
+
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$cargoToml = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "Cargo.toml"), $utf8NoBom)
+if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+    throw "No se pudo leer la versión desde Cargo.toml"
+}
+$version = $Matches[1]
 
 # Through cmd: Windows PowerShell 5.1 turns cargo's warnings on stderr into errors.
 cmd /c "cargo build --release"
@@ -19,12 +29,15 @@ if ($LASTEXITCODE -ne 0) { throw "La compilación falló" }
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
+$distRoot = Join-Path $PSScriptRoot "dist"
+New-Item -ItemType Directory -Force $distRoot | Out-Null
+
 # Built in a staging folder first: dist\Koda may be the copy that is running right now, and
 # deleting files under a running Koda breaks it.
-$final = Join-Path $PSScriptRoot "dist\Koda"
+$final = Join-Path $distRoot "Koda"
 # A fresh folder each run (an older one may be running too); old ones not in use are cleared.
-$stage = Join-Path $PSScriptRoot ("dist\.build-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
-Get-ChildItem (Join-Path $PSScriptRoot "dist") -Directory -Filter ".build-*" -ErrorAction SilentlyContinue | ForEach-Object {
+$stage = Join-Path $distRoot (".build-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+Get-ChildItem $distRoot -Directory -Filter ".build-*" -ErrorAction SilentlyContinue | ForEach-Object {
     $old = $_.FullName
     $inUse = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($old + "\", [StringComparison]::OrdinalIgnoreCase) }
     if (-not $inUse) { Remove-Item $old -Recurse -Force -ErrorAction SilentlyContinue }
@@ -32,6 +45,33 @@ Get-ChildItem (Join-Path $PSScriptRoot "dist") -Directory -Filter ".build-*" -Er
 $dist = Join-Path $stage "Koda"
 New-Item -ItemType Directory -Force $dist | Out-Null
 Copy-Item "target\release\zuno-vlc.exe" (Join-Path $dist "Koda.exe")
+
+$readme = @"
+Koda v$version - reproductor de música
+=====================================
+
+Doble clic en Koda.exe. No hay que instalar nada.
+
+Esta carpeta trae todo lo que Koda necesita:
+  vlc\              motor de audio (VLC)
+  yt-dlp.exe        audio de YouTube Music (se actualiza solo cada semana)
+  tools\node.exe    lo necesita yt-dlp para YouTube
+  tools\ffmpeg.exe  guardar música en MP3, M4A u Opus con etiquetas y carátula
+
+Puedes mover la carpeta completa a donde quieras (por ejemplo a C:\Programas\Koda o a un
+pendrive). No separes Koda.exe de las demás carpetas.
+
+Tu configuración, listas y caché se guardan en tu usuario de Windows, no en esta carpeta.
+"@
+[System.IO.File]::WriteAllText((Join-Path $dist "LEEME.txt"), $readme, $utf8NoBom)
+
+# Lightweight update archive (Koda.exe + LEEME.txt) used by the in-app auto-updater.
+$updateZip = Join-Path $distRoot "Koda-$version-windows-x64-update.zip"
+if (Test-Path $updateZip) { Remove-Item $updateZip -Force }
+Compress-Archive -Path (Join-Path $dist "Koda.exe"), (Join-Path $dist "LEEME.txt") -DestinationPath $updateZip -CompressionLevel Optimal
+"Update zip: {0} ({1:N1} MB)" -f $updateZip, ((Get-Item $updateZip).Length / 1MB)
+
+$archives = @($updateZip)
 
 if ($Portable) {
     # Downloads are cached here so repeated packaging is fast.
@@ -41,8 +81,8 @@ if ($Portable) {
     New-Item -ItemType Directory -Force $tools | Out-Null
 
     # --- VLC: libVLC + audio plugins only ---------------------------------------------------
-    $vlcSrc = Join-Path $env:ProgramFiles "VideoLAN\VLC"
-    if (-not (Test-Path (Join-Path $vlcSrc "libvlc.dll"))) { throw "Instala VLC 3 (64 bits) en esta PC para empaquetarlo" }
+    $vlcSrc = if ($VlcDir) { $VlcDir } else { Join-Path $env:ProgramFiles "VideoLAN\VLC" }
+    if (-not (Test-Path (Join-Path $vlcSrc "libvlc.dll"))) { throw "No se encontró libvlc.dll en '$vlcSrc'. Instala VLC 3 (64 bits) o pasa -VlcDir" }
     $vlc = Join-Path $dist "vlc"
     New-Item -ItemType Directory -Force (Join-Path $vlc "plugins") | Out-Null
     Copy-Item (Join-Path $vlcSrc "libvlc.dll"), (Join-Path $vlcSrc "libvlccore.dll") $vlc
@@ -99,29 +139,20 @@ if ($Portable) {
     }
     Copy-Item $ffmpeg $tools
 
-    @"
-Koda - reproductor de música
-============================
-
-Doble clic en Koda.exe. No hay que instalar nada.
-
-Esta carpeta trae todo lo que Koda necesita:
-  vlc\              motor de audio (VLC)
-  yt-dlp.exe        audio de YouTube Music (se actualiza solo cada semana)
-  tools\node.exe    lo necesita yt-dlp para YouTube
-  tools\ffmpeg.exe  guardar música en MP3, M4A u Opus con etiquetas y carátula
-
-Puedes mover la carpeta completa a donde quieras (por ejemplo a C:\Programas\Koda o a un
-pendrive). No separes Koda.exe de las demás carpetas.
-
-Tu configuración, listas y caché se guardan en tu usuario de Windows, no en esta carpeta.
-"@ | Set-Content (Join-Path $dist "LEEME.txt") -Encoding utf8
-
-    $zipOut = Join-Path $PSScriptRoot "dist\Koda-portable.zip"
-    if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
-    Compress-Archive -Path $dist -DestinationPath $zipOut -CompressionLevel Optimal
-    "Zip: {0} ({1:N0} MB)" -f $zipOut, ((Get-Item $zipOut).Length / 1MB)
+    $portableZip = Join-Path $distRoot "Koda-$version-windows-x64-portable.zip"
+    if (Test-Path $portableZip) { Remove-Item $portableZip -Force }
+    Compress-Archive -Path $dist -DestinationPath $portableZip -CompressionLevel Optimal
+    "Portable zip: {0} ({1:N0} MB)" -f $portableZip, ((Get-Item $portableZip).Length / 1MB)
+    $archives += $portableZip
 }
+
+$sumsLines = foreach ($archive in $archives) {
+    $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+    $name = [System.IO.Path]::GetFileName($archive)
+    "$hash *$name"
+}
+$sumsPath = Join-Path $distRoot "SHA256SUMS.txt"
+[System.IO.File]::WriteAllText($sumsPath, (($sumsLines -join "`n") + "`n"), $utf8NoBom)
 
 $size = (Get-ChildItem $dist -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
 $running = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($final + "\", [StringComparison]::OrdinalIgnoreCase) }

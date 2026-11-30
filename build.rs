@@ -4,12 +4,15 @@ fn main() {
 
     // Koda's icon in Explorer, the taskbar and Alt+Tab, plus the file details.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let version = env!("CARGO_PKG_VERSION");
         let mut resource = winresource::WindowsResource::new();
         resource
             .set_icon("ui/icons/koda.ico")
             .set("ProductName", "Koda")
             .set("FileDescription", "Koda")
-            .set("CompanyName", "Koda");
+            .set("CompanyName", "Koda")
+            .set("FileVersion", version)
+            .set("ProductVersion", version);
         resource.compile().expect("Windows resources failed to compile");
     }
 }

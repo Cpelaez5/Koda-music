@@ -104,7 +104,7 @@ fn cache_file(key: &str) -> PathBuf {
         hash ^= byte as u64;
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc").join("lyrics").join(format!("{hash:016x}.json"))
+    crate::paths::cache().join("lyrics").join(format!("{hash:016x}.json"))
 }
 
 /// Looks the lyrics up on a worker thread; `done` gets them (or None when nothing was found).

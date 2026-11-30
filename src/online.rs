@@ -156,7 +156,7 @@ pub fn search(text: String, done: impl FnOnce(Result<SearchAll, String>) + Send 
 
 fn cache_file(id: &str) -> PathBuf {
     let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
-    dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc").join("online").join(format!("artist-{safe}.json"))
+    crate::paths::cache().join("online").join(format!("artist-{safe}.json"))
 }
 
 fn now() -> u64 {
@@ -353,7 +353,7 @@ pub struct Explore {
 
 fn cache_named(name: &str) -> PathBuf {
     let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
-    dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc").join("online").join(format!("{safe}.json"))
+    crate::paths::cache().join("online").join(format!("{safe}.json"))
 }
 
 fn save_named<T: Serialize>(name: &str, value: &T) {

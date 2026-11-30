@@ -1,0 +1,130 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    name: Windows x64
+    runs-on: windows-latest
+    env:
+      KODA_UPDATE_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve and validate version
+        id: ver
+        shell: pwsh
+        run: |
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $cargoToml = [System.IO.File]::ReadAllText("Cargo.toml", $utf8NoBom)
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "No se pudo leer version de Cargo.toml"
+          }
+          $cargoVer = $Matches[1]
+          $refName = "${{ github.ref_name }}"
+          if ($refName.StartsWith("v")) {
+            $tagVer = $refName.Substring(1)
+            if ($tagVer -ne $cargoVer) {
+              throw "El tag '$refName' no coincide con version = '$cargoVer' en Cargo.toml"
+            }
+          }
+          "version=$cargoVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Cache libclang (for whisper-rs-sys)
+        id: cache-libclang
+        uses: actions/cache@v4
+        with:
+          path: tools/libclang
+          key: libclang-18.1.1-win-amd64
+
+      - name: Download libclang if not cached
+        if: steps.cache-libclang.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force tools/libclang | Out-Null
+          $whl = Join-Path $env:RUNNER_TEMP "libclang-18.1.1.whl"
+          Invoke-WebRequest "https://files.pythonhosted.org/packages/e1/40/fc1ffbb5f8ec91b86d6ec86e204fc5b3aa678b186f3406d1cb6c9a5e63e4/libclang-18.1.1-py2.py3-none-win_amd64.whl" -OutFile $whl
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead($whl)
+          $entry = $zip.Entries | Where-Object { $_.Name -eq "libclang.dll" } | Select-Object -First 1
+          if (-not $entry) { throw "libclang.dll no encontrado en el wheel" }
+          [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $PWD "tools\libclang\libclang.dll"), $true)
+          $zip.Dispose()
+
+      - name: Run tests
+        shell: cmd
+        run: cargo test
+
+      - name: Cache VLC 3.0.21 win64
+        id: cache-vlc
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache/vlc-3.0.21
+          key: vlc-3.0.21-win64
+
+      - name: Download VLC 3.0.21 win64 if not cached
+        if: steps.cache-vlc.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $vlcZip = Join-Path $env:RUNNER_TEMP "vlc-3.0.21-win64.zip"
+          Invoke-WebRequest "https://get.videolan.org/vlc/3.0.21/win64/vlc-3.0.21-win64.zip" -OutFile $vlcZip
+          New-Item -ItemType Directory -Force .ci-cache | Out-Null
+          Expand-Archive -Path $vlcZip -DestinationPath .ci-cache -Force
+
+      - name: Build and package Windows release
+        shell: pwsh
+        run: |
+          $vlcLib = Get-ChildItem .ci-cache -Recurse -Filter "libvlc.dll" | Select-Object -First 1
+          if (-not $vlcLib) { throw "No se encontró libvlc.dll en .ci-cache" }
+          .\package.ps1 -Portable -VlcDir $vlcLib.DirectoryName
+
+      - name: Generate latest.json
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $repo = "${{ github.repository }}"
+          $tag = if ("${{ github.ref_name }}".StartsWith("v")) { "${{ github.ref_name }}" } else { "v$ver" }
+          $updateAsset = "Koda-$ver-windows-x64-update.zip"
+          $updatePath = Join-Path $PWD "dist\$updateAsset"
+          $sha = (Get-FileHash -Path $updatePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $size = (Get-Item $updatePath).Length
+          $notes = (git log -1 --pretty=%B).Trim()
+          $manifest = [ordered]@{
+            version = $ver
+            notes   = $notes
+            windows = [ordered]@{
+              url    = "https://github.com/$repo/releases/download/$tag/$updateAsset"
+              sha256 = $sha
+              size   = $size
+            }
+          }
+          $json = $manifest | ConvertTo-Json -Depth 4
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText((Join-Path $PWD "dist\latest.json"), $json, $utf8NoBom)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: Koda v${{ steps.ver.outputs.version }}
+          generate_release_notes: true
+          files: |
+            dist/Koda-${{ steps.ver.outputs.version }}-windows-x64-update.zip
+            dist/Koda-${{ steps.ver.outputs.version }}-windows-x64-portable.zip
+            dist/SHA256SUMS.txt
+            dist/latest.json

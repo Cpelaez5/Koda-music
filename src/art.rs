@@ -13,7 +13,7 @@ pub const SIZE: u32 = 200;
 const FOLDER_COVERS: &[&str] = &["cover", "folder", "front", "album", "albumart", "albumartsmall"];
 
 pub fn cache_root() -> PathBuf {
-    dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc").join("art")
+    crate::paths::cache().join("art")
 }
 
 fn cache_file(key: &str) -> PathBuf {

@@ -11,12 +11,14 @@ mod lyrics;
 mod voice;
 mod mini;
 mod online;
+mod paths;
 mod platform;
 mod playlists;
 mod scenes;
 mod spectrum;
 mod stats;
 mod system_media;
+mod update;
 mod visual;
 mod vlc;
 mod youtube;
@@ -128,6 +130,9 @@ struct Settings {
     /// Indices into `LIMITS`.
     cache_limit: i32,
     save_limit: i32,
+    update_auto: bool,
+    update_skipped: String,
+    update_last_check: u64,
 }
 
 impl Default for Settings {
@@ -182,6 +187,9 @@ impl Default for Settings {
             save_format: 0,
             cache_limit: 3,
             save_limit: 6,
+            update_auto: true,
+            update_skipped: String::new(),
+            update_last_check: 0,
         }
     }
 }
@@ -196,7 +204,7 @@ struct StorageUsage {
 }
 
 fn settings_path() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc").join("settings.json")
+    paths::config().join("settings.json")
 }
 
 impl Settings {
@@ -741,6 +749,11 @@ struct App {
     playing: bool,
     position: f64,
     duration: f64,
+    // updates
+    update_info: Option<update::ReleaseInfo>,
+    update_staged: Option<(String, PathBuf)>,
+    update_busy: bool,
+    update_manual: bool,
 }
 
 thread_local! {
@@ -1278,6 +1291,7 @@ impl App {
         ui.set_set_visualizer(s.visualizer);
         ui.set_set_visualizer_soft(s.visualizer_soft);
         ui.set_set_island_spectrum(s.island_spectrum);
+        ui.set_set_update_auto(s.update_auto);
         self.island.set_movable(s.island_movable);
         self.push_storage();
         self.island.global::<Spin>().set_enabled(s.spin_covers);
@@ -1400,6 +1414,7 @@ impl App {
                 self.apply_accent();
             }
             "auto-save" => self.settings.auto_save_youtube = value,
+            "update-auto" => self.settings.update_auto = value,
             "opus" => {
                 self.settings.prefer_opus = value;
                 // Queued YouTube tracks switch format too, starting with the next one.
@@ -1482,6 +1497,125 @@ impl App {
             self.settings.crossfade = value;
             self.engine.send(Command::Crossfade(Duration::from_secs_f32(value)));
             self.persist_soon();
+        }
+    }
+
+    // ---- auto-updates ----------------------------------------------------------------------
+
+    fn check_updates(&mut self, silent: bool) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        self.update_manual = !silent;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        self.settings.update_last_check = now;
+        self.persist_soon();
+        if !silent {
+            if let Some(ui) = self.ui() {
+                ui.set_update_state(1);
+                ui.set_update_error("".into());
+            }
+        }
+        let skipped = if silent { self.settings.update_skipped.clone() } else { String::new() };
+        update::check_async(silent, skipped, |event| {
+            let _ = slint::invoke_from_event_loop(move || with_app(|app| app.on_update_event(event)));
+        });
+    }
+
+    fn download_update(&mut self) {
+        if self.update_busy {
+            return;
+        }
+        let Some(info) = self.update_info.clone() else { return };
+        self.update_busy = true;
+        if let Some(ui) = self.ui() {
+            ui.set_update_state(3);
+            ui.set_update_progress(0.0);
+            ui.set_update_error("".into());
+        }
+        update::download_and_stage_async(info, |event| {
+            let _ = slint::invoke_from_event_loop(move || with_app(|app| app.on_update_event(event)));
+        });
+    }
+
+    fn install_update(&mut self) {
+        let Some((version, staged)) = self.update_staged.clone() else { return };
+        self.assistant = None;
+        self.voice_hotkey = None;
+        self.end_listen(true);
+        self.settings.save();
+        self.engine.send(Command::Stop);
+        match update::apply_and_restart(&staged, &version) {
+            Ok(()) => {
+                let _ = slint::quit_event_loop();
+            }
+            Err(error) => {
+                if let Some(ui) = self.ui() {
+                    ui.set_update_state(5);
+                    ui.set_update_error(error.clone().into());
+                }
+                self.notify(error);
+            }
+        }
+    }
+
+    fn skip_update(&mut self, version: String) {
+        self.settings.update_skipped = version;
+        self.persist_soon();
+        if let Some(ui) = self.ui() {
+            ui.set_update_state(0);
+        }
+    }
+
+    fn on_update_event(&mut self, event: update::Event) {
+        match event {
+            update::Event::UpToDate => {
+                self.update_busy = false;
+                if self.update_manual {
+                    if let Some(ui) = self.ui() {
+                        ui.set_update_state(6);
+                        ui.set_update_error("".into());
+                    }
+                }
+            }
+            update::Event::Available(info) => {
+                self.update_busy = false;
+                self.settings.update_skipped.clear();
+                self.persist_soon();
+                if let Some(ui) = self.ui() {
+                    ui.set_update_version(info.version.clone().into());
+                    ui.set_update_notes(info.notes.clone().into());
+                    ui.set_update_error("".into());
+                    ui.set_update_state(2);
+                }
+                self.update_info = Some(info);
+            }
+            update::Event::Downloading { downloaded, total } => {
+                if let Some(ui) = self.ui() {
+                    let progress = total.filter(|&t| t > 0).map_or(-1.0, |t| (downloaded as f32 / t as f32).clamp(0.0, 1.0));
+                    ui.set_update_progress(progress);
+                }
+            }
+            update::Event::Ready { version, notes, staged } => {
+                self.update_busy = false;
+                self.update_staged = Some((version.clone(), staged));
+                if let Some(ui) = self.ui() {
+                    ui.set_update_version(version.into());
+                    ui.set_update_notes(notes.into());
+                    ui.set_update_progress(1.0);
+                    ui.set_update_error("".into());
+                    ui.set_update_state(4);
+                }
+            }
+            update::Event::Error(error) => {
+                self.update_busy = false;
+                if let Some(ui) = self.ui() {
+                    ui.set_update_state(5);
+                    ui.set_update_error(error.clone().into());
+                }
+                self.notify(error);
+            }
         }
     }
 
@@ -5417,7 +5551,19 @@ fn main() -> Result<(), slint::PlatformError> {
     // Files from Explorer ("Koda.exe file.mp3", or "--enqueue" for "Añadir a la cola de Koda").
     let args: Vec<String> = std::env::args().skip(1).collect();
     let enqueue = args.iter().any(|a| a == "--enqueue");
-    let launch_files: Vec<PathBuf> = args.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from).filter(|p| p.exists()).collect();
+    let mut updated_to: Option<String> = None;
+    let mut file_args = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--updated" {
+            updated_to = Some(iter.next().cloned().unwrap_or_default());
+        } else if let Some(ver) = arg.strip_prefix("--updated=") {
+            updated_to = Some(ver.to_string());
+        } else if !arg.starts_with("--") {
+            file_args.push(arg);
+        }
+    }
+    let launch_files: Vec<PathBuf> = file_args.into_iter().map(PathBuf::from).filter(|p| p.exists()).collect();
     let message = if launch_files.is_empty() {
         "show".to_string()
     } else {
@@ -5425,9 +5571,12 @@ fn main() -> Result<(), slint::PlatformError> {
         std::iter::once(kind.to_string()).chain(launch_files.iter().map(|p| p.display().to_string())).collect::<Vec<_>>().join("\n")
     };
     // Koda is already running: it gets the files (or comes to the front) and this launch ends.
-    if !platform::first_instance(&message) {
+    // When relaunched after an update, give the exiting process a few seconds to release its mutex.
+    let wait = if updated_to.is_some() { Duration::from_secs(4) } else { Duration::ZERO };
+    if !platform::wait_first_instance(&message, wait) {
         return Ok(());
     }
+    update::cleanup_old_files();
     platform::register_file_types();
     platform::precise_timers();
     // Before any window: Windows names Koda by this (media flyout, taskbar).
@@ -5461,6 +5610,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     };
     ui.set_eq_presets(strings(presets.iter().map(|p| p.name.clone())));
+    ui.set_app_version(update::VERSION.into());
     ui.set_volume(settings.volume);
     ui.set_sort_options(strings(SORT_OPTIONS.map(String::from)));
     ui.set_island_positions(strings(island::POSITIONS.map(String::from)));
@@ -5620,6 +5770,10 @@ fn main() -> Result<(), slint::PlatformError> {
             playing: false,
             position: 0.0,
             duration: 0.0,
+            update_info: None,
+            update_staged: None,
+            update_busy: false,
+            update_manual: false,
         })
     });
 
@@ -5712,6 +5866,10 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_add_library_folder(|| with_app(App::add_library_folder));
     ui.on_rescan(|| with_app(App::rescan));
     ui.on_clear_cache(|| with_app(App::clear_cache));
+    ui.on_check_updates(|| with_app(|app| app.check_updates(false)));
+    ui.on_download_update(|| with_app(App::download_update));
+    ui.on_install_update(|| with_app(App::install_update));
+    ui.on_skip_update(|ver| with_app(|app| app.skip_update(ver.to_string())));
     ui.on_set_app_color(|color| with_app(|app| app.set_app_color((color.red(), color.green(), color.blue()))));
     // Following the Windows accent: pick up a change made in Windows settings within seconds.
     let accent_watch = Timer::default();
@@ -5964,6 +6122,15 @@ fn main() -> Result<(), slint::PlatformError> {
         if let Some(query) = std::env::var("ZUNO_OPEN").ok().and_then(|v| v.strip_prefix("yt:").map(str::to_string)) {
             app.go(View::YouTube);
             app.search(query);
+        }
+        if let Some(ver) = updated_to {
+            let shown = if ver.is_empty() { update::VERSION.to_string() } else { ver };
+            app.notify(format!("Koda se actualizó a v{shown}"));
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let due = now.saturating_sub(app.settings.update_last_check) >= 6 * 3600 || std::env::var_os("KODA_UPDATE_URL").is_some();
+        if app.settings.update_auto && due {
+            Timer::single_shot(Duration::from_secs(3), || with_app(|app| app.check_updates(true)));
         }
     });
 

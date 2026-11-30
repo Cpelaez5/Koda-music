@@ -34,7 +34,7 @@ pub struct Listen {
 }
 
 fn path() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc").join("history.jsonl")
+    crate::paths::config().join("history.jsonl")
 }
 
 /// Appends a listen on a worker thread (never stalls playback or the UI), or right away when

@@ -180,7 +180,7 @@ const ID3_GENRES: [&str; 80] = [
 // ---------------------------------------------------------------------------------------------
 
 fn cache_path() -> PathBuf {
-    dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc").join("library.json")
+    crate::paths::cache().join("library.json")
 }
 
 pub fn load_cache() -> Vec<Song> {

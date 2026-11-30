@@ -1969,6 +1969,16 @@ component SettingsView inherits ScrollView {
     in property <float> save-fill;
     in property <int> save-limit;
     in property <[string]> limit-options;
+    in property <string> app-version;
+    in property <int> update-state;
+    in property <string> update-version;
+    in property <string> update-notes;
+    in property <float> update-progress: -1;
+    in property <string> update-error;
+    in property <bool> update-auto: true;
+    callback check-updates();
+    callback download-update();
+    callback install-update();
     callback clear-cache();
     callback make-default();
     callback setting-bool(string, bool);
@@ -1994,6 +2004,80 @@ component SettingsView inherits ScrollView {
                 Pill { label: "Almacenamiento"; selected: root.tab == 3; clicked => { root.tab = 3; } }
                 Pill { label: "Biblioteca"; selected: root.tab == 4; clicked => { root.tab = 4; } }
                 Pill { label: "Asistente"; selected: root.tab == 6; clicked => { root.tab = 6; } }
+                Pill { label: "Actualizaciones"; selected: root.tab == 7; clicked => { root.tab = 7; } }
+            }
+        }
+        if root.tab == 7: VerticalLayout {
+            spacing: 22px;
+            Rectangle {
+                border-radius: Radius.lg;
+                background: Theme.surface;
+                VerticalLayout {
+                    padding: Space.lg;
+                    spacing: Space.md;
+                    HorizontalLayout {
+                        spacing: Space.md;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: Space.xs;
+                            Text { text: "Koda v" + root.app-version; color: Theme.text; font-size: Font.headline; font-weight: 700; }
+                            Text {
+                                text: root.update-state == 1 ? "Buscando actualizaciones…"
+                                    : root.update-state == 2 ? "Nueva versión disponible: v" + root.update-version
+                                    : root.update-state == 3 ? "Descargando v" + root.update-version + (root.update-progress >= 0 ? " (" + round(root.update-progress * 100) + " %)" : "…")
+                                    : root.update-state == 4 ? "Koda v" + root.update-version + " lista para instalar"
+                                    : root.update-state == 5 ? root.update-error
+                                    : root.update-state == 6 ? "Estás al día"
+                                    : "Comprueba si hay versiones nuevas en GitHub.";
+                                color: root.update-state == 5 ? Theme.danger
+                                    : (root.update-state == 2 || root.update-state == 4 || root.update-state == 6) ? Theme.accent
+                                    : Theme.muted;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                    if root.update-notes != "" && (root.update-state == 2 || root.update-state == 3 || root.update-state == 4): Text {
+                        text: root.update-notes;
+                        color: Theme.muted;
+                        font-size: Font.small;
+                        wrap: word-wrap;
+                    }
+                    if root.update-state == 3: Rectangle {
+                        height: 6px;
+                        border-radius: 3px;
+                        background: Theme.raised;
+                        Rectangle {
+                            x: 0;
+                            width: root.update-progress >= 0 ? parent.width * clamp(root.update-progress, 0, 1) : parent.width * 0.35;
+                            border-radius: 3px;
+                            background: Theme.accent;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: Space.sm;
+                        alignment: start;
+                        Button {
+                            label: root.update-state == 1 ? "Buscando…" : "Buscar actualizaciones";
+                            enabled: root.update-state != 1 && root.update-state != 3;
+                            clicked => { root.check-updates(); }
+                        }
+                        if root.update-state == 2: Button {
+                            label: "Actualizar a v" + root.update-version;
+                            primary: true;
+                            clicked => { root.download-update(); }
+                        }
+                        if root.update-state == 4: Button {
+                            label: "Reiniciar ahora";
+                            primary: true;
+                            clicked => { root.install-update(); }
+                        }
+                    }
+                }
+            }
+            SettingRow {
+                title: "Buscar actualizaciones automáticamente";
+                hint: "Comprueba si hay versiones nuevas al iniciar Koda.";
+                Switch { checked: root.update-auto; toggled(on) => { root.setting-bool("update-auto", on); } }
             }
         }
         if root.tab == 6: VoiceSettings {
@@ -3039,6 +3123,18 @@ export component AppWindow inherits Window {
     in property <float> voice-progress: -1;
     in property <[string]> voice-mics;
     in property <string> voice-size;
+    // Updates
+    in property <string> app-version;
+    in property <int> update-state;
+    in property <string> update-version;
+    in property <string> update-notes;
+    in property <float> update-progress: -1;
+    in property <string> update-error;
+    in property <bool> set-update-auto: true;
+    callback check-updates();
+    callback download-update();
+    callback install-update();
+    callback skip-update(string);
     in property <bool> drop-hover;
     // Inicio: YouTube Music's moods and genres; pages that go back to it.
     in property <[MoodChip]> home-moods;
@@ -3439,6 +3535,16 @@ export component AppWindow inherits Window {
                         setting-float(k, v) => { root.setting-float(k, v); }
                         add-folder => { root.add-library-folder(); }
                         rescan => { root.rescan(); }
+                        app-version: root.app-version;
+                        update-state: root.update-state;
+                        update-version: root.update-version;
+                        update-notes: root.update-notes;
+                        update-progress: root.update-progress;
+                        update-error: root.update-error;
+                        update-auto: root.set-update-auto;
+                        check-updates => { root.check-updates(); }
+                        download-update => { root.download-update(); }
+                        install-update => { root.install-update(); }
                     }
                     if root.page == "home" || root.page == "mood": HomeView {
                         vertical-stretch: 1;
@@ -3698,6 +3804,63 @@ export component AppWindow inherits Window {
                         Button { label: "Descartar"; enabled: root.effects-dirty; clicked => { root.effects-discard(); } }
                         Button { label: "Aplicar"; primary: true; enabled: root.effects-dirty; clicked => { root.effects-apply(); } }
                     }
+                }
+            }
+        }
+
+        // Update banner: shown above the player bar / phone mini player when a new version is
+        // available, downloading or ready to restart.
+        if root.update-state == 2 || root.update-state == 3 || root.update-state == 4: Rectangle {
+            height: 44px;
+            background: Theme.surface;
+            Rectangle { y: 0; height: 1px; background: Theme.line; }
+            HorizontalLayout {
+                padding-left: Space.lg;
+                padding-right: Space.md;
+                spacing: Space.md;
+                Text {
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    color: Theme.text;
+                    font-size: Font.small;
+                    font-weight: 600;
+                    overflow: elide;
+                    text: root.update-state == 2 ? "Nueva versión disponible: Koda v" + root.update-version
+                        : root.update-state == 3 ? "Descargando Koda v" + root.update-version + (root.update-progress >= 0 ? " (" + round(root.update-progress * 100) + " %)" : "…")
+                        : "Koda v" + root.update-version + " lista para instalar";
+                }
+                if root.update-state == 3: Rectangle {
+                    width: 120px;
+                    height: 6px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 3px;
+                    background: Theme.raised;
+                    Rectangle {
+                        x: 0;
+                        width: root.update-progress >= 0 ? parent.width * clamp(root.update-progress, 0, 1) : parent.width * 0.4;
+                        border-radius: 3px;
+                        background: Theme.accent;
+                    }
+                }
+                if root.update-state == 2: Button {
+                    label: "Omitir";
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.skip-update(root.update-version); }
+                }
+                if root.update-state == 2: Button {
+                    label: "Actualizar";
+                    primary: true;
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.download-update(); }
+                }
+                if root.update-state == 4: Button {
+                    label: "Reiniciar ahora";
+                    primary: true;
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.install-update(); }
                 }
             }
         }

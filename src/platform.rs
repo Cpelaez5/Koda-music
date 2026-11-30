@@ -188,18 +188,16 @@ pub fn register_identity(icon_png: &[u8]) {
     use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
     // The icon as a file Windows can read.
-    let icon = dirs::data_local_dir().map(|d| d.join("zuno-vlc").join("koda.png"));
-    if let Some(icon) = &icon {
-        if std::fs::metadata(icon).map(|m| m.len() as usize).ok() != Some(icon_png.len()) {
-            if let Some(dir) = icon.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(icon, icon_png);
+    let icon = crate::paths::data().join("koda.png");
+    if std::fs::metadata(&icon).map(|m| m.len() as usize).ok() != Some(icon_png.len()) {
+        if let Some(dir) = icon.parent() {
+            let _ = std::fs::create_dir_all(dir);
         }
+        let _ = std::fs::write(&icon, icon_png);
     }
     let key = wide(&format!("Software\\Classes\\AppUserModelId\\{APP_ID}"));
     let mut values = vec![("DisplayName", "Koda".to_string())];
-    if let Some(icon) = icon.filter(|p| p.is_file()) {
+    if icon.is_file() {
         values.push(("IconUri", icon.display().to_string()));
     }
     unsafe {
@@ -388,20 +386,18 @@ pub fn ensure_start_menu_shortcut() {
         let Some(programs) = dirs::data_dir().map(|d| d.join("Microsoft").join("Windows").join("Start Menu").join("Programs")) else { return };
         let link = programs.join("Koda.lnk");
         // Remembered: which exe the shortcut points at, so it is rewritten only when Koda moved.
-        let marker = dirs::config_dir().map(|d| d.join("zuno-vlc").join("shortcut.txt"));
+        let marker = crate::paths::config().join("shortcut.txt");
         let target = exe.display().to_string();
-        let current = marker.as_ref().and_then(|m| std::fs::read_to_string(m).ok());
+        let current = std::fs::read_to_string(&marker).ok();
         if link.is_file() && current.as_deref() == Some(target.as_str()) {
             return;
         }
         let _ = std::fs::create_dir_all(&programs);
         if unsafe { write_shortcut(&exe, &link) } {
-            if let Some(marker) = marker {
-                if let Some(dir) = marker.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                let _ = std::fs::write(marker, target);
+            if let Some(dir) = marker.parent() {
+                let _ = std::fs::create_dir_all(dir);
             }
+            let _ = std::fs::write(marker, target);
         }
     });
 }
@@ -611,18 +607,57 @@ fn pipe_name() -> String {
     format!(r"\\.\pipe\Koda.Open.{user}")
 }
 
+#[cfg(windows)]
+static INSTANCE_MUTEX: std::sync::atomic::AtomicPtr<core::ffi::c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Releases the single-instance mutex so a newly launched updated copy can take over immediately.
+#[cfg(windows)]
+pub fn release_single_instance() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    let handle = INSTANCE_MUTEX.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::SeqCst);
+    if !handle.is_null() {
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn release_single_instance() {}
+
 /// One Koda at a time. Returns false when another one is already running: `message` (the files
 /// to open, one per line, or "show") was handed to it and this process should end.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub fn first_instance(message: &str) -> bool {
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    wait_first_instance(message, std::time::Duration::ZERO)
+}
+
+/// Like `first_instance`, waiting up to `timeout` for a previous instance to exit and release its
+/// mutex (used when relaunching after an update).
+#[cfg(windows)]
+pub fn wait_first_instance(message: &str, timeout: std::time::Duration) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
     let name: Vec<u16> = "Local\\Koda.SingleInstance".encode_utf16().chain(std::iter::once(0)).collect();
-    // Kept for the life of the process (the handle is never closed).
-    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-    if mutex.is_null() || unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
-        return true;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if mutex.is_null() || unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+            if !mutex.is_null() {
+                INSTANCE_MUTEX.store(mutex, std::sync::atomic::Ordering::SeqCst);
+            }
+            return true;
+        }
+        unsafe {
+            CloseHandle(mutex);
+        }
+        if std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            continue;
+        }
+        break;
     }
     // Let the running Koda come to the front.
     unsafe {
@@ -641,7 +676,13 @@ pub fn first_instance(message: &str) -> bool {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 pub fn first_instance(_message: &str) -> bool {
+    true
+}
+
+#[cfg(not(windows))]
+pub fn wait_first_instance(_message: &str, _timeout: std::time::Duration) -> bool {
     true
 }
 
@@ -709,9 +750,9 @@ pub fn register_file_types() {
     let Ok(exe) = std::env::current_exe() else { return };
     let exe = exe.display().to_string();
     // Once per location (and version of this layout): nothing to do on most launches.
-    let marker = dirs::data_local_dir().map(|d| d.join("zuno-vlc").join("file-types.txt"));
+    let marker = crate::paths::data().join("file-types.txt");
     let stamp = format!("2|{exe}");
-    if marker.as_ref().and_then(|m| std::fs::read_to_string(m).ok()).as_deref() == Some(stamp.as_str()) {
+    if std::fs::read_to_string(&marker).ok().as_deref() == Some(stamp.as_str()) {
         return;
     }
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
@@ -755,9 +796,10 @@ pub fn register_file_types() {
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, std::ptr::null(), std::ptr::null());
     }
-    if let Some(marker) = marker {
-        let _ = std::fs::write(marker, stamp);
+    if let Some(dir) = marker.parent() {
+        let _ = std::fs::create_dir_all(dir);
     }
+    let _ = std::fs::write(marker, stamp);
 }
 
 #[cfg(not(windows))]

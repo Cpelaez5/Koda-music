@@ -39,7 +39,7 @@ pub const FAVORITES: u64 = 0;
 pub const FAVORITES_NAME: &str = "Mis favoritos";
 
 fn path() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc").join("playlists.json")
+    crate::paths::config().join("playlists.json")
 }
 
 pub fn load() -> Vec<Playlist> {
