@@ -24,6 +24,7 @@ if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
 $version = $Matches[1]
 
 # Through cmd: Windows PowerShell 5.1 turns cargo's warnings on stderr into errors.
+$PSNativeCommandUseErrorActionPreference = $false
 cmd /c "cargo build --release --bin zuno-vlc"
 if ($LASTEXITCODE -ne 0) { throw "La compilación falló" }
 $ErrorActionPreference = "Stop"
@@ -39,7 +40,7 @@ $final = Join-Path $distRoot "Koda"
 $stage = Join-Path $distRoot (".build-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
 Get-ChildItem $distRoot -Directory -Filter ".build-*" -ErrorAction SilentlyContinue | ForEach-Object {
     $old = $_.FullName
-    $inUse = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($old + "\", [StringComparison]::OrdinalIgnoreCase) }
+    $inUse = Get-Process Koda -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -and $_.Path.StartsWith($old + "\", [StringComparison]::OrdinalIgnoreCase) } catch { $false } }
     if (-not $inUse) { Remove-Item $old -Recurse -Force -ErrorAction SilentlyContinue }
 }
 $dist = Join-Path $stage "Koda"
@@ -89,7 +90,10 @@ if ($Portable) {
     $keep = "access", "audio_filter", "audio_mixer", "audio_output", "codec", "demux", "keystore", "logger",
             "meta_engine", "misc", "packetizer", "stream_extractor", "stream_filter"
     foreach ($group in $keep) {
-        Copy-Item (Join-Path $vlcSrc "plugins\$group") (Join-Path $vlc "plugins\$group") -Recurse
+        $srcGroup = Join-Path $vlcSrc "plugins\$group"
+        if (Test-Path $srcGroup) {
+            Copy-Item $srcGroup (Join-Path $vlc "plugins\$group") -Recurse
+        }
     }
     # Video encoders and subtitle renderers are dead weight for a music player.
     foreach ($video in "libx265_plugin.dll", "libx264_plugin.dll", "libx26410b_plugin.dll", "libvpx_plugin.dll",
@@ -99,7 +103,12 @@ if ($Portable) {
     }
     # Rebuild VLC's plugin cache for this set, so it starts fast and finds nothing missing.
     $cacheGen = Join-Path $vlcSrc "vlc-cache-gen.exe"
-    if (Test-Path $cacheGen) { & $cacheGen (Join-Path $vlc "plugins") | Out-Null }
+    if (Test-Path $cacheGen) {
+        try {
+            $pluginsDir = Join-Path $vlc "plugins"
+            cmd /c "`"$cacheGen`" `"$pluginsDir`"" > $null 2>&1
+        } catch {}
+    }
 
     # --- yt-dlp -------------------------------------------------------------------------------
     $ytdlp = Join-Path $cache "yt-dlp.exe"
@@ -165,7 +174,7 @@ $sumsPath = Join-Path $distRoot "SHA256SUMS.txt"
 [System.IO.File]::WriteAllText($sumsPath, (($sumsLines -join "`n") + "`n"), $utf8NoBom)
 
 $size = (Get-ChildItem $dist -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
-$running = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($final + "\", [StringComparison]::OrdinalIgnoreCase) }
+$running = Get-Process Koda -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -and $_.Path.StartsWith($final + "\", [StringComparison]::OrdinalIgnoreCase) } catch { $false } }
 if ($running) {
     "Koda se está ejecutando desde $final; esa carpeta no se tocó. La nueva versión quedó en $dist (y en el zip)."
 } elseif (-not $Portable -and (Test-Path $final)) {

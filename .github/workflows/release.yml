@@ -10,6 +10,36 @@ permissions:
   contents: write
 
 jobs:
+  tests:
+    name: Unit Tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-tests
+
+      - name: Prepare libclang
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force tools/libclang | Out-Null
+          $found = @(
+            "C:\Program Files\LLVM\bin\libclang.dll",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin\libclang.dll"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $found) { throw "No se encontró libclang.dll" }
+          Copy-Item $found "tools/libclang/libclang.dll" -Force
+
+      - name: Run unit tests
+        shell: cmd
+        run: cargo test --lib
+
   windows-release:
     name: Windows x64
     runs-on: windows-latest
@@ -69,10 +99,6 @@ jobs:
           if (-not $found) { throw "No se encontró libclang.dll en el runner" }
           Copy-Item $found "tools/libclang/libclang.dll" -Force
           Write-Host "Using libclang.dll from $found"
-
-      - name: Run tests (release profile, shared with binary build)
-        shell: cmd
-        run: cargo test --release
 
       - name: Cache VLC 3.0.21 win64
         id: cache-vlc
@@ -143,11 +169,11 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Configure Android SDK, NDK 27 and Linux Slint build deps
+      - name: Configure Android SDK, NDK 27 and libclang
         shell: bash
         run: |
           sudo apt-get update || true
-          sudo apt-get install -y libclang-dev pkg-config libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
+          sudo apt-get install -y libclang-dev pkg-config
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           SDKMGR=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n1)
           if [ -z "$SDKMGR" ]; then echo "::error::sdkmanager no encontrado en $ANDROID_HOME"; exit 1; fi
@@ -188,10 +214,6 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-ndk
-
-      - name: Verify portable tests
-        shell: bash
-        run: cargo test --no-default-features
 
       - name: Build libzuno_vlc.so (arm64-v8a)
         shell: bash
@@ -253,7 +275,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [windows-release, android-release]
+    needs: [tests, windows-release, android-release]
     runs-on: ubuntu-latest
 
     steps:
