@@ -70,9 +70,9 @@ jobs:
           Copy-Item $found "tools/libclang/libclang.dll" -Force
           Write-Host "Using libclang.dll from $found"
 
-      - name: Run tests
+      - name: Run tests (release profile, shared with binary build)
         shell: cmd
-        run: cargo test
+        run: cargo test --release
 
       - name: Cache VLC 3.0.21 win64
         id: cache-vlc
@@ -138,30 +138,40 @@ jobs:
           echo "version_code=$CODE" >> "$GITHUB_OUTPUT"
 
       - name: Setup JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
 
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK 27.1.12297006 and Linux Slint build deps
+      - name: Configure Android SDK, NDK 27 and Linux Slint build deps
         shell: bash
         run: |
-          sudo apt-get update
+          sudo apt-get update || true
           sudo apt-get install -y libclang-dev pkg-config libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.1.12297006"
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMGR=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n1)
+          if [ -z "$SDKMGR" ]; then echo "::error::sdkmanager no encontrado en $ANDROID_HOME"; exit 1; fi
+          echo "$(dirname "$SDKMGR")" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          yes | "$SDKMGR" --licenses >/dev/null || true
+          if [ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" ]; then
+            "$SDKMGR" "platforms;android-35" "build-tools;35.0.0"
+          fi
+          NDK_DIR=$(ls -d "$ANDROID_HOME/ndk/27."* 2>/dev/null | sort -V | tail -n1 || true)
+          if [ -z "$NDK_DIR" ]; then
+            "$SDKMGR" "ndk;27.1.12297006"
+            NDK_DIR="$ANDROID_HOME/ndk/27.1.12297006"
+          fi
           LIBCLANG_SO=$(ls /usr/lib/llvm-*/lib/libclang.so* /usr/lib/x86_64-linux-gnu/libclang*.so* 2>/dev/null | head -n1)
           if [ -z "$LIBCLANG_SO" ]; then echo "::error::libclang no encontrado"; exit 1; fi
           echo "LIBCLANG_PATH=$(dirname "$LIBCLANG_SO")" >> "$GITHUB_ENV"
           echo "CMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG" >> "$GITHUB_ENV"
           echo "CMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG" >> "$GITHUB_ENV"
           echo "CMAKE_MSVC_RUNTIME_LIBRARY=" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.1.12297006" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK=$ANDROID_HOME/ndk/27.1.12297006" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$NDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-35/android.jar" >> "$GITHUB_ENV"
 
       - name: Setup Rust
