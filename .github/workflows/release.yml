@@ -13,6 +13,8 @@ jobs:
   windows-release:
     name: Windows x64
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     env:
       KODA_UPDATE_REPO: ${{ github.repository }}
 
@@ -93,38 +95,190 @@ jobs:
           if (-not $vlcLib) { throw "No se encontró libvlc.dll en .ci-cache" }
           .\package.ps1 -Portable -VlcDir $vlcLib.DirectoryName
 
-      - name: Generate latest.json
-        shell: pwsh
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: |
+            dist/Koda-${{ steps.ver.outputs.version }}-windows-x64-update.zip
+            dist/Koda-${{ steps.ver.outputs.version }}-windows-x64-portable.zip
+
+  android-release:
+    name: Android ARM64
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      version_code: ${{ steps.ver.outputs.version_code }}
+    env:
+      KODA_UPDATE_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version and versionCode
+        id: ver
+        shell: bash
         run: |
-          $ver = "${{ steps.ver.outputs.version }}"
-          $repo = "${{ github.repository }}"
-          $tag = if ("${{ github.ref_name }}".StartsWith("v")) { "${{ github.ref_name }}" } else { "v$ver" }
-          $updateAsset = "Koda-$ver-windows-x64-update.zip"
-          $updatePath = Join-Path $PWD "dist\$updateAsset"
-          $sha = (Get-FileHash -Path $updatePath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $size = (Get-Item $updatePath).Length
-          $notes = (git log -1 --pretty=%B).Trim()
-          $manifest = [ordered]@{
-            version = $ver
-            notes   = $notes
-            windows = [ordered]@{
-              url    = "https://github.com/$repo/releases/download/$tag/$updateAsset"
-              sha256 = $sha
-              size   = $size
+          VER=$(grep -m1 '^version\s*=' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          CORE=${VER%%-*}
+          IFS='.' read -r MAJ MIN PAT <<< "$CORE"
+          CODE=$(( ${MAJ:-0}*10000 + ${MIN:-0}*100 + ${PAT:-0} ))
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "version_code=$CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK 27.1.12297006 and libclang
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.1.12297006"
+          CLANG_INC=$(echo "$ANDROID_HOME/ndk/27.1.12297006/toolchains/llvm/prebuilt/linux-x86_64/lib/clang/"*"/include" | awk '{print $1}')
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.1.12297006" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/27.1.12297006" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-35/android.jar" >> "$GITHUB_ENV"
+          echo "CLANG_PATH=$ANDROID_HOME/ndk/27.1.12297006/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" >> "$GITHUB_ENV"
+          echo "C_INCLUDE_PATH=$CLANG_INC" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS=--sysroot=$ANDROID_HOME/ndk/27.1.12297006/toolchains/llvm/prebuilt/linux-x86_64/sysroot -isystem $CLANG_INC" >> "$GITHUB_ENV"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-arm64
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Verify portable tests
+        shell: bash
+        run: cargo test --no-default-features
+
+      - name: Build libzuno_vlc.so (arm64-v8a)
+        shell: bash
+        run: |
+          unset LIBCLANG_PATH GGML_NATIVE GGML_AVX GGML_AVX2 GGML_FMA GGML_F16C CMAKE_MSVC_RUNTIME_LIBRARY CMAKE_POLICY_DEFAULT_CMP0091 CMAKE_C_FLAGS_RELEASE CMAKE_CXX_FLAGS_RELEASE
+          cargo ndk -t arm64-v8a -P 26 -o android/app/src/main/jniLibs build --release --lib --no-default-features --features android
+
+      - name: Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.12'
+
+      - name: Prepare signing keystore (if configured)
+        shell: bash
+        run: |
+          if [ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > /tmp/koda-release.keystore
+            echo "ANDROID_KEYSTORE_PATH=/tmp/koda-release.keystore" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=${{ secrets.ANDROID_KEY_ALIAS }}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=${{ secrets.ANDROID_KEY_PASSWORD }}" >> "$GITHUB_ENV"
+            echo "HAS_KEYSTORE=true" >> "$GITHUB_ENV"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 no está configurado; se generará APK firmado con clave debug temporal."
+            echo "HAS_KEYSTORE=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Android APK
+        working-directory: android
+        shell: bash
+        run: |
+          chmod +x gradlew
+          if [ "$HAS_KEYSTORE" = "true" ]; then
+            ./gradlew assembleRelease --no-daemon
+            APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n1)
+          else
+            ./gradlew assembleDebug --no-daemon
+            APK=$(find app/build/outputs/apk/debug -name "*.apk" | head -n1)
+          fi
+          mkdir -p ../dist
+          cp "$APK" "../dist/Koda-${{ steps.ver.outputs.version }}-android-arm64.apk"
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-android
+          path: dist/Koda-${{ steps.ver.outputs.version }}-android-arm64.apk
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [windows-release, android-release]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and unified latest.json
+        shell: bash
+        run: |
+          VER="${{ needs.windows-release.outputs.version }}"
+          V_CODE="${{ needs.android-release.outputs.version_code }}"
+          REPO="${{ github.repository }}"
+          REF="${{ github.ref_name }}"
+          TAG=$([[ "$REF" == v* ]] && echo "$REF" || echo "v$VER")
+
+          WIN_UPDATE="Koda-${VER}-windows-x64-update.zip"
+          ANDROID_APK="Koda-${VER}-android-arm64.apk"
+
+          cd artifacts
+          sha256sum Koda-* > SHA256SUMS.txt
+
+          WIN_SHA=$(sha256sum "$WIN_UPDATE" | awk '{print $1}')
+          WIN_SIZE=$(stat -c%s "$WIN_UPDATE")
+          AND_SHA=$(sha256sum "$ANDROID_APK" | awk '{print $1}')
+          AND_SIZE=$(stat -c%s "$ANDROID_APK")
+          NOTES=$(git log -1 --pretty=%B | jq -Rs .)
+
+          cat > latest.json <<EOF
+          {
+            "version": "${VER}",
+            "notes": ${NOTES},
+            "windows": {
+              "url": "https://github.com/${REPO}/releases/download/${TAG}/${WIN_UPDATE}",
+              "sha256": "${WIN_SHA}",
+              "size": ${WIN_SIZE}
+            },
+            "android": {
+              "url": "https://github.com/${REPO}/releases/download/${TAG}/${ANDROID_APK}",
+              "sha256": "${AND_SHA}",
+              "size": ${AND_SIZE},
+              "versionCode": ${V_CODE}
             }
           }
-          $json = $manifest | ConvertTo-Json -Depth 4
-          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-          [System.IO.File]::WriteAllText((Join-Path $PWD "dist\latest.json"), $json, $utf8NoBom)
+          EOF
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.ver.outputs.version }}
-          name: Koda v${{ steps.ver.outputs.version }}
+          tag_name: v${{ needs.windows-release.outputs.version }}
+          name: Koda v${{ needs.windows-release.outputs.version }}
           generate_release_notes: true
           files: |
-            dist/Koda-${{ steps.ver.outputs.version }}-windows-x64-update.zip
-            dist/Koda-${{ steps.ver.outputs.version }}-windows-x64-portable.zip
-            dist/SHA256SUMS.txt
-            dist/latest.json
+            artifacts/Koda-${{ needs.windows-release.outputs.version }}-windows-x64-update.zip
+            artifacts/Koda-${{ needs.windows-release.outputs.version }}-windows-x64-portable.zip
+            artifacts/Koda-${{ needs.windows-release.outputs.version }}-android-arm64.apk
+            artifacts/SHA256SUMS.txt
+            artifacts/latest.json

@@ -59,16 +59,49 @@ Todos los archivos de configuración, caché y datos pasan por `paths::{config, 
 
 ---
 
-## 4. Invariantes críticas al compilar para Android
+## 4. Invariantes y compilación en Android (Fase 2B)
 
-1. **`.cargo/config.toml`**: contiene `GGML_AVX2=ON` y flags `/MT` de MSVC para `whisper-rs-sys` (y `LIBCLANG_PATH=tools/libclang`). Al compilar para `aarch64-linux-android`, debe hacerse con `--no-default-features --features android` (sin `voice`) y limpiando/aislando esas variables de entorno x86-MSVC en el script de build Android o `android/` crate.
-2. **Parches de `vendor/i-slint-backend-winit`**: están acotados a Windows (`#[cfg(target_os = "windows")]`) y no aplican en `android-activity`.
-3. **JSON sin BOM**: todo archivo de estado (`settings.json`, `playlists.json`) debe escribirse siempre en UTF-8 sin BOM.
+### Puente Rust ↔ Kotlin (`src/android.rs` + `android/app/src/main/java/com/koda/player/`)
+
+- **`Cargo.toml` y división `lib`/`bin`**: `[lib]` (`zuno_vlc`, `crate-type = ["rlib", "cdylib"]`) reside en `src/lib.rs` (expone `main_desktop`, `run_app` y `android_main`), mientras `src/main.rs` es un wrapper de escritorio y la feature `android` activa `slint/backend-android-activity-06`, `jni 0.22`, `ndk 0.9` y `rquickjs-sys/bindgen`.
+- **TLS puro en Rust (`rustls`)**: `rustypipe` se configuró con `default-features = false, features = ["rustls-tls-webpki-roots"]` para evitar dependencias de OpenSSL al cruzar a `aarch64-linux-android`.
+- **`MainActivity.kt` (`NativeActivity`)**: aplica edge-to-edge `WindowInsets` hacia Slint (`nativeSetInsets`), maneja el botón/gesto Atrás mediante `nativeOnBackPressed()` (con `moveTaskToBack(true)` como respaldo para seguir reproduciendo en segundo plano) y solicita permisos en tiempo de ejecución (`READ_MEDIA_AUDIO` / `READ_EXTERNAL_STORAGE` y `POST_NOTIFICATIONS`).
+- **`KodaBridge.kt`**: inicializa y retiene un singleton `LibVLC` pasando `mInstance` a `vlc::init_from_raw`, resuelve audio de YouTube vía `YouTubeExtractor`, consulta carpetas de música en `MediaStore`/`Music`/`Downloads`, gestiona el portapapeles y lanza actualizaciones `.apk` mediante `FileProvider` + `REQUEST_INSTALL_PACKAGES`.
+- **`YouTubeExtractor.kt`**: implementa `Downloader` de `NewPipeExtractor` (`v0.24.5`) con `OkHttp` + desugaring (`desugar_jdk_libs_nio:2.1.4`) y selecciona el stream `OPUS` o `M4A` de mayor bitrate que `src/youtube.rs` lee hacia `StreamBuffer`.
+- **`KodaPlaybackService.kt`**: servicio en primer plano (`foregroundServiceType="mediaPlayback"`) con `MediaSessionCompat`, notificación `MediaStyle`, foco de audio y pausa automática al desconectar auriculares (`ACTION_AUDIO_BECOMING_NOISY`).
+
+### Compilación local del APK
+
+```powershell
+.\scripts\build-android.ps1            # Debug APK -> android\app\build\outputs\apk\debug\app-debug.apk
+.\scripts\build-android.ps1 -Release   # Release APK (usa ANDROID_KEYSTORE_* si están definidos)
+```
+
+Invariantes importantes que resuelve `scripts/build-android.ps1` (y `.github/workflows/release.yml`):
+1. **`.cargo/config.toml`**: limpia las variables x86/MSVC (`GGML_*`, `CMAKE_*`) antes de ejecutar `cargo ndk -t arm64-v8a -P 26`.
+2. **`ANDROID_JAR` explícito**: `cargo ndk -P 26` exporta `ANDROID_PLATFORM=26`; definir `ANDROID_JAR` apuntando a `platforms/android-35/android.jar` permite compilar `i-slint-backend-android-activity` sin instalar el SDK platform 26.
+3. **`rquickjs-sys/bindgen`**: requiere `CLANG_PATH` y `C_INCLUDE_PATH` apuntando a Clang 18 del NDK (`lib/clang/18/include`) para localizar `<stdbool.h>` al generar bindings para `aarch64-linux-android`.
+4. **Parches de `vendor/i-slint-backend-winit`**: están acotados a Windows (`#[cfg(target_os = "windows")]`) y no aplican en `android-activity`.
+5. **JSON sin BOM**: todo archivo de estado (`settings.json`, `playlists.json`) debe escribirse siempre en UTF-8 sin BOM.
+
+### Firma de APKs para GitHub Releases
+
+Para que la auto-actualización in-app en Android pueda reemplazar versiones anteriores sin desinstalar, firma los releases con un keystore permanente:
+
+```powershell
+keytool -genkey -v -keystore koda-release.keystore -alias koda -keyalg RSA -keysize 2048 -validity 10000
+```
+
+Configura en GitHub (*Settings → Secrets and variables → Actions*):
+- `ANDROID_KEYSTORE_BASE64`: archivo `.keystore` codificado en base64.
+- `ANDROID_KEYSTORE_PASSWORD`: contraseña del keystore.
+- `ANDROID_KEY_ALIAS`: alias (p. ej. `koda`).
+- `ANDROID_KEY_PASSWORD`: contraseña de la clave.
 
 ---
 
 ## 5. Checklist de fases
 
 - [x] **Fase 1**: Git + `paths.rs` + `update.rs` (Windows in-place + `latest.json` multiplataforma) + `package.ps1` + `.github/workflows/release.yml`.
-- [x] **Fase 2A**: `docs/UPDATES.md` + `docs/ANDROID-PORT.md`, extraer `src/intent.rs`, modularizar `Cargo.toml` (`desktop`/`voice`/`visualizer`), separar `ui/desktop.slint`, hacer `src/vlc.rs` compatible con `libvlc.so`, y aislar `src/main.rs` / `src/platform.rs` / `src/spectrum.rs` para compilar `--no-default-features` (`47 passed`) y Windows por defecto (`50 passed`).
-- [ ] **Fase 2B** *(en curso)*: Proyecto `android/` (Gradle + Kotlin + `android-activity`), puente JNI (`LibVLC`, `MediaSessionService`, `MediaStore`/SAF, `NewPipeExtractor`, `PackageInstaller`, `WindowInsets`), `cargo-ndk` para `aarch64-linux-android`, pruebas en emulador/dispositivo con `android` CLI / `adb` y job `android-release` en `.github/workflows/release.yml`.
+- [x] **Fase 2A**: `docs/UPDATES.md` + `docs/ANDROID-PORT.md`, extraer `src/intent.rs`, modularizar `Cargo.toml` (`desktop`/`voice`/`visualizer`), separar `ui/desktop.slint`, hacer `src/vlc.rs` compatible con `libvlc.so`, y aislar `src/lib.rs` / `src/platform.rs` / `src/spectrum.rs` para compilar `--no-default-features` y Windows por defecto.
+- [x] **Fase 2B**: División `src/lib.rs` + `src/main.rs`, `src/android.rs` (puente JNI), integración en `youtube.rs` / `update.rs` / `lib.rs`, proyecto `android/` completo (`LibVLC`, `NewPipeExtractor`, `KodaPlaybackService`, `FileProvider`, wrapper Gradle 8.12), `scripts/build-android.ps1` (APK debug `41.43 MB` con `libzuno_vlc.so`, `libvlc.so`, `libvlcjni.so`, `libc++_shared.so`) y workflow CI de 3 jobs en `.github/workflows/release.yml`.

@@ -1,0 +1,375 @@
+//! Android runtime bridge (JNI): LibVLC instance handoff, NewPipeExtractor audio URLs,
+//! MediaSession foreground service updates, MediaStore directories, WindowInsets, Back button,
+//! and PackageInstaller / FileProvider APK updates.
+
+use std::ffi::c_void;
+use std::mem::ManuallyDrop;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, OnceLock};
+use std::time::Duration;
+
+use jni::objects::{JClass, JObject, JString, JValue, JValueOwned, Reference as _};
+use jni::refs::Global;
+use jni::sys::{jboolean, jfloat, jint, jlong, JNI_FALSE, JNI_TRUE};
+use jni::vm::JavaVM;
+use jni::{jni_sig, jni_str, Env, EnvUnowned};
+
+use crate::engine::Command;
+use crate::{paths, vlc, with_app};
+
+struct BridgeState {
+    vm: JavaVM,
+    bridge_class: Global<JClass<'static>>,
+    activity: Global<JObject<'static>>,
+}
+
+static STATE: OnceLock<BridgeState> = OnceLock::new();
+
+fn jstring_from_val(env: &Env<'_>, val: JValueOwned<'_>) -> Result<String, String> {
+    match val {
+        JValueOwned::Object(obj) => {
+            if obj.is_null() {
+                return Ok(String::new());
+            }
+            let cast = env.as_cast::<JString>(&obj).map_err(|e| format!("JNI string cast: {e}"))?;
+            cast.try_to_string(env).map_err(|e| format!("JNI string read: {e}"))
+        }
+        other => Err(format!("Tipo JNI inesperado: {}", other.type_name())),
+    }
+}
+
+/// Initializes paths, Kotlin `KodaBridge`, and the shared `LibVLC` instance at app startup.
+pub fn init_runtime(app: &slint::android::AndroidApp) {
+    let fallback_root = app.internal_data_path().unwrap_or_else(|| PathBuf::from("/data/user/0/com.koda.player/files"));
+    let fallback_cache = fallback_root.join("cache");
+
+    let vm_ptr = app.vm_as_ptr();
+    let act_ptr = app.activity_as_ptr();
+    if vm_ptr.is_null() || act_ptr.is_null() {
+        let _ = paths::init_roots(fallback_root.clone(), fallback_cache, fallback_root);
+        return;
+    }
+
+    let vm = unsafe { JavaVM::from_raw(vm_ptr.cast()) };
+    let init_res: Result<(), jni::errors::Error> = vm.attach_current_thread(|env| {
+        let act_local = ManuallyDrop::new(unsafe { JObject::from_raw(env, act_ptr.cast()) });
+        let activity = env.new_global_ref(&*act_local)?;
+
+        let loader_val = env.call_method(
+            activity.as_ref(),
+            jni_str!("getClassLoader"),
+            jni_sig!("()Ljava/lang/ClassLoader;"),
+            &[],
+        )?;
+        let JValueOwned::Object(loader_obj) = loader_val else {
+            return Err(jni::errors::Error::NullPtr("getClassLoader"));
+        };
+        let cls_name = JString::from_str(env, "com.koda.player.KodaBridge")?;
+        let cls_val = env.call_method(
+            &loader_obj,
+            jni_str!("loadClass"),
+            jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+            &[JValue::Object(cls_name.as_ref())],
+        )?;
+        let JValueOwned::Object(cls_obj) = cls_val else {
+            return Err(jni::errors::Error::NullPtr("loadClass KodaBridge"));
+        };
+        let bridge_local = unsafe { JClass::kind_from_raw(cls_obj.into_raw()) };
+        let bridge_class = env.new_global_ref(&bridge_local)?;
+
+        let info_val = env.call_static_method(
+            &bridge_class,
+            jni_str!("initApp"),
+            jni_sig!("(Landroid/app/Activity;)Ljava/lang/String;"),
+            &[JValue::Object(activity.as_ref())],
+        )?;
+        if let Ok(info) = jstring_from_val(env, info_val) {
+            let mut lines = info.lines();
+            let files_dir = lines.next().filter(|s| !s.is_empty()).map(PathBuf::from);
+            let cache_dir = lines.next().filter(|s| !s.is_empty()).map(PathBuf::from);
+            let vlc_ptr = lines.next().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0);
+            if let (Some(files), Some(cache)) = (files_dir, cache_dir) {
+                let _ = paths::init_roots(files.clone(), cache, files);
+            }
+            if vlc_ptr != 0 {
+                let _ = vlc::init_from_raw(vlc_ptr as *mut c_void);
+            }
+        }
+
+        let _ = STATE.set(BridgeState {
+            vm: vm.clone(),
+            bridge_class,
+            activity,
+        });
+        Ok(())
+    });
+    let _ = init_res;
+    let _ = paths::init_roots(fallback_root.clone(), fallback_cache, fallback_root);
+}
+
+fn with_bridge<T>(
+    f: impl FnOnce(&mut Env<'_>, &JClass<'static>, &JObject<'static>) -> Result<T, String>,
+) -> Result<T, String> {
+    let state = STATE.get().ok_or_else(|| "Android bridge no inicializado".to_string())?;
+    let outer: Result<Result<T, String>, jni::errors::Error> =
+        state.vm.attach_current_thread(|env| Ok(f(env, state.bridge_class.as_ref(), state.activity.as_ref())));
+    match outer {
+        Ok(inner) => inner,
+        Err(err) => Err(format!("JNI attach: {err}")),
+    }
+}
+
+/// Resolves a YouTube audio stream URL through Kotlin's `NewPipeExtractor`.
+pub fn resolve_youtube_audio(video_id: &str, prefer_opus: bool) -> Result<String, String> {
+    with_bridge(|env, bridge, _| {
+        let id = JString::from_str(env, video_id).map_err(|e| e.to_string())?;
+        let val = env
+            .call_static_method(
+                bridge,
+                jni_str!("resolveYouTubeAudio"),
+                jni_sig!("(Ljava/lang/String;Z)Ljava/lang/String;"),
+                &[JValue::Object(id.as_ref()), JValue::Bool(if prefer_opus { JNI_TRUE } else { JNI_FALSE })],
+            )
+            .map_err(|e| format!("Error llamando a NewPipeExtractor: {e}"))?;
+        let res = jstring_from_val(env, val)?;
+        if let Some(url) = res.strip_prefix("OK:") {
+            if !url.is_empty() {
+                return Ok(url.to_string());
+            }
+        }
+        Err(res.strip_prefix("ERR:").unwrap_or(&res).to_string())
+    })
+}
+
+/// Updates Android's `MediaSessionService` notification and lock-screen metadata.
+pub fn update_media_session(
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_ms: i64,
+    position_ms: i64,
+    playing: bool,
+    art: &str,
+) {
+    let _ = with_bridge(|env, bridge, _| {
+        let j_title = JString::from_str(env, title).map_err(|e| e.to_string())?;
+        let j_artist = JString::from_str(env, artist).map_err(|e| e.to_string())?;
+        let j_album = JString::from_str(env, album).map_err(|e| e.to_string())?;
+        let j_art = JString::from_str(env, art).map_err(|e| e.to_string())?;
+        env.call_static_method(
+            bridge,
+            jni_str!("updatePlayback"),
+            jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JJZLjava/lang/String;)V"),
+            &[
+                JValue::Object(j_title.as_ref()),
+                JValue::Object(j_artist.as_ref()),
+                JValue::Object(j_album.as_ref()),
+                JValue::Long(duration_ms),
+                JValue::Long(position_ms),
+                JValue::Bool(if playing { JNI_TRUE } else { JNI_FALSE }),
+                JValue::Object(j_art.as_ref()),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
+/// Discovers readable music directories via `MediaStore` / public Music & Download folders.
+pub fn music_dirs() -> Vec<PathBuf> {
+    with_bridge(|env, bridge, _| {
+        let val = env
+            .call_static_method(
+                bridge,
+                jni_str!("getMusicDirs"),
+                jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )
+            .map_err(|e| e.to_string())?;
+        let raw = jstring_from_val(env, val)?;
+        Ok(raw
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .collect())
+    })
+    .unwrap_or_default()
+}
+
+pub fn request_storage_permission() {
+    let _ = with_bridge(|env, bridge, _| {
+        env.call_static_method(bridge, jni_str!("requestAudioPermission"), jni_sig!("()V"), &[])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
+pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    with_bridge(|env, bridge, _| {
+        let j_text = JString::from_str(env, text).map_err(|e| e.to_string())?;
+        let val = env
+            .call_static_method(
+                bridge,
+                jni_str!("copyToClipboard"),
+                jni_sig!("(Ljava/lang/String;)Z"),
+                &[JValue::Object(j_text.as_ref())],
+            )
+            .map_err(|e| e.to_string())?;
+        match val {
+            JValueOwned::Bool(ok) if ok == JNI_TRUE => Ok(()),
+            _ => Err("El sistema rechazó copiar al portapapeles".into()),
+        }
+    })
+}
+
+pub fn install_apk(apk_path: &Path) -> Result<String, String> {
+    with_bridge(|env, bridge, _| {
+        let j_path = JString::from_str(env, apk_path.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
+        let val = env
+            .call_static_method(
+                bridge,
+                jni_str!("installApk"),
+                jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
+                &[JValue::Object(j_path.as_ref())],
+            )
+            .map_err(|e| format!("No se pudo abrir el instalador APK: {e}"))?;
+        let status = jstring_from_val(env, val)?;
+        if status == "OK" {
+            Ok(String::new())
+        } else if let Some(msg) = status.strip_prefix("PERMISSION:") {
+            Err(msg.to_string())
+        } else {
+            Err(status.strip_prefix("ERR:").unwrap_or(&status).to_string())
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Kotlin -> Rust JNI callbacks (`com.koda.player.KodaBridge`)
+// ---------------------------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_koda_player_KodaBridge_nativeSetInsets<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    top: jfloat,
+    bottom: jfloat,
+    left: jfloat,
+    right: jfloat,
+) {
+    let _ = unowned_env.with_env(|_| -> Result<(), jni::errors::Error> {
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(|app| {
+                if let Some(ui) = app.ui() {
+                    ui.set_inset_top(top);
+                    ui.set_inset_bottom(bottom);
+                    ui.set_inset_left(left);
+                    ui.set_inset_right(right);
+                }
+            });
+        });
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_koda_player_KodaBridge_nativeMediaAction<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    code: jint,
+) {
+    let _ = unowned_env.with_env(|_| -> Result<(), jni::errors::Error> {
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(|app| match code {
+                0 => app.toggle_play(),
+                1 => {
+                    if !app.playing {
+                        app.toggle_play();
+                    }
+                }
+                2 => {
+                    if app.playing {
+                        app.engine.send(Command::Pause);
+                    }
+                }
+                3 => app.next(),
+                4 => app.previous(),
+                5 => app.engine.send(Command::Stop),
+                _ => {}
+            });
+        });
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_koda_player_KodaBridge_nativeMediaSeek<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    position_ms: jlong,
+) {
+    let _ = unowned_env.with_env(|_| -> Result<(), jni::errors::Error> {
+        let seconds = (position_ms.max(0) as f64) / 1000.0;
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(|app| app.engine.send(Command::Seek(seconds)));
+        });
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_koda_player_KodaBridge_nativeOnBackPressed<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> jboolean {
+    let outcome = unowned_env.with_env(|_| -> Result<jboolean, jni::errors::Error> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let dispatched = slint::invoke_from_event_loop(move || {
+            let mut handled = false;
+            with_app(|app| {
+                if let Some(ui) = app.ui() {
+                    handled = ui.invoke_system_back();
+                }
+            });
+            let _ = tx.send(handled);
+        });
+        if dispatched.is_err() {
+            return Ok(JNI_FALSE);
+        }
+        let handled = rx.recv_timeout(Duration::from_millis(500)).unwrap_or(false);
+        Ok(if handled { JNI_TRUE } else { JNI_FALSE })
+    });
+    outcome.resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_koda_player_KodaBridge_nativeOnLibraryPermissionGranted<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) {
+    let _ = unowned_env.with_env(|_| -> Result<(), jni::errors::Error> {
+        let _ = slint::invoke_from_event_loop(|| {
+            with_app(|app| {
+                let dirs = music_dirs();
+                let mut added = false;
+                for dir in dirs {
+                    if !app.settings.library_roots.contains(&dir) {
+                        app.settings.library_roots.push(dir);
+                        added = true;
+                    }
+                }
+                if added {
+                    app.persist_soon();
+                    app.push_settings();
+                }
+                if app.dir.is_none() {
+                    app.dir = app.settings.library_roots.first().cloned();
+                }
+                app.rescan();
+            });
+        });
+        Ok(())
+    });
+}

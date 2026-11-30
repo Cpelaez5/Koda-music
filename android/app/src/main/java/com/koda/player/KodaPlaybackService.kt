@@ -1,0 +1,290 @@
+package com.koda.player
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.os.Build
+import android.os.IBinder
+import android.support.v4.media.MediaMetadataCompat
+import android.support.v4.media.session.MediaSessionCompat
+import android.support.v4.media.session.PlaybackStateCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.media.app.NotificationCompat.MediaStyle
+import androidx.media.session.MediaButtonReceiver
+import java.io.File
+import java.net.URL
+import java.util.concurrent.Executors
+
+class KodaPlaybackService : Service() {
+    companion object {
+        private const val CHANNEL_ID = "koda_playback"
+        private const val NOTIF_ID = 1001
+
+        private const val EXTRA_TITLE = "title"
+        private const val EXTRA_ARTIST = "artist"
+        private const val EXTRA_ALBUM = "album"
+        private const val EXTRA_DURATION = "duration"
+        private const val EXTRA_POSITION = "position"
+        private const val EXTRA_PLAYING = "playing"
+        private const val EXTRA_ART = "art"
+
+        private const val ACTION_PREV = "com.koda.player.ACTION_PREV"
+        private const val ACTION_TOGGLE = "com.koda.player.ACTION_TOGGLE"
+        private const val ACTION_NEXT = "com.koda.player.ACTION_NEXT"
+
+        fun update(
+            ctx: Context,
+            title: String,
+            artist: String,
+            album: String,
+            durationMs: Long,
+            positionMs: Long,
+            playing: Boolean,
+            art: String,
+        ) {
+            val intent = Intent(ctx, KodaPlaybackService::class.java).apply {
+                putExtra(EXTRA_TITLE, title)
+                putExtra(EXTRA_ARTIST, artist)
+                putExtra(EXTRA_ALBUM, album)
+                putExtra(EXTRA_DURATION, durationMs)
+                putExtra(EXTRA_POSITION, positionMs)
+                putExtra(EXTRA_PLAYING, playing)
+                putExtra(EXTRA_ART, art)
+            }
+            if (playing) {
+                ContextCompat.startForegroundService(ctx, intent)
+            } else {
+                runCatching { ctx.startService(intent) }
+            }
+        }
+    }
+
+    private lateinit var session: MediaSessionCompat
+    private lateinit var audioManager: AudioManager
+    private var focusRequest: AudioFocusRequest? = null
+    private val artExecutor = Executors.newSingleThreadExecutor()
+
+    private var currentTitle = "Koda"
+    private var currentArtist = ""
+    private var currentAlbum = ""
+    private var currentDuration = 0L
+    private var currentPosition = 0L
+    private var currentPlaying = false
+    private var currentArtKey = ""
+    private var currentArtBitmap: Bitmap? = null
+
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                KodaBridge.safeMediaAction(2) // pause
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        createChannel()
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+        session = MediaSessionCompat(this, "KodaSession").apply {
+            setCallback(object : MediaSessionCompat.Callback() {
+                override fun onPlay() = KodaBridge.safeMediaAction(1)
+                override fun onPause() = KodaBridge.safeMediaAction(2)
+                override fun onSkipToNext() = KodaBridge.safeMediaAction(3)
+                override fun onSkipToPrevious() = KodaBridge.safeMediaAction(4)
+                override fun onStop() = KodaBridge.safeMediaAction(5)
+                override fun onSeekTo(pos: Long) = KodaBridge.safeMediaSeek(pos)
+            })
+            isActive = true
+        }
+
+        val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(noisyReceiver, filter, RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(noisyReceiver, filter)
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        MediaButtonReceiver.handleIntent(session, intent)
+        when (intent?.action) {
+            ACTION_PREV -> KodaBridge.safeMediaAction(4)
+            ACTION_TOGGLE -> KodaBridge.safeMediaAction(0)
+            ACTION_NEXT -> KodaBridge.safeMediaAction(3)
+            else -> if (intent != null && intent.hasExtra(EXTRA_TITLE)) {
+                currentTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "Koda" }
+                currentArtist = intent.getStringExtra(EXTRA_ARTIST).orEmpty()
+                currentAlbum = intent.getStringExtra(EXTRA_ALBUM).orEmpty()
+                currentDuration = intent.getLongExtra(EXTRA_DURATION, 0L)
+                currentPosition = intent.getLongExtra(EXTRA_POSITION, 0L)
+                currentPlaying = intent.getBooleanExtra(EXTRA_PLAYING, false)
+                val art = intent.getStringExtra(EXTRA_ART).orEmpty()
+
+                if (currentPlaying) requestAudioFocus()
+                updateSessionAndNotification()
+
+                if (art != currentArtKey) {
+                    currentArtKey = art
+                    if (art.isBlank()) {
+                        currentArtBitmap = null
+                    } else {
+                        loadArtAsync(art)
+                    }
+                }
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        runCatching { unregisterReceiver(noisyReceiver) }
+        abandonAudioFocus()
+        artExecutor.shutdownNow()
+        session.release()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun requestAudioFocus() {
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(attrs)
+            .setOnAudioFocusChangeListener { change ->
+                when (change) {
+                    AudioManager.AUDIOFOCUS_LOSS,
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> KodaBridge.safeMediaAction(2)
+                }
+            }
+            .build()
+        focusRequest = req
+        audioManager.requestAudioFocus(req)
+    }
+
+    private fun abandonAudioFocus() {
+        focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        focusRequest = null
+    }
+
+    private fun loadArtAsync(art: String) {
+        artExecutor.execute {
+            val bmp = runCatching {
+                if (art.startsWith("http://") || art.startsWith("https://")) {
+                    URL(art).openStream().use { BitmapFactory.decodeStream(it) }
+                } else {
+                    val file = File(art.removePrefix("file://"))
+                    if (file.isFile) BitmapFactory.decodeFile(file.absolutePath) else null
+                }
+            }.getOrNull()
+            if (art == currentArtKey) {
+                currentArtBitmap = bmp
+                updateSessionAndNotification()
+            }
+        }
+    }
+
+    private fun updateSessionAndNotification() {
+        val state = if (currentPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
+        val actions = PlaybackStateCompat.ACTION_PLAY or
+            PlaybackStateCompat.ACTION_PAUSE or
+            PlaybackStateCompat.ACTION_PLAY_PAUSE or
+            PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+            PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+            PlaybackStateCompat.ACTION_SEEK_TO or
+            PlaybackStateCompat.ACTION_STOP
+
+        session.setPlaybackState(
+            PlaybackStateCompat.Builder()
+                .setActions(actions)
+                .setState(state, currentPosition.coerceAtLeast(0L), if (currentPlaying) 1.0f else 0.0f)
+                .build()
+        )
+
+        val metaBuilder = MediaMetadataCompat.Builder()
+            .putString(MediaMetadataCompat.METADATA_KEY_TITLE, currentTitle)
+            .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, currentArtist)
+            .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, currentAlbum)
+            .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, currentDuration.coerceAtLeast(0L))
+        currentArtBitmap?.let { bmp ->
+            metaBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, bmp)
+        }
+        session.setMetadata(metaBuilder.build())
+
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val prevPi = actionPendingIntent(ACTION_PREV, 1)
+        val togglePi = actionPendingIntent(ACTION_TOGGLE, 2)
+        val nextPi = actionPendingIntent(ACTION_NEXT, 3)
+
+        val notif = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(currentTitle)
+            .setContentText(currentArtist.ifBlank { "Koda" })
+            .setSubText(currentAlbum.ifBlank { null })
+            .setLargeIcon(currentArtBitmap)
+            .setContentIntent(openIntent)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOnlyAlertOnce(true)
+            .setOngoing(currentPlaying)
+            .addAction(android.R.drawable.ic_media_previous, "Anterior", prevPi)
+            .addAction(
+                if (currentPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+                if (currentPlaying) "Pausa" else "Reproducir",
+                togglePi,
+            )
+            .addAction(android.R.drawable.ic_media_next, "Siguiente", nextPi)
+            .setStyle(
+                MediaStyle()
+                    .setMediaSession(session.sessionToken)
+                    .setShowActionsInCompactView(0, 1, 2)
+            )
+            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+
+    private fun actionPendingIntent(action: String, reqCode: Int): PendingIntent =
+        PendingIntent.getService(
+            this,
+            reqCode,
+            Intent(this, KodaPlaybackService::class.java).setAction(action),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+    private fun createChannel() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "Reproducción de Koda",
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(channel)
+    }
+}

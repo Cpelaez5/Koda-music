@@ -1,4 +1,4 @@
-﻿# Arma Koda listo para copiar a cualquier PC con Windows 10/11 (x64), sin instalar nada.
+# Arma Koda listo para copiar a cualquier PC con Windows 10/11 (x64), sin instalar nada.
 #
 #   .\package.ps1             -> dist\Koda + dist\Koda-<ver>-windows-x64-update.zip
 #   .\package.ps1 -Portable   -> dist\Koda con TODO incluido + zips update y portable + SHA256SUMS.txt
@@ -24,7 +24,7 @@ if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
 $version = $Matches[1]
 
 # Through cmd: Windows PowerShell 5.1 turns cargo's warnings on stderr into errors.
-cmd /c "cargo build --release"
+cmd /c "cargo build --release --bin zuno-vlc"
 if ($LASTEXITCODE -ne 0) { throw "La compilación falló" }
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"

@@ -65,6 +65,7 @@ pub(crate) fn upscale(url: &str) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// Where yt-dlp is kept: next to the exe (packaged), the app's bin folder, or PATH.
+#[cfg(not(target_os = "android"))]
 pub fn ytdlp_path() -> Option<PathBuf> {
     crate::platform::tool("yt-dlp.exe").or_else(|| {
         let local = crate::paths::data().join("bin").join("yt-dlp.exe");
@@ -74,12 +75,14 @@ pub fn ytdlp_path() -> Option<PathBuf> {
 
 /// yt-dlp needs a JavaScript runtime for YouTube. A bundled or installed Deno is its default;
 /// otherwise Node, passed with its exact path so a portable copy works without PATH.
+#[cfg(not(target_os = "android"))]
 fn js_runtime() -> Option<String> {
     crate::platform::tool("deno.exe")
         .map(|deno| format!("deno:{}", deno.display()))
         .or_else(|| crate::platform::tool("node.exe").map(|node| format!("node:{}", node.display())))
 }
 
+#[cfg(not(target_os = "android"))]
 fn ytdlp_command() -> Result<Command, String> {
     let exe = ytdlp_path().ok_or("Falta yt-dlp.exe (colócalo junto a la app o en %LOCALAPPDATA%\\zuno-vlc\\bin)")?;
     let mut command = Command::new(exe);
@@ -102,6 +105,7 @@ fn ytdlp_command() -> Result<Command, String> {
     Ok(command)
 }
 
+#[cfg(not(target_os = "android"))]
 fn format_selector(prefer_opus: bool) -> &'static str {
     if prefer_opus {
         "bestaudio[acodec=opus]/bestaudio"
@@ -166,6 +170,7 @@ pub fn prune_cache() {
 /// Keeps yt-dlp current: YouTube changes often, so once a week it updates itself in the
 /// background (a portable copy would otherwise go stale). Silent on failure.
 pub fn update_ytdlp_weekly() {
+    #[cfg(not(target_os = "android"))]
     std::thread::spawn(|| {
         let Some(exe) = ytdlp_path() else { return };
         let age = std::fs::metadata(&exe).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
@@ -263,8 +268,13 @@ fn hidden(command: &mut Command) -> &mut Command {
     command
 }
 
-/// Makes sure the track's audio is in the cache, downloading it with yt-dlp if it never played.
+/// Makes sure the track's audio is in the cache, downloading it if it never played.
 pub fn ensure_cached(id: &str, prefer_opus: bool) -> Result<PathBuf, String> {
+    #[cfg(target_os = "android")]
+    {
+        android_download(id, prefer_opus)
+    }
+    #[cfg(not(target_os = "android"))]
     match download(id, prefer_opus, None) {
         Err(error) if is_bot_check(&error) => download(id, prefer_opus, Some(FALLBACK_CLIENTS)).map_err(|e| explain(&e)),
         other => other.map_err(|e| explain(&e)),
@@ -273,14 +283,17 @@ pub fn ensure_cached(id: &str, prefer_opus: bool) -> Result<PathBuf, String> {
 
 /// YouTube clients tried when the default ones are asked to "confirm you're not a bot". They
 /// are checked separately, so one of them usually still answers.
+#[cfg(not(target_os = "android"))]
 const FALLBACK_CLIENTS: &str = "youtube:player_client=web_music,mweb,android_vr";
 
 /// YouTube's temporary block after many requests in a row from one connection.
+#[cfg(not(target_os = "android"))]
 fn is_bot_check(error: &str) -> bool {
     error.contains("not a bot") || error.contains("Sign in to confirm")
 }
 
 /// yt-dlp's English errors, said plainly.
+#[cfg(not(target_os = "android"))]
 fn explain(error: &str) -> String {
     if is_bot_check(error) {
         "YouTube frenó las descargas desde tu conexión por un rato (pide verificar que no eres un bot). Vuelve a intentarlo en unos minutos".into()
@@ -291,6 +304,36 @@ fn explain(error: &str) -> String {
     }
 }
 
+#[cfg(target_os = "android")]
+fn android_download(id: &str, prefer_opus: bool) -> Result<PathBuf, String> {
+    if let Some(path) = cached(id, prefer_opus) {
+        return Ok(path);
+    }
+    let url = crate::android::resolve_youtube_audio(id, prefer_opus)?;
+    let target = cache_file(id, prefer_opus);
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let partial = target.with_extension("download");
+    let agent: ureq::Agent = ureq::config::Config::builder().timeout_global(Some(Duration::from_secs(120))).build().into();
+    let response = agent
+        .get(&url)
+        .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
+        .call()
+        .map_err(|e| format!("Error descargando audio: {e}"))?;
+    let mut reader = response.into_body().into_reader();
+    let mut out = std::fs::File::create(&partial).map_err(|e| e.to_string())?;
+    std::io::copy(&mut reader, &mut out).map_err(|e| {
+        let _ = std::fs::remove_file(&partial);
+        e.to_string()
+    })?;
+    drop(out);
+    std::fs::rename(&partial, &target).map_err(|e| e.to_string())?;
+    prune_cache();
+    Ok(target)
+}
+
+#[cfg(not(target_os = "android"))]
 fn download(id: &str, prefer_opus: bool, clients: Option<&str>) -> Result<PathBuf, String> {
     if let Some(path) = cached(id, prefer_opus) {
         return Ok(path);
@@ -384,7 +427,16 @@ pub fn save_from_cache(
         return Err("ffmpeg no pudo guardar la canción".into());
     }
 
-    let details = fetch_details(id);
+    let details = {
+        #[cfg(not(target_os = "android"))]
+        {
+            fetch_details(id)
+        }
+        #[cfg(target_os = "android")]
+        {
+            Details::default()
+        }
+    };
     let cover = meta.cover_url.as_deref().and_then(fetch_cover);
     if let Err(error) = write_tags(&target, id, meta, &details, cover) {
         eprintln!("[koda] tags not written for {}: {error}", target.display());
@@ -403,6 +455,7 @@ pub struct Details {
 }
 
 /// Asks yt-dlp for the release metadata (no download). Runs on a background thread.
+#[cfg(not(target_os = "android"))]
 fn fetch_details(id: &str) -> Details {
     let template = "%(release_year,release_date>%Y,upload_date>%Y)s\t%(album)s\t%(album_artist,album_artists.0,artist)s\t%(track_number)s\t%(genre)s";
     let Ok(mut command) = ytdlp_command() else { return Details::default() };
@@ -504,15 +557,46 @@ pub fn save_downloads(map: &std::collections::HashMap<String, PathBuf>) {
     }
 }
 
-/// Starts yt-dlp writing the audio to stdout and returns a buffer VLC can read while it fills.
-/// The size is learned first (through a small side file), so VLC can seek within the stream.
+/// Starts streaming audio into a growing buffer VLC can read while it fills.
 pub fn open(id: &str, prefer_opus: bool) -> Result<Arc<StreamBuffer>, String> {
+    #[cfg(target_os = "android")]
+    {
+        android_open(id, prefer_opus)
+    }
+    #[cfg(not(target_os = "android"))]
     match stream(id, prefer_opus, None) {
         Err(error) if is_bot_check(&error) => stream(id, prefer_opus, Some(FALLBACK_CLIENTS)).map_err(|e| explain(&e)),
         other => other.map_err(|e| explain(&e)),
     }
 }
 
+#[cfg(target_os = "android")]
+fn android_open(id: &str, prefer_opus: bool) -> Result<Arc<StreamBuffer>, String> {
+    let url = crate::android::resolve_youtube_audio(id, prefer_opus)?;
+    let agent: ureq::Agent = ureq::config::Config::builder().timeout_global(Some(Duration::from_secs(120))).build().into();
+    let response = agent
+        .get(&url)
+        .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
+        .call()
+        .map_err(|e| format!("Error abriendo stream: {e}"))?;
+    let size = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(u64::MAX);
+    let reader = response.into_body().into_reader();
+    let buffer = StreamBuffer::new(size, None, Some(cache_file(id, prefer_opus)));
+    let writer = buffer.clone();
+    std::thread::Builder::new()
+        .name("zuno-yt-android".into())
+        .spawn(move || writer.fill_from(reader))
+        .map_err(|e| e.to_string())?;
+    Ok(buffer)
+}
+
+#[cfg(not(target_os = "android"))]
 fn stream(id: &str, prefer_opus: bool, clients: Option<&str>) -> Result<Arc<StreamBuffer>, String> {
     let size_file = std::env::temp_dir().join(format!("zuno-vlc-size-{id}-{}.txt", std::process::id()));
     let _ = std::fs::remove_file(&size_file);
@@ -585,9 +669,10 @@ struct Body {
 
 impl StreamBuffer {
     fn new(size: u64, child: Option<Child>, cache_to: Option<PathBuf>) -> Arc<Self> {
+        let initial = if size == u64::MAX { 256 * 1024 } else { size.min(16 << 20) as usize };
         Arc::new(Self {
             size,
-            state: Mutex::new(Body { bytes: Vec::with_capacity(size.min(64 << 20) as usize), done: false }),
+            state: Mutex::new(Body { bytes: Vec::with_capacity(initial), done: false }),
             ready: Condvar::new(),
             cancelled: AtomicBool::new(false),
             child: Mutex::new(child),

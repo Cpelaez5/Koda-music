@@ -572,45 +572,64 @@ fn download_file(url: &str, dest: &Path, expected_size: Option<u64>, on_progress
 }
 
 fn download_and_stage(info: &ReleaseInfo, on_event: &dyn Fn(Event)) -> Result<(String, String, PathBuf), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let exe_dir = exe.parent().ok_or("No se pudo determinar la carpeta del ejecutable")?.to_path_buf();
-    let writable = check_dir_writable(&exe_dir);
-
     let safe_ver: String = info.version.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_').collect();
-    let zip_path = paths::updates().join(format!("Koda-{safe_ver}.zip"));
 
-    let actual_sha = download_file(&info.url, &zip_path, info.size, &|downloaded, total| {
-        on_event(Event::Downloading { downloaded, total });
-    })?;
-
-    if let Some(expected) = &info.sha256 {
-        if !actual_sha.eq_ignore_ascii_case(expected.trim()) {
-            let _ = fs::remove_file(&zip_path);
-            return Err("La verificación de integridad (SHA-256) falló.".into());
+    #[cfg(target_os = "android")]
+    {
+        let apk_path = paths::updates().join(format!("Koda-{safe_ver}.apk"));
+        let actual_sha = download_file(&info.url, &apk_path, info.size, &|downloaded, total| {
+            on_event(Event::Downloading { downloaded, total });
+        })?;
+        if let Some(expected) = &info.sha256 {
+            if !actual_sha.eq_ignore_ascii_case(expected.trim()) {
+                let _ = fs::remove_file(&apk_path);
+                return Err("La verificación de integridad (SHA-256) falló.".into());
+            }
         }
+        return Ok((info.version.clone(), info.notes.clone(), apk_path));
     }
 
-    if !writable {
-        return Err(format!(
-            "Sin permisos de escritura en {}. La descarga quedó guardada en: {}",
-            exe_dir.display(),
-            zip_path.display()
-        ));
-    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe_dir = exe.parent().ok_or("No se pudo determinar la carpeta del ejecutable")?.to_path_buf();
+        let writable = check_dir_writable(&exe_dir);
 
-    let staged = exe_dir.join(format!(".update-{safe_ver}"));
-    if staged.exists() {
-        let _ = fs::remove_dir_all(&staged);
-    }
-    extract_zip(&zip_path, &staged)?;
-    normalize_staged_root(&staged)?;
+        let zip_path = paths::updates().join(format!("Koda-{safe_ver}.zip"));
 
-    if !staged.join("Koda.exe").is_file() {
-        let _ = fs::remove_dir_all(&staged);
-        return Err("El paquete de actualización no contiene Koda.exe.".into());
-    }
+        let actual_sha = download_file(&info.url, &zip_path, info.size, &|downloaded, total| {
+            on_event(Event::Downloading { downloaded, total });
+        })?;
 
-    Ok((info.version.clone(), info.notes.clone(), staged))
+        if let Some(expected) = &info.sha256 {
+            if !actual_sha.eq_ignore_ascii_case(expected.trim()) {
+                let _ = fs::remove_file(&zip_path);
+                return Err("La verificación de integridad (SHA-256) falló.".into());
+            }
+        }
+
+        if !writable {
+            return Err(format!(
+                "Sin permisos de escritura en {}. La descarga quedó guardada en: {}",
+                exe_dir.display(),
+                zip_path.display()
+            ));
+        }
+
+        let staged = exe_dir.join(format!(".update-{safe_ver}"));
+        if staged.exists() {
+            let _ = fs::remove_dir_all(&staged);
+        }
+        extract_zip(&zip_path, &staged)?;
+        normalize_staged_root(&staged)?;
+
+        if !staged.join("Koda.exe").is_file() {
+            let _ = fs::remove_dir_all(&staged);
+            return Err("El paquete de actualización no contiene Koda.exe.".into());
+        }
+
+        Ok((info.version.clone(), info.notes.clone(), staged))
+    }
 }
 
 pub fn extract_zip(archive_path: &Path, into: &Path) -> Result<(), String> {
@@ -661,6 +680,10 @@ fn normalize_staged_root(staged: &Path) -> Result<(), String> {
 // ---------------------------------------------------------------------------------------------
 
 pub fn cleanup_old_files() {
+    #[cfg(target_os = "android")]
+    {
+        cleanup_old_files_in(&paths::updates());
+    }
     let Ok(exe) = std::env::current_exe() else { return };
     let Some(dir) = exe.parent().map(Path::to_path_buf) else { return };
     cleanup_old_files_in(&dir);
@@ -675,7 +698,7 @@ pub fn cleanup_old_files_in(dir: &Path) {
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        let is_old = name.ends_with(".old.exe") || name.ends_with(".old") || name.starts_with(".update-");
+        let is_old = name.ends_with(".old.exe") || name.ends_with(".old") || name.starts_with(".update-") || (cfg!(target_os = "android") && (name.ends_with(".apk") || name.ends_with(".part")));
         if !is_old {
             continue;
         }
@@ -790,24 +813,33 @@ pub fn apply_to_dir(exe_dir: &Path, staged: &Path) -> Result<(), String> {
 }
 
 pub fn apply_and_restart(staged: &Path, version: &str) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let exe_dir = exe.parent().ok_or("No se pudo determinar la carpeta del ejecutable")?;
-    apply_to_dir(exe_dir, staged)?;
+    #[cfg(target_os = "android")]
+    {
+        let _ = version;
+        return crate::android::install_apk(staged).map(|_| ());
+    }
 
-    // Release the single-instance mutex before launching so the new version can take over.
-    crate::platform::release_single_instance();
+    #[cfg(not(target_os = "android"))]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe_dir = exe.parent().ok_or("No se pudo determinar la carpeta del ejecutable")?;
+        apply_to_dir(exe_dir, staged)?;
 
-    let target = exe_dir.join("Koda.exe");
-    let launch_exe = if target.is_file() { target } else { exe };
-    std::process::Command::new(launch_exe)
-        .args(["--updated", version])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Actualizado, pero no se pudo reiniciar Koda: {e}"))?;
+        // Release the single-instance mutex before launching so the new version can take over.
+        crate::platform::release_single_instance();
 
-    Ok(())
+        let target = exe_dir.join("Koda.exe");
+        let launch_exe = if target.is_file() { target } else { exe };
+        std::process::Command::new(launch_exe)
+            .args(["--updated", version])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Actualizado, pero no se pudo reiniciar Koda: {e}"))?;
+
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
