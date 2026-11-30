@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use libloading::os::windows::{Library, LOAD_WITH_ALTERED_SEARCH_PATH};
+#[cfg(not(windows))]
+use libloading::Library;
 use serde::{Deserialize, Serialize};
 
 type Raw = *mut c_void;
@@ -105,17 +108,45 @@ macro_rules! api {
         #[allow(non_snake_case)]
         struct Api { $($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)* }
         impl Api {
-            unsafe fn load(core: &Library, lib: &Library) -> Result<Self, String> {
+            unsafe fn load(core: Option<&Library>, lib: &Library) -> Result<Self, String> {
                 Ok(Self { $($name: {
                     let symbol = concat!(stringify!($name), "\0").as_bytes();
                     let found = lib.get::<unsafe extern "C" fn($($arg),*) $(-> $ret)?>(symbol)
-                        .or_else(|_| core.get(symbol))
+                        .or_else(|e| match core {
+                            Some(core) => core.get(symbol),
+                            None => Err(e),
+                        })
                         .map_err(|e| format!("{}: {e}", stringify!($name)))?;
                     *found
                 },)* })
             }
         }
     };
+}
+
+#[allow(non_snake_case)]
+struct CoreApi {
+    var_Create: unsafe extern "C" fn(Raw, *const c_char, c_int) -> c_int,
+    var_SetChecked: unsafe extern "C" fn(Raw, *const c_char, c_int, VlcValue) -> c_int,
+    vlc_list_children: unsafe extern "C" fn(Raw) -> *mut VlcList,
+    vlc_list_release: unsafe extern "C" fn(*mut VlcList),
+}
+
+impl CoreApi {
+    unsafe fn try_load(core: Option<&Library>, lib: &Library) -> Option<Self> {
+        let get = |name: &[u8]| -> Option<*const c_void> {
+            lib.get::<*const c_void>(name)
+                .ok()
+                .map(|s| *s)
+                .or_else(|| core.and_then(|c| c.get::<*const c_void>(name).ok().map(|s| *s)))
+        };
+        Some(Self {
+            var_Create: std::mem::transmute(get(b"var_Create\0")?),
+            var_SetChecked: std::mem::transmute(get(b"var_SetChecked\0")?),
+            vlc_list_children: std::mem::transmute(get(b"vlc_list_children\0")?),
+            vlc_list_release: std::mem::transmute(get(b"vlc_list_release\0")?),
+        })
+    }
 }
 
 api! {
@@ -145,20 +176,21 @@ api! {
     libvlc_audio_equalizer_get_preset_name: fn(u32) -> *const c_char;
     libvlc_audio_equalizer_get_band_count: fn() -> u32;
     libvlc_audio_equalizer_get_band_frequency: fn(u32) -> f32;
+    libvlc_audio_equalizer_new: fn() -> Raw;
     libvlc_audio_equalizer_new_from_preset: fn(u32) -> Raw;
     libvlc_audio_equalizer_get_preamp: fn(Raw) -> f32;
+    libvlc_audio_equalizer_set_preamp: fn(Raw, f32) -> c_int;
     libvlc_audio_equalizer_get_amp_at_index: fn(Raw, u32) -> f32;
+    libvlc_audio_equalizer_set_amp_at_index: fn(Raw, f32, u32) -> c_int;
     libvlc_audio_equalizer_release: fn(Raw);
-    var_Create: fn(Raw, *const c_char, c_int) -> c_int;
-    var_SetChecked: fn(Raw, *const c_char, c_int, VlcValue) -> c_int;
-    vlc_list_children: fn(Raw) -> *mut VlcList;
-    vlc_list_release: fn(*mut VlcList);
+    libvlc_media_player_set_equalizer: fn(Raw, Raw) -> c_int;
 }
 
 pub struct Vlc {
     api: Api,
+    core_api: Option<CoreApi>,
     instance: Raw,
-    _libs: (Library, Library),
+    _libs: (Option<Library>, Library),
 }
 
 // libVLC is thread-safe; the instance and player handles may be used from any thread.
@@ -166,11 +198,24 @@ unsafe impl Send for Vlc {}
 unsafe impl Sync for Vlc {}
 
 static VLC: OnceLock<Result<Vlc, String>> = OnceLock::new();
+static RAW_INSTANCE: OnceLock<usize> = OnceLock::new();
+
+/// Allows Android (which initialises `org.videolan.libvlc.LibVLC` on the JVM side) to supply
+/// the native `libvlc_instance_t*` before the audio engine opens its first player.
+#[allow(dead_code)]
+pub fn init_from_raw(instance: *mut c_void) -> Result<(), String> {
+    if instance.is_null() {
+        return Err("Instancia libVLC nula".into());
+    }
+    let _ = RAW_INSTANCE.set(instance as usize);
+    get().map(|_| ())
+}
 
 pub fn get() -> Result<&'static Vlc, String> {
     VLC.get_or_init(Vlc::load).as_ref().map_err(Clone::clone)
 }
 
+#[cfg(windows)]
 fn candidate_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(dir) = std::env::var("ZUNO_VLC_DIR") {
@@ -192,6 +237,7 @@ fn cstring(text: &str) -> CString {
 }
 
 impl Vlc {
+    #[cfg(windows)]
     fn load() -> Result<Self, String> {
         let dir = candidate_dirs()
             .into_iter()
@@ -204,19 +250,54 @@ impl Vlc {
                 .map_err(|e| format!("libvlccore.dll: {e}"))?;
             let lib = Library::load_with_flags(dir.join("libvlc.dll"), LOAD_WITH_ALTERED_SEARCH_PATH)
                 .map_err(|e| format!("libvlc.dll: {e}"))?;
-            let api = Api::load(&core, &lib)?;
-            let args: Vec<CString> = ["--no-video", "--quiet", "--no-osd", "--http-reconnect", "--aout=directsound"]
-                .iter()
-                .map(|arg| cstring(arg))
-                .collect();
-            let argv: Vec<*const c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
-            let instance = (api.libvlc_new)(argv.len() as c_int, argv.as_ptr());
-            if instance.is_null() {
-                let msg = (api.libvlc_errmsg)();
-                let msg = if msg.is_null() { "desconocido".into() } else { CStr::from_ptr(msg).to_string_lossy().into_owned() };
-                return Err(format!("libVLC no pudo iniciar: {msg}"));
-            }
-            Ok(Self { api, instance, _libs: (core, lib) })
+            let api = Api::load(Some(&core), &lib)?;
+            let core_api = CoreApi::try_load(Some(&core), &lib);
+            let instance = if let Some(&raw) = RAW_INSTANCE.get() {
+                raw as Raw
+            } else {
+                let args: Vec<CString> = ["--no-video", "--quiet", "--no-osd", "--http-reconnect", "--aout=directsound"]
+                    .iter()
+                    .map(|arg| cstring(arg))
+                    .collect();
+                let argv: Vec<*const c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
+                let instance = (api.libvlc_new)(argv.len() as c_int, argv.as_ptr());
+                if instance.is_null() {
+                    let msg = (api.libvlc_errmsg)();
+                    let msg = if msg.is_null() { "desconocido".into() } else { CStr::from_ptr(msg).to_string_lossy().into_owned() };
+                    return Err(format!("libVLC no pudo iniciar: {msg}"));
+                }
+                instance
+            };
+            Ok(Self { api, core_api, instance, _libs: (Some(core), lib) })
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn load() -> Result<Self, String> {
+        unsafe {
+            let lib = ["libvlc.so", "libvlc.so.5", "libvlc.dylib"]
+                .into_iter()
+                .find_map(|name| Library::new(name).ok())
+                .ok_or("No se pudo cargar libvlc")?;
+            let api = Api::load(None, &lib)?;
+            let core_api = CoreApi::try_load(None, &lib);
+            let instance = if let Some(&raw) = RAW_INSTANCE.get() {
+                raw as Raw
+            } else {
+                let args: Vec<CString> = ["--no-video", "--quiet", "--no-osd", "--http-reconnect"]
+                    .iter()
+                    .map(|arg| cstring(arg))
+                    .collect();
+                let argv: Vec<*const c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
+                let instance = (api.libvlc_new)(argv.len() as c_int, argv.as_ptr());
+                if instance.is_null() {
+                    let msg = (api.libvlc_errmsg)();
+                    let msg = if msg.is_null() { "desconocido".into() } else { CStr::from_ptr(msg).to_string_lossy().into_owned() };
+                    return Err(format!("libVLC no pudo iniciar: {msg}"));
+                }
+                instance
+            };
+            Ok(Self { api, core_api, instance, _libs: (None, lib) })
         }
     }
 
@@ -429,27 +510,31 @@ impl Player {
     }
 
     fn declare_effect_vars(&self) {
+        let Some(core) = &self.vlc.core_api else { return };
         unsafe {
-            (self.vlc.api.var_Create)(self.mp, c"equalizer-vlcfreqs".as_ptr(), VAR_BOOL);
+            (core.var_Create)(self.mp, c"equalizer-vlcfreqs".as_ptr(), VAR_BOOL);
             for (name, _) in Effects::default().float_vars() {
-                (self.vlc.api.var_Create)(self.mp, cstring(name).as_ptr(), VAR_FLOAT);
+                (core.var_Create)(self.mp, cstring(name).as_ptr(), VAR_FLOAT);
             }
         }
     }
 
     unsafe fn set_float(&self, object: Raw, name: &str, value: f32) {
+        let Some(core) = &self.vlc.core_api else { return };
         let name = cstring(name);
-        (self.vlc.api.var_SetChecked)(object, name.as_ptr(), VAR_FLOAT, VlcValue { f_float: value });
+        (core.var_SetChecked)(object, name.as_ptr(), VAR_FLOAT, VlcValue { f_float: value });
     }
 
     unsafe fn set_string(&self, object: Raw, name: &str, value: &str) {
+        let Some(core) = &self.vlc.core_api else { return };
         let (name, value) = (cstring(name), cstring(value));
-        (self.vlc.api.var_SetChecked)(object, name.as_ptr(), VAR_STRING, VlcValue { psz_string: value.as_ptr() });
+        (core.var_SetChecked)(object, name.as_ptr(), VAR_STRING, VlcValue { psz_string: value.as_ptr() });
     }
 
     /// The live `audio output` child of this player, if it has been created yet.
     unsafe fn with_aout(&self, apply: impl FnOnce(Raw)) {
-        let list = (self.vlc.api.vlc_list_children)(self.mp);
+        let Some(core) = &self.vlc.core_api else { return };
+        let list = (core.vlc_list_children)(self.mp);
         if list.is_null() {
             return;
         }
@@ -462,12 +547,32 @@ impl Player {
         if let Some(aout) = aout {
             apply(aout);
         }
-        (self.vlc.api.vlc_list_release)(list);
+        (core.vlc_list_release)(list);
     }
 
     /// Pushes every effect parameter. Moving a slider retunes the running filter in place; only
     /// switching an effect on or off rebuilds VLC's filter chain (as VLC's own checkboxes do).
+    /// When `libvlccore` internal symbols are unavailable (e.g. Android `libvlc.so`), falls back to
+    /// the public VLC 3 equalizer API (`libvlc_media_player_set_equalizer`).
     pub fn apply_effects(&mut self, effects: &Effects) {
+        if self.vlc.core_api.is_none() {
+            unsafe {
+                if effects.eq_enabled {
+                    let eq = (self.vlc.api.libvlc_audio_equalizer_new)();
+                    if !eq.is_null() {
+                        (self.vlc.api.libvlc_audio_equalizer_set_preamp)(eq, effects.eq_preamp);
+                        for (band, &amp) in effects.eq_bands.iter().enumerate() {
+                            (self.vlc.api.libvlc_audio_equalizer_set_amp_at_index)(eq, amp, band as u32);
+                        }
+                        (self.vlc.api.libvlc_media_player_set_equalizer)(self.mp, eq);
+                        (self.vlc.api.libvlc_audio_equalizer_release)(eq);
+                    }
+                } else {
+                    (self.vlc.api.libvlc_media_player_set_equalizer)(self.mp, std::ptr::null_mut());
+                }
+            }
+            return;
+        }
         let chain = effects.filter_chain();
         let bands = effects.eq_bands_string();
         unsafe {

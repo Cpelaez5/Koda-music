@@ -1,0 +1,483 @@
+import { Theme, Space, Radius, Font, Motion, Perf } from "design.slint";
+import {
+    AppWindow, Spin, Entry, Card, StatRow, MoodChip, HomeShelf, LyricLine, Param,
+    Icon, Cover, Marquee, EqualizerBars, VoiceCapsule, SpectrumBars
+} from "app.slint";
+
+export { AppWindow, Theme, Perf, Spin, Entry, Card, StatRow, MoodChip, HomeShelf, LyricLine, Param }
+
+// ---------------------------------------------------------------------------------------------
+// Dynamic Island: a frameless, transparent, always-on-top window holding a pill. At rest it shows
+// cover, title and a level meter; hovering it (briefly, so passing the pointer by does nothing)
+// grows it into a small player on the iOS sheet curve. The window keeps the expanded size and only
+// the pill animates, so the OS window is never resized mid-animation. Rust reads the geometry
+// below to cut the window to the pill's shape (clicks around the pill reach what is underneath).
+// ---------------------------------------------------------------------------------------------
+
+// A bare glyph button for the island: no plate at rest, a soft one on hover, and a slight press.
+component IslandButton inherits Rectangle {
+    in property <image> icon;
+    in property <length> glyph: 22px;
+    callback clicked();
+    width: 40px;
+    height: 40px;
+    border-radius: self.height / 2;
+    background: touch.pressed ? #ffffff26 : touch.has-hover ? #ffffff14 : transparent;
+    animate background { duration: Motion.fast; easing: ease; }
+    touch := TouchArea { clicked => { root.clicked(); } }
+    Icon {
+        source: root.icon;
+        width: root.glyph;
+        height: root.glyph;
+        tint: Theme.text;
+        transform-scale-x: touch.pressed ? 0.9 : 1;
+        transform-scale-y: touch.pressed ? 0.9 : 1;
+        animate transform-scale-x, transform-scale-y { duration: Motion.instant; easing: Motion.ease-out; }
+    }
+}
+
+export component Island inherits Window {
+    title: "Koda isla";
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    default-font-size: Font.footnote;
+    default-font-family: Font.family;
+
+    // Geometry (logical px), read by Rust for placement and the window shape.
+    out property <length> compact-width: 296px;
+    out property <length> compact-height: 38px;
+    out property <length> open-width: 380px;
+    out property <length> open-height: 150px;
+    out property <length> compact-radius: self.compact-height / 2;
+    out property <length> open-radius: 34px;
+    /// Room between the pill and the window edge: the pill's gap to the top of the screen, and
+    /// space for its anti-aliased edge (the window shape is cut slightly outside the pill).
+    out property <length> edge: 8px;
+    width: self.open-width + 2 * self.edge;
+    height: self.open-height + 2 * self.edge;
+
+    in property <string> track-title: "Nada en reproducción";
+    in property <string> track-artist;
+    in property <image> cover;
+    in property <bool> has-cover;
+    in property <bool> playing;
+    in property <float> progress; // 0..1
+    in property <string> elapsed: "0:00";
+    in property <string> remaining: "0:00";
+    /// Grow upwards (the island sits in the lower half of its screen).
+    in property <bool> at-bottom;
+    /// The user may drag the island around (Ajustes > Isla dinámica).
+    in property <bool> movable;
+    /// Spectrum levels, shown out of focus behind the open island.
+    in property <[float]> levels;
+    in property <bool> show-spectrum;
+    /// The voice assistant (see VoiceCapsule): it takes over the resting pill while it works.
+    in property <int> voice-state;
+    in property <string> voice-text;
+    callback toggle-play();
+    callback next();
+    callback previous();
+    callback open-app();
+    /// Tells Rust to reshape the window (click-through outside the pill).
+    callback open-changed(bool);
+    /// Pointer moved this far (logical px) since the press, while dragging.
+    callback drag-by(length, length);
+    callback drag-ended();
+
+    // Hover intent: open after a short rest on the pill, close a moment after leaving, so the
+    // island neither pops open when the pointer crosses it nor flickers at its edge.
+    out property <bool> open;
+    property <bool> dragging;
+    changed open => { root.open-changed(root.open); }
+    Timer {
+        interval: 140ms;
+        // Not while pressed: a press may be the start of a drag, and the resting pill is the
+        // one to move (opening would slide the buttons under the pointer).
+        running: hover.has-hover && !hover.pressed && !root.open;
+        triggered => { root.open = true; }
+    }
+    Timer {
+        interval: 220ms;
+        running: !hover.has-hover && !root.dragging && root.open;
+        triggered => { root.open = false; }
+    }
+
+    Timer {
+        interval: 16ms;
+        running: Spin.enabled && Spin.playing && !Perf.low;
+        triggered => { Spin.angle += 1.2deg; }
+    }
+
+    hover := TouchArea {
+        x: (parent.width - pill.width) / 2;
+        y: root.at-bottom ? parent.height - pill.height - root.edge : root.edge;
+        width: pill.width;
+        height: pill.height;
+        mouse-cursor: root.dragging ? MouseCursor.grabbing : MouseCursor.default;
+        // A click on the resting pill opens it at once.
+        clicked => { if (!root.dragging) { root.open = true; } }
+        moved => {
+            if (root.movable && self.pressed) {
+                if (!root.dragging && (abs(self.mouse-x - self.pressed-x) > 4px || abs(self.mouse-y - self.pressed-y) > 4px)) {
+                    root.dragging = true;
+                }
+                if (root.dragging) {
+                    root.drag-by(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                }
+            }
+        }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.up && root.dragging) {
+                root.dragging = false;
+                root.drag-ended();
+            }
+        }
+
+        pill := Rectangle {
+            x: 0;
+            y: 0;
+            width: root.open ? root.open-width : root.compact-width;
+            height: root.open ? root.open-height : root.compact-height;
+            border-radius: root.open ? root.open-radius : root.compact-radius;
+            background: Theme.island;
+            border-width: 1px;
+            border-color: Theme.island-edge;
+            clip: true;
+            // Exits are quicker than entrances.
+            animate width, height, border-radius {
+                duration: root.open ? Motion.morph-in : Motion.morph-out;
+                easing: Motion.morph;
+            }
+
+            // Resting: cover, title and level meter, all on the vertical centre.
+            HorizontalLayout {
+                width: root.compact-width;
+                height: root.compact-height;
+                x: (parent.width - self.width) / 2;
+                y: root.at-bottom ? parent.height - self.height : 0;
+                opacity: root.open || root.voice-state > 0 ? 0 : 1;
+                visible: self.opacity > 0.01;
+                animate opacity {
+                    duration: root.open ? Motion.instant : Motion.base;
+                    delay: root.open ? 0ms : 120ms;
+                    easing: Motion.ease-out;
+                }
+                padding-left: 6px;
+                padding-right: 14px;
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    Cover { width: 26px; height: 26px; round: true; source: root.cover; has-image: root.has-cover; spinning: Spin.enabled; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Marquee { text: root.track-title; font-weight: 600; font-size: Font.footnote; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    EqualizerBars { playing: root.playing; }
+                }
+            }
+
+            if !root.open: VoiceCapsule {
+                compact: true;
+                state: root.voice-state;
+                text: root.voice-text;
+                x: (parent.width - self.width) / 2;
+                y: root.at-bottom ? parent.height - root.compact-height + (root.compact-height - self.height) / 2 : (root.compact-height - self.height) / 2;
+            }
+            if root.show-spectrum: SpectrumBars {
+                soft: true;
+                x: 0;
+                width: parent.width;
+                height: parent.height * 0.8;
+                y: parent.height - self.height;
+                levels: root.levels;
+                opacity: root.open ? 0.75 : 0;
+                animate opacity { duration: root.open ? Motion.slow : Motion.instant; easing: Motion.ease-out; }
+            }
+
+            // Expanded: a small player. Fades and settles in after the shape has started to grow.
+            expanded := VerticalLayout {
+                width: root.open-width;
+                height: root.open-height;
+                x: (parent.width - self.width) / 2;
+                y: root.at-bottom ? parent.height - self.height : 0;
+                opacity: root.open ? 1 : 0;
+                visible: self.opacity > 0.01;
+                animate opacity {
+                    duration: root.open ? Motion.base : Motion.instant;
+                    delay: root.open ? 90ms : 0ms;
+                    easing: Motion.ease-out;
+                }
+                padding-left: Space.xl;
+                padding-right: Space.xl;
+                padding-top: 18px;
+                padding-bottom: Space.md;
+                spacing: 0px;
+
+                HorizontalLayout {
+                    spacing: Space.md;
+                    height: 48px;
+                    TouchArea {
+                        width: 48px;
+                        clicked => { root.open-app(); }
+                        Cover { width: 48px; height: 48px; source: root.cover; has-image: root.has-cover; spinning: Spin.enabled; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: Space.xxs;
+                        horizontal-stretch: 1;
+                        Marquee { text: root.track-title; font-weight: 600; font-size: Font.callout; }
+                        Marquee { text: root.track-artist; text-color: Theme.muted; font-size: Font.footnote; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        EqualizerBars { width: 18px; height: 20px; playing: root.playing; }
+                    }
+                }
+
+                Rectangle { height: Space.lg; }
+
+                HorizontalLayout {
+                    height: 14px;
+                    spacing: Space.sm;
+                    Text { text: root.elapsed; color: Theme.muted; font-size: Font.caption; font-family: Font.mono; width: 38px; vertical-alignment: center; }
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        height: 4px;
+                        border-radius: 2px;
+                        background: Theme.island-track;
+                        Rectangle {
+                            x: 0;
+                            width: parent.width * clamp(root.progress, 0, 1);
+                            border-radius: 2px;
+                            background: Theme.text;
+                        }
+                    }
+                    Text { text: "-" + root.remaining; color: Theme.muted; font-size: Font.caption; font-family: Font.mono; width: 42px; horizontal-alignment: right; vertical-alignment: center; }
+                }
+
+                Rectangle { height: Space.xs; }
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: Space.xxl;
+                    height: 44px;
+                    VerticalLayout { alignment: center; IslandButton { icon: @image-url("icons/skip-back.svg"); clicked => { root.previous(); } } }
+                    VerticalLayout {
+                        alignment: center;
+                        IslandButton {
+                            width: 44px;
+                            height: 44px;
+                            glyph: 28px;
+                            icon: root.playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
+                            clicked => { root.toggle-play(); }
+                        }
+                    }
+                    VerticalLayout { alignment: center; IslandButton { icon: @image-url("icons/skip-forward.svg"); clicked => { root.next(); } } }
+                }
+            }
+        }
+    }
+}
+
+
+// Mini player (Ctrl+M): a small always-on-top window that is just the cover. Hovering shows the
+// title, the transport and the way back; the progress line stays. Drag it anywhere.
+export component MiniPlayer inherits Window {
+    title: "Koda";
+    icon: @image-url("icons/koda.svg");
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    /// Width and height (logical px), changed with the corner grip or Ctrl + wheel; read by
+    /// Rust to place the window and remember the size.
+    in-out property <length> side: 280px;
+    out property <length> min-side: 180px;
+    out property <length> max-side: 560px;
+    callback resized();
+    function resize-by(delta: length) {
+        root.side = clamp(root.side + delta, root.min-side, root.max-side);
+    }
+    width: self.side;
+    height: self.side;
+    default-font-size: Font.body;
+    default-font-family: Font.family;
+
+    in property <string> track-title: "Nada en reproducción";
+    in property <string> track-artist;
+    in property <image> cover;
+    in property <bool> has-cover;
+    in property <bool> playing;
+    in property <float> progress;
+    callback toggle-play();
+    callback next();
+    callback previous();
+    callback restore();
+    callback drag-by(length, length);
+    callback drag-ended();
+
+    property <bool> dragging;
+    property <bool> resizing;
+    /// Below this the transport tightens so it stays centred.
+    property <bool> small: root.side < 240px;
+    property <bool> shown-controls: (surface.has-hover || grip.has-hover || root.resizing) && !root.dragging;
+
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " ") { root.toggle-play(); return accept; }
+            if (event.text == Key.Escape) { root.restore(); return accept; }
+            reject
+        }
+    }
+
+    Rectangle {
+        border-radius: Radius.lg;
+        clip: true;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.island-edge;
+
+        if root.has-cover: Image { width: parent.width; height: parent.height; source: root.cover; image-fit: ImageFit.cover; }
+        if !root.has-cover: Icon { source: @image-url("icons/music-notes.svg"); width: 72px; height: 72px; tint: Theme.faint; }
+
+        surface := TouchArea {
+            mouse-cursor: root.dragging ? MouseCursor.grabbing : MouseCursor.default;
+            double-clicked => { root.restore(); }
+            scroll-event(event) => {
+                if (event.modifiers.control) {
+                    root.resize-by(event.delta-y > 0 ? 20px : -20px);
+                    root.resized();
+                    return accept;
+                }
+                reject
+            }
+            moved => {
+                if (self.pressed) {
+                    if (!root.dragging && (abs(self.mouse-x - self.pressed-x) > 4px || abs(self.mouse-y - self.pressed-y) > 4px)) {
+                        root.dragging = true;
+                    }
+                    if (root.dragging) {
+                        root.drag-by(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                    }
+                }
+            }
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.up && root.dragging) {
+                    root.dragging = false;
+                    root.drag-ended();
+                }
+            }
+
+            Rectangle {
+                opacity: root.shown-controls ? 1 : 0;
+                visible: self.opacity > 0.01;
+                animate opacity { duration: root.shown-controls ? Motion.fast : Motion.base; easing: Motion.ease-out; }
+                background: @linear-gradient(180deg, #000000b3 0%, #00000059 45%, #000000a6 100%);
+
+                VerticalLayout {
+                    padding: root.small ? Space.sm : Space.md;
+                    padding-left: root.small ? Space.md : Space.lg;
+                    padding-right: root.small ? Space.sm : Space.md;
+                    HorizontalLayout {
+                        spacing: Space.sm;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: Space.xxs;
+                            Marquee { text: root.track-title; font-weight: 600; }
+                            Marquee { text: root.track-artist; text-color: Theme.muted; font-size: Font.small; }
+                        }
+                        IslandButton { icon: @image-url("icons/arrows-out-simple.svg"); glyph: 18px; width: 32px; height: 32px; clicked => { root.restore(); } }
+                    }
+                    Rectangle { }
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: root.small ? Space.xs : Space.lg;
+                        padding-bottom: root.small ? Space.sm : Space.lg;
+                        VerticalLayout { alignment: center; IslandButton { width: root.small ? 34px : 40px; height: self.width; glyph: root.small ? 18px : 22px; icon: @image-url("icons/skip-back.svg"); clicked => { root.previous(); } } }
+                        IslandButton {
+                            width: root.small ? 44px : 52px;
+                            height: self.width;
+                            glyph: root.small ? 26px : 30px;
+                            icon: root.playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
+                            clicked => { root.toggle-play(); }
+                        }
+                        VerticalLayout { alignment: center; IslandButton { width: root.small ? 34px : 40px; height: self.width; glyph: root.small ? 18px : 22px; icon: @image-url("icons/skip-forward.svg"); clicked => { root.next(); } } }
+                    }
+                }
+            }
+        }
+
+        // Resize grip, bottom right: drag to grow or shrink (it stays square).
+        grip := TouchArea {
+            x: parent.width - self.width;
+            y: parent.height - self.height;
+            width: 28px;
+            height: 28px;
+            mouse-cursor: MouseCursor.nwse-resize;
+            moved => {
+                if (self.pressed) {
+                    root.resizing = true;
+                    root.resize-by(max(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y));
+                }
+            }
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.up && root.resizing) {
+                    root.resizing = false;
+                    root.resized();
+                }
+            }
+            Path {
+                x: 6px;
+                y: 6px;
+                width: 14px;
+                height: 14px;
+                viewbox-width: 14;
+                viewbox-height: 14;
+                commands: "M 13 3 L 3 13 M 13 8 L 8 13";
+                stroke: #ffffff;
+                stroke-width: 1.6px;
+                opacity: root.shown-controls ? (grip.has-hover || root.resizing ? 0.95 : 0.6) : 0;
+                animate opacity { duration: Motion.fast; easing: Motion.ease-out; }
+            }
+        }
+
+        // Progress, always visible.
+        Rectangle {
+            y: parent.height - self.height;
+            height: 3px;
+            background: #ffffff26;
+            Rectangle { x: 0; width: parent.width * clamp(root.progress, 0, 1); background: Theme.accent; }
+        }
+    }
+}
+
+export component Tray inherits SystemTrayIcon {
+    in property <image> app-icon: @image-url("icons/koda.svg");
+    icon: root.app-icon;
+    tooltip: "Koda";
+    in property <bool> playing;
+    in property <bool> island-on;
+    callback show-app();
+    callback toggle-play();
+    callback next();
+    callback previous();
+    callback toggle-island();
+    callback quit();
+    clicked => { root.show-app(); }
+    Menu {
+        MenuItem { title: "Mostrar Koda"; activated => { root.show-app(); } }
+        MenuSeparator { }
+        MenuItem { title: root.playing ? "Pausar" : "Reproducir"; activated => { root.toggle-play(); } }
+        MenuItem { title: "Siguiente"; activated => { root.next(); } }
+        MenuItem { title: "Anterior"; activated => { root.previous(); } }
+        MenuSeparator { }
+        MenuItem { title: root.island-on ? "Ocultar isla dinámica" : "Mostrar isla dinámica"; activated => { root.toggle-island(); } }
+        MenuSeparator { }
+        MenuItem { title: "Salir"; activated => { root.quit(); } }
+    }
+}

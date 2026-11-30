@@ -6,10 +6,10 @@ description = "Reproductor de música nativo en Rust: libVLC + Slint + YouTube (
 publish = false
 
 [dependencies]
-slint = { version = "1.18", features = ["raw-window-handle-06", "unstable-winit-030"] }
-raw-window-handle = "0.6"
+slint = "1.18"
+raw-window-handle = { version = "0.6", optional = true }
 libloading = "0.9"
-rfd = "0.18"
+rfd = { version = "0.18", optional = true }
 lofty = "0.25"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -19,14 +19,14 @@ walkdir = "2"
 rustypipe = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 ureq = "3"
-arboard = { version = "3", default-features = false }
-cpal = "0.18"
-realfft = "3.5"
-souvlaki = "0.9.3"
+arboard = { version = "3", default-features = false, optional = true }
+cpal = { version = "0.18", optional = true }
+realfft = { version = "3.5", optional = true }
+souvlaki = { version = "0.9.3", optional = true }
 # OpenGL for the visualizer scenes, in the context Slint already draws with (the version Slint uses).
 glow = "0.18"
 # Voice assistant: Whisper (whisper.cpp) writes requests down; archives of the downloaded models.
-whisper-rs = "0.16"
+whisper-rs = { version = "0.16", optional = true }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -34,11 +34,24 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi", "Win32_System_Registry", "Win32_Media", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_Time", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Pipes", "Win32_Security", "Win32_System_IO"] }
 
 [features]
+default = ["desktop", "voice", "visualizer"]
+desktop = [
+    "slint/raw-window-handle-06",
+    "slint/unstable-winit-030",
+    "dep:raw-window-handle",
+    "dep:rfd",
+    "dep:arboard",
+    "dep:souvlaki",
+]
+voice = ["dep:whisper-rs", "dep:cpal"]
+visualizer = ["dep:cpal", "dep:realfft"]
 # `cargo run --features live` + SLINT_LIVE_PREVIEW=1: edits to ui/*.slint reload in the running app.
 live = ["slint/live-preview"]
 
 [build-dependencies]
 slint-build = "1.18"
+
+[target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
 [profile.release]

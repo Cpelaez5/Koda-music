@@ -21,13 +21,16 @@ impl Area {
 
 /// The native handle of a shown window.
 pub fn hwnd(window: &slint::Window) -> Option<*mut core::ffi::c_void> {
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "desktop"))]
     return hwnd_of(window);
-    #[cfg(not(windows))]
-    return None;
+    #[cfg(not(all(windows, feature = "desktop")))]
+    {
+        let _ = window;
+        None
+    }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 fn hwnd_of(window: &slint::Window) -> Option<*mut core::ffi::c_void> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let handle = window.window_handle();
@@ -44,7 +47,7 @@ fn hwnd_of(window: &slint::Window) -> Option<*mut core::ffi::c_void> {
 #[cfg(windows)]
 pub fn window_scale(window: &slint::Window) -> f32 {
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-    match hwnd_of(window).map(|hwnd| unsafe { GetDpiForWindow(hwnd) }) {
+    match hwnd(window).map(|hwnd| unsafe { GetDpiForWindow(hwnd) }) {
         Some(dpi) if dpi > 0 => dpi as f32 / 96.0,
         _ => window.scale_factor(),
     }
@@ -124,7 +127,7 @@ pub fn drag_window_by(window: &slint::Window, dx: f32, dy: f32, size: (i32, i32)
 #[cfg(windows)]
 pub fn set_window_shape(window: &slint::Window, rect: Area, radius: i32) {
     use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
-    let Some(hwnd) = hwnd_of(window) else { return };
+    let Some(hwnd) = hwnd(window) else { return };
     unsafe {
         // +1: regions exclude their right/bottom edge.
         let region = CreateRoundRectRgn(rect.left, rect.top, rect.right + 1, rect.bottom + 1, radius * 2, radius * 2);
@@ -146,7 +149,7 @@ pub fn make_tool_window(window: &slint::Window) {
         GetWindowLongPtrW, IsWindowVisible, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_HIDE, SW_SHOWNOACTIVATE,
         WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
-    let Some(hwnd) = hwnd_of(window) else { return };
+    let Some(hwnd) = hwnd(window) else { return };
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let wanted = (style | (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize) & !(WS_EX_APPWINDOW as isize);

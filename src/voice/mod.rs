@@ -16,7 +16,7 @@
 //!
 //! "Koda" is not in the Spanish model's vocabulary, but "coda" is and sounds the same.
 
-pub mod intent;
+pub(crate) use crate::intent::{self, Intent};
 
 mod aec;
 mod vosk;
@@ -29,8 +29,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-
-pub use intent::Intent;
 
 /// What the assistant tells the app.
 #[derive(Debug, Clone)]

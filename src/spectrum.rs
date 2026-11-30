@@ -5,26 +5,37 @@
 //! Loopback hears the whole system mix, so other apps' sounds show too; that is the price of not
 //! taking the audio output away from VLC.
 
+#[cfg(feature = "visualizer")]
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "visualizer")]
 use std::time::Instant;
 
+#[cfg(feature = "visualizer")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+#[cfg(feature = "visualizer")]
 use realfft::{RealFftPlanner, RealToComplex};
 
 /// Bands from low to high frequency.
 pub const BANDS: usize = 36;
+#[cfg(feature = "visualizer")]
 const FFT: usize = 2048;
 /// A new analysis every this many samples (about 21 ms at 48 kHz).
+#[cfg(feature = "visualizer")]
 const HOP: usize = 1024;
+#[cfg(feature = "visualizer")]
 const LOW_HZ: f32 = 40.0;
+#[cfg(feature = "visualizer")]
 const HIGH_HZ: f32 = 16_000.0;
 /// Level 0 and 1 of a band, in dB relative to a full-scale sine.
+#[cfg(feature = "visualizer")]
 const FLOOR_DB: f32 = -64.0;
+#[cfg(feature = "visualizer")]
 const CEILING_DB: f32 = -8.0;
 
 /// Points of the waveform handed to the oscilloscope (every other sample: about 11 ms at 48 kHz).
 pub const WAVE: usize = 256;
 /// Level 0 of the VU meter, in dB below full scale.
+#[cfg(feature = "visualizer")]
 const VU_FLOOR_DB: f32 = -48.0;
 
 /// One analysis: bands for the spectrum, a waveform for the scope, each channel's level for the
@@ -42,18 +53,40 @@ impl Snapshot {
     pub const SILENT: Snapshot = Snapshot { levels: [0.0; BANDS], wave: [0.0; WAVE], vu: [0.0; 2] };
 }
 
+#[cfg(feature = "visualizer")]
 #[derive(Clone, Copy)]
 struct Shared {
     snapshot: Snapshot,
     updated: Option<Instant>,
 }
 
+#[cfg(feature = "visualizer")]
 pub struct Spectrum {
     // Dropping the stream stops the capture.
     _stream: cpal::Stream,
     shared: Arc<Mutex<Shared>>,
 }
 
+#[cfg(not(feature = "visualizer"))]
+pub struct Spectrum;
+
+#[cfg(not(feature = "visualizer"))]
+impl Spectrum {
+    pub fn start() -> Result<Self, String> {
+        Err("Espectro no disponible".into())
+    }
+
+    #[allow(dead_code)]
+    pub fn levels(&self) -> [f32; BANDS] {
+        [0.0; BANDS]
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot::SILENT
+    }
+}
+
+#[cfg(feature = "visualizer")]
 impl Spectrum {
     pub fn start() -> Result<Self, String> {
         let device = cpal::default_host().default_output_device().ok_or("No hay salida de audio")?;
@@ -106,6 +139,7 @@ impl Spectrum {
     }
 }
 
+#[cfg(feature = "visualizer")]
 struct Analyser {
     fft: Arc<dyn RealToComplex<f32>>,
     window: Vec<f32>,
@@ -121,6 +155,7 @@ struct Analyser {
     frames: usize,
 }
 
+#[cfg(feature = "visualizer")]
 impl Analyser {
     fn new(sample_rate: f32) -> Self {
         let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FFT);
@@ -273,6 +308,7 @@ impl Beat {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "visualizer")]
     #[test]
     fn a_tone_lights_its_band() {
         let mut analyser = Analyser::new(48_000.0);

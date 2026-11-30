@@ -1,0 +1,74 @@
+# Port de Koda a Android: Arquitectura y Hoja de Ruta
+
+Documento de referencia para la migración multiplataforma de **Koda** (`zuno-vlc`) hacia Android manteniendo una única base de código Rust + Slint compartida con Windows.
+
+---
+
+## 1. Entorno verificado en la máquina de desarrollo
+
+Comprobado localmente antes de iniciar la Fase 2:
+- **Rust**: `x86_64-pc-windows-msvc` (por añadir `aarch64-linux-android` y `cargo-ndk` en Fase 2B).
+- **Java**: Eclipse Adoptium JDK 21 (`jdk-21.0.10.7-hotspot`).
+- **Android SDK** (`%LOCALAPPDATA%\Android\Sdk`):
+  - Platforms: `android-29`, `android-31`, `android-33`, `android-34`, `android-35`, `android-36`.
+  - Build Tools: `33.0.1` .. `36.1.0`.
+  - NDK: `26.3.11579264`, `27.0.12077973`, `27.1.12297006`.
+  - CMake `3.22.1` / `4.1.2`, `adb.exe`, Android Emulator + imagen `android-36`.
+- **Slint / Cargo.lock**: `slint 1.18.1` ya incluye en `Cargo.lock` las dependencias `android-activity 0.6.1`, `jni 0.22.4` y `ndk 0.9.0`.
+
+---
+
+## 2. Decisiones de arquitectura aprobadas
+
+1. **Motor de audio en Android**: **libVLC para Android (`org.videolan.android:libvlc-all`)**.
+   - Conserva la arquitectura de doble deck (`src/engine.rs`), gapless, crossfade y presets de ecualización.
+   - `src/vlc.rs` carga `libvlc.so` directamente en plataformas no-Windows y trata los símbolos internos de `libvlccore` (`var_Create`, `var_SetChecked`, `vlc_list_children`) como **opcionales**:
+     - En Windows (donde están exportados), mantiene todos los filtros en vivo sin cambios.
+     - En Android (si `libvlc.so` oculta símbolos privados), el **ecualizador de 10 bandas** usa la API pública de VLC 3 (`libvlc_audio_equalizer_new`, `set_preamp`, `set_amp_at_index`, `libvlc_media_player_set_equalizer`) en vivo, y los demás filtros se configuran mediante opciones `:audio-filter=...` al abrir cada medio.
+2. **Resolución de audio de YouTube en Android**: **NewPipeExtractor vía Kotlin/JNI** (en lugar de `yt-dlp.exe` + `node.exe`, prohibidos como subprocesos descargados en Android 10+).
+   - RustyPipe (`online.rs`, búsqueda de canciones/artistas/álbumes/mixes/moods) sigue funcionando en Rust puro.
+   - Para resolver la URL de audio de un `video_id`, Rust llamará por JNI a un extractor Kotlin basado en NewPipeExtractor.
+3. **Reproducción en segundo plano**: **`MediaSessionService`** (AndroidX Media3 / Compat) en Kotlin con notificación multimedia y botones de pantalla de bloqueo/Bluetooth conectados por JNI a los comandos de `engine.rs`.
+4. **Actualizaciones in-app**: **`PackageInstaller`** + `FileProvider` (`REQUEST_INSTALL_PACKAGES`) usando el bloque `"android"` de `latest.json` publicado por GitHub Actions.
+
+---
+
+## 3. Separación multiplataforma (Fase 2A)
+
+### Features de Cargo (`Cargo.toml`)
+
+- `default = ["desktop", "voice", "visualizer"]`
+- **`desktop`**: activa `slint/raw-window-handle-06`, `slint/unstable-winit-030`, `raw-window-handle`, `rfd`, `arboard`, `souvlaki`. Habilita `Island`, `MiniPlayer`, `Tray`, SMTC, drag-and-drop con winit, diálogos nativos y portapapeles de escritorio.
+- **`voice`**: activa `whisper-rs` y `cpal`. El parser de intenciones puramente en Rust (`src/intent.rs`) se extrajo de `src/voice/` para que la búsqueda fonética (`phonetic`, `sound_alike`) siga compilando siempre sin arrastrar `whisper-rs` ni `.cargo/config.toml` AVX2/MSVC en Android.
+- **`visualizer`**: activa `cpal` y `realfft` para la captura WASAPI loopback de Windows. Los tipos puros (`BANDS`, `WAVE`, `Snapshot`, `Beat`) permanecen compilables sin `visualizer`.
+
+### Separación de interfaz (`ui/app.slint` vs `ui/desktop.slint`)
+
+- **`ui/app.slint`**: contiene exclusivamente `AppWindow` y todos los componentes compartidos (portable a móvil y escritorio), más:
+  - Propiedades de plataforma: `touch`, `desktop`, `voice-available`, `visualizer-available`.
+  - Áreas seguras: `inset-top`, `inset-bottom`, `inset-left`, `inset-right` aplicados como padding del contenedor raíz.
+  - Botón `⋯` en `TrackList` y corazones visibles sin hover cuando `touch == true`.
+  - Callback `system-back() -> bool` para el botón/gesto Atrás de Android.
+  - Ocultamiento condicional de pestañas/ajustes exclusivos de escritorio (*Isla dinámica*, *Pantalla completa*, *Asistente*, *Windows accent*, *Bandeja*).
+- **`ui/desktop.slint`**: importa y re-exporta `AppWindow` y los tipos compartidos desde `app.slint`, y define `Island`, `MiniPlayer` y `Tray` (`SystemTrayIcon`, que no compila en Android).
+- **`build.rs`**: compila `ui/desktop.slint` cuando `CARGO_FEATURE_DESKTOP` está activa y `ui/app.slint` cuando no lo está.
+
+### Rutas (`src/paths.rs`)
+
+Todos los archivos de configuración, caché y datos pasan por `paths::{config, cache, data, updates}()`. En Windows mantienen la ubicación exacta en `dirs::*::join("zuno-vlc")`; en Android recibirán `filesDir`/`cacheDir` mediante `paths::init_roots(...)` al iniciar `android_main`.
+
+---
+
+## 4. Invariantes críticas al compilar para Android
+
+1. **`.cargo/config.toml`**: contiene `GGML_AVX2=ON` y flags `/MT` de MSVC para `whisper-rs-sys` (y `LIBCLANG_PATH=tools/libclang`). Al compilar para `aarch64-linux-android`, debe hacerse con `--no-default-features --features android` (sin `voice`) y limpiando/aislando esas variables de entorno x86-MSVC en el script de build Android o `android/` crate.
+2. **Parches de `vendor/i-slint-backend-winit`**: están acotados a Windows (`#[cfg(target_os = "windows")]`) y no aplican en `android-activity`.
+3. **JSON sin BOM**: todo archivo de estado (`settings.json`, `playlists.json`) debe escribirse siempre en UTF-8 sin BOM.
+
+---
+
+## 5. Checklist de fases
+
+- [x] **Fase 1**: Git + `paths.rs` + `update.rs` (Windows in-place + `latest.json` multiplataforma) + `package.ps1` + `.github/workflows/release.yml`.
+- [x] **Fase 2A**: `docs/UPDATES.md` + `docs/ANDROID-PORT.md`, extraer `src/intent.rs`, modularizar `Cargo.toml` (`desktop`/`voice`/`visualizer`), separar `ui/desktop.slint`, hacer `src/vlc.rs` compatible con `libvlc.so`, y aislar `src/main.rs` / `src/platform.rs` / `src/spectrum.rs` para compilar `--no-default-features` (`47 passed`) y Windows por defecto (`50 passed`).
+- [ ] **Fase 2B** *(en curso)*: Proyecto `android/` (Gradle + Kotlin + `android-activity`), puente JNI (`LibVLC`, `MediaSessionService`, `MediaStore`/SAF, `NewPipeExtractor`, `PackageInstaller`, `WindowInsets`), `cargo-ndk` para `aarch64-linux-android`, pruebas en emulador/dispositivo con `android` CLI / `adb` y job `android-release` en `.github/workflows/release.yml`.

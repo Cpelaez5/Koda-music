@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "voice"), allow(dead_code))]
 //! What a spoken request means: "súbele un poco", "cambia de canción", "pon Easier de 5 Seconds
 //! of Summer"… Plain Spanish rules over a normalised transcript (lower case, no accents, no
 //! punctuation); the recogniser's spelling slips ("bajale", "subele", "pauza") are covered by

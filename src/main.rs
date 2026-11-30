@@ -1,14 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod art;
+#[cfg(feature = "desktop")]
 mod brand;
 mod engine;
 mod follow;
 mod index;
+mod intent;
+#[cfg(feature = "desktop")]
 mod island;
 mod library;
 mod lyrics;
+#[cfg(feature = "voice")]
 mod voice;
+#[cfg(feature = "desktop")]
 mod mini;
 mod online;
 mod paths;
@@ -17,6 +22,7 @@ mod playlists;
 mod scenes;
 mod spectrum;
 mod stats;
+#[cfg(feature = "desktop")]
 mod system_media;
 mod update;
 mod visual;
@@ -31,10 +37,12 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use voice::intent::{phonetic, sound_alike};
+use intent::{phonetic, sound_alike};
 
 use serde::{Deserialize, Serialize};
-use slint::{CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+#[cfg(feature = "desktop")]
+use slint::CloseRequestResponse;
+use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 use art::ArtSource;
 use engine::{Command, EngineHandle, Event, Source, TrackId};
@@ -586,22 +594,28 @@ struct Listening {
 
 struct App {
     ui: slint::Weak<AppWindow>,
+    #[cfg(feature = "desktop")]
     island: Island,
+    #[cfg(feature = "desktop")]
     tray: Tray,
     engine: EngineHandle,
     settings: Settings,
     save_timer: Timer,
     notice_timer: Timer,
+    #[cfg(feature = "desktop")]
     island_timer: Timer,
     storage: StorageUsage,
     storage_busy: bool,
     /// The accent the window/tray icons were last drawn in.
+    #[cfg(feature = "desktop")]
     brand_accent: std::cell::Cell<Option<(u8, u8, u8)>>,
     /// Accent on screen now, and the one it is blending to.
     accent_now: std::cell::Cell<Option<(u8, u8, u8)>>,
     accent_to: std::cell::Cell<Option<(u8, u8, u8)>>,
     accent_timer: Timer,
+    #[cfg(feature = "desktop")]
     mini: MiniPlayer,
+    #[cfg(feature = "desktop")]
     mini_open: bool,
     big_picture: bool,
     /// Art key whose full-size cover and backdrop Big Picture shows (or is loading).
@@ -610,9 +624,12 @@ struct App {
     /// Favourite songs, by key (see `song_key`), for an instant heart on every row.
     favorite_keys: HashSet<String>,
     /// Koda in Windows' media flyout, and the keyboard's media keys.
+    #[cfg(feature = "desktop")]
     system_media: Option<system_media::SystemMedia>,
     /// Position last told to the system media controls.
+    #[cfg(feature = "desktop")]
     system_media_position: f64,
+    #[cfg(feature = "desktop")]
     last_media_action: Option<(String, std::time::Instant)>,
     /// A capture is being opened on a worker thread.
     analyser_starting: bool,
@@ -651,7 +668,9 @@ struct App {
     /// Where each view's list was scrolled.
     scroll_memory: HashMap<String, f32>,
     // voice assistant
+    #[cfg(feature = "voice")]
     assistant: Option<voice::Assistant>,
+    #[cfg(feature = "voice")]
     voice_hotkey: Option<platform::Hotkey>,
     voice_ducked: bool,
     voice_unmute_to: Option<f32>,
@@ -999,10 +1018,12 @@ impl App {
     }
 
     fn notify(&mut self, text: String) {
+        #[cfg(feature = "voice")]
         voice::debug_log(&format!("aviso: {text}"));
         // Right after a voice request, what follows (loading, playing, an error) shows where the
         // request was answered: the assistant's capsule.
         // (Not the background ones: a song saved from YouTube while it plays.)
+        #[cfg(feature = "voice")]
         if self.voice_last.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) && !text.starts_with("Guardada en tu música") {
             self.voice_feedback(3, text.clone());
         }
@@ -1069,12 +1090,16 @@ impl App {
                 ui.set_now_cover(image.clone());
                 ui.set_has_now_cover(true);
             }
-            self.island.set_cover(image.clone());
-            self.island.set_has_cover(true);
-            self.mini.set_cover(image.clone());
-            self.mini.set_has_cover(true);
+            #[cfg(feature = "desktop")]
+            {
+                self.island.set_cover(image.clone());
+                self.island.set_has_cover(true);
+                self.mini.set_cover(image.clone());
+                self.mini.set_has_cover(true);
+            }
             self.apply_accent();
             // Now there is a cover file to show in the system flyout.
+            #[cfg(feature = "desktop")]
             self.update_system_media();
         }
         for (shelf, card, home_key) in &self.home_art {
@@ -1258,12 +1283,15 @@ impl App {
         ui.set_sort_descending(s.sort_desc);
         let roots: Vec<String> = s.library_roots.iter().map(|p| p.display().to_string()).collect();
         ui.set_library_roots(if roots.is_empty() { "Ninguna todavía".into() } else { roots.join("\n").into() });
-        self.tray.set_island_on(s.island);
+        #[cfg(feature = "desktop")]
+        {
+            self.tray.set_island_on(s.island);
+            self.island.global::<Perf>().set_low(s.performance_mode);
+        }
         ui.global::<Spin>().set_enabled(s.spin_covers);
         ui.set_set_auto_save(s.auto_save_youtube);
         ui.set_set_adaptive_accent(s.adaptive_accent);
         ui.global::<Perf>().set_low(s.performance_mode);
-        self.island.global::<Perf>().set_low(s.performance_mode);
         let base = parse_hex(&s.accent_color).unwrap_or((0x2d, 0xd4, 0xbf));
         ui.set_app_color(slint::Color::from_rgb_u8(base.0, base.1, base.2));
         ui.set_set_windows_accent(s.windows_accent);
@@ -1292,11 +1320,14 @@ impl App {
         ui.set_set_visualizer_soft(s.visualizer_soft);
         ui.set_set_island_spectrum(s.island_spectrum);
         ui.set_set_update_auto(s.update_auto);
-        self.island.set_movable(s.island_movable);
+        #[cfg(feature = "desktop")]
+        {
+            self.island.set_movable(s.island_movable);
+            self.island.global::<Spin>().set_enabled(s.spin_covers);
+            self.island.global::<Spin>().set_hole(s.spin_hole);
+        }
         self.push_storage();
-        self.island.global::<Spin>().set_enabled(s.spin_covers);
         ui.global::<Spin>().set_hole(s.spin_hole);
-        self.island.global::<Spin>().set_hole(s.spin_hole);
     }
 
     fn push_storage(&self) {
@@ -1329,6 +1360,7 @@ impl App {
         });
     }
 
+    #[cfg(feature = "desktop")]
     fn island_placement(&self) -> island::Placement {
         island::Placement {
             preset: self.settings.island_position,
@@ -1340,10 +1372,19 @@ impl App {
         match key {
             "background" => {
                 self.settings.background = value;
+                #[cfg(feature = "desktop")]
                 self.update_tray();
             }
             "island" => self.settings.island = value,
-            "voice" => return self.set_voice(value),
+            "voice" => {
+                #[cfg(feature = "voice")]
+                return self.set_voice(value);
+                #[cfg(not(feature = "voice"))]
+                {
+                    let _ = value;
+                    return;
+                }
+            }
             "voice-duck" => {
                 self.settings.voice_duck = value;
                 if !value {
@@ -1352,6 +1393,7 @@ impl App {
             }
             "voice-hotkey" => {
                 self.settings.voice_hotkey = value;
+                #[cfg(feature = "voice")]
                 if self.settings.voice {
                     // Restart it so the shortcut follows.
                     self.assistant = None;
@@ -1366,8 +1408,11 @@ impl App {
                 if !value {
                     self.settings.island_custom = None;
                 }
-                self.island.set_movable(value);
-                island::place(&self.island, self.island_placement());
+                #[cfg(feature = "desktop")]
+                {
+                    self.island.set_movable(value);
+                    island::place(&self.island, self.island_placement());
+                }
             }
             "spin" => self.settings.spin_covers = value,
             "spin-hole" => self.settings.spin_hole = value,
@@ -1430,6 +1475,7 @@ impl App {
             }
             _ => return,
         }
+        #[cfg(feature = "desktop")]
         self.update_island();
         self.push_settings();
         self.persist_soon();
@@ -1456,13 +1502,16 @@ impl App {
             return;
         }
         if key == "voice-mic" {
-            let microphones = voice::microphones();
-            self.settings.voice_mic = if value <= 0 { String::new() } else { microphones.get(value as usize - 1).cloned().unwrap_or_default() };
-            self.persist_soon();
-            if self.settings.voice {
-                self.assistant = None;
-                self.voice_hotkey = None;
-                self.start_voice();
+            #[cfg(feature = "voice")]
+            {
+                let microphones = voice::microphones();
+                self.settings.voice_mic = if value <= 0 { String::new() } else { microphones.get(value as usize - 1).cloned().unwrap_or_default() };
+                self.persist_soon();
+                if self.settings.voice {
+                    self.assistant = None;
+                    self.voice_hotkey = None;
+                    self.start_voice();
+                }
             }
             return;
         }
@@ -1487,6 +1536,7 @@ impl App {
             self.settings.island_position = value;
             // Choosing a position replaces wherever it was dragged to.
             self.settings.island_custom = None;
+            #[cfg(feature = "desktop")]
             island::place(&self.island, self.island_placement());
             self.persist_soon();
         }
@@ -1541,8 +1591,11 @@ impl App {
 
     fn install_update(&mut self) {
         let Some((version, staged)) = self.update_staged.clone() else { return };
-        self.assistant = None;
-        self.voice_hotkey = None;
+        #[cfg(feature = "voice")]
+        {
+            self.assistant = None;
+            self.voice_hotkey = None;
+        }
         self.end_listen(true);
         self.settings.save();
         self.engine.send(Command::Stop);
@@ -1619,6 +1672,7 @@ impl App {
         }
     }
 
+    #[cfg(feature = "desktop")]
     fn update_island(&self) {
         let visible = self.settings.island && !self.mini_open && !self.big_picture && !(self.settings.island_hide_idle && self.index.is_none());
         if visible {
@@ -1697,6 +1751,7 @@ impl App {
             ui.global::<Theme>().set_accent(accent);
             ui.global::<Theme>().set_on_accent(on_accent);
             // Window and tray icons in the same colour, redrawn only when it changes.
+            #[cfg(feature = "desktop")]
             if settled && self.brand_accent.replace(Some((r, g, b))) != Some((r, g, b)) {
                 let pixels = brand::icon((r, g, b), 64);
                 // Straight to winit: Slint only re-sends a window icon whose cache key changed,
@@ -1710,11 +1765,16 @@ impl App {
                 }
                 self.tray.set_app_icon(Image::from_rgba8(pixels));
             }
+            #[cfg(not(feature = "desktop"))]
+            let _ = settled;
         }
-        self.island.global::<Theme>().set_accent(accent);
-        self.island.global::<Theme>().set_on_accent(on_accent);
-        self.mini.global::<Theme>().set_accent(accent);
-        self.mini.global::<Theme>().set_on_accent(on_accent);
+        #[cfg(feature = "desktop")]
+        {
+            self.island.global::<Theme>().set_accent(accent);
+            self.island.global::<Theme>().set_on_accent(on_accent);
+            self.mini.global::<Theme>().set_accent(accent);
+            self.mini.global::<Theme>().set_on_accent(on_accent);
+        }
     }
 
     fn set_app_color(&mut self, rgb: (u8, u8, u8)) {
@@ -1724,6 +1784,7 @@ impl App {
         self.apply_accent();
     }
 
+    #[cfg(feature = "desktop")]
     fn update_tray(&self) {
         if self.settings.background {
             let _ = self.tray.show();
@@ -1733,6 +1794,7 @@ impl App {
     }
 
     fn show_main(&mut self) {
+        #[cfg(feature = "desktop")]
         if self.mini_open {
             return self.close_mini();
         }
@@ -1740,6 +1802,36 @@ impl App {
             let _ = ui.show();
             ui.window().set_minimized(false);
         }
+    }
+
+    fn system_back(&mut self) -> bool {
+        if self.big_picture {
+            self.set_big_picture(false);
+            return true;
+        }
+        if let Some(ui) = self.ui() {
+            if ui.get_more_open() {
+                ui.set_more_open(false);
+                return true;
+            }
+            if ui.get_effects_open() {
+                ui.set_effects_open(false);
+                return true;
+            }
+            if ui.get_queue_open() {
+                ui.set_queue_open(false);
+                return true;
+            }
+            if ui.get_lyrics_open() {
+                self.lyrics_toggled(false);
+                return true;
+            }
+        }
+        if !self.history.is_empty() {
+            self.back();
+            return true;
+        }
+        false
     }
 
     // ---- Big Picture, spectrum, mini player -------------------------------------------------
@@ -1756,12 +1848,14 @@ impl App {
         }
         ui.set_big_picture(on);
         // In a window it is the simplified view; otherwise it takes the screen.
+        #[cfg(feature = "desktop")]
         ui.window().set_fullscreen(on && !self.settings.big_windowed);
         if on {
             self.load_large_art();
             self.push_up_next();
             self.ensure_lyrics();
         }
+        #[cfg(feature = "desktop")]
         self.update_island();
         self.update_spectrum();
     }
@@ -1771,6 +1865,7 @@ impl App {
         let Some(track) = self.index.and_then(|i| self.queue.get(i)).cloned() else { return };
         if self.large_art_for.as_deref() == Some(track.art_key.as_str()) {
             // Already loaded (or on its way, and then it reaches the mini player by itself).
+            #[cfg(feature = "desktop")]
             if let Some(ui) = self.ui().filter(|ui| ui.get_has_big_cover()) {
                 self.mini.set_cover(if ui.get_art_show_a() { ui.get_big_cover_a() } else { ui.get_big_cover_b() });
             }
@@ -1792,8 +1887,11 @@ impl App {
                     if let Some(large) = large {
                         let cover = Image::from_rgba8(large.cover);
                         // The mini player is cover-sized too: the list thumbnail would look soft.
-                        app.mini.set_cover(cover.clone());
-                        app.mini.set_has_cover(true);
+                        #[cfg(feature = "desktop")]
+                        {
+                            app.mini.set_cover(cover.clone());
+                            app.mini.set_has_cover(true);
+                        }
                         // Into the hidden layer, then flip: Big Picture cross-fades to it.
                         let backdrop = Image::from_rgba8(large.backdrop);
                         if ui.get_art_show_a() {
@@ -1813,10 +1911,14 @@ impl App {
     /// Runs the audio capture only while the bars are on screen.
     fn update_spectrum(&mut self) {
         let on = self.settings.spectrum && !self.settings.performance_mode;
+        #[cfg(feature = "desktop")]
         let in_island = on && self.settings.island_spectrum;
+        #[cfg(not(feature = "desktop"))]
+        let in_island = false;
         if let Some(ui) = self.ui() {
             ui.set_show_spectrum(on && self.big_picture);
         }
+        #[cfg(feature = "desktop")]
         self.island.set_show_spectrum(in_island);
         let kind = self.visual_kind();
         if let Some(ui) = self.ui() {
@@ -1825,7 +1927,11 @@ impl App {
         if kind == visual::NONE {
             SCENE.with(|s| s.borrow_mut().frame = None);
         }
-        let wanted = (on && self.big_picture) || kind > 0 || (in_island && self.island.get_open());
+        #[cfg(feature = "desktop")]
+        let island_open = self.island.get_open();
+        #[cfg(not(feature = "desktop"))]
+        let island_open = false;
+        let wanted = (on && self.big_picture) || kind > 0 || (in_island && island_open);
         if !wanted {
             if let Some(analyser) = self.analyser.take() {
                 // Closing the capture waits for its thread: not on the UI thread.
@@ -1857,8 +1963,11 @@ impl App {
                             if let Some(ui) = app.ui() {
                                 ui.set_show_spectrum(false);
                             }
+                            #[cfg(feature = "desktop")]
                             app.island.set_show_spectrum(false);
-                            app.notify(format!("No se pudo leer el audio para el espectro: {error}"));
+                            if cfg!(feature = "visualizer") {
+                                app.notify(format!("No se pudo leer el audio para el espectro: {error}"));
+                            }
                         }
                     }
                 })
@@ -1977,6 +2086,7 @@ impl App {
         }
     }
 
+    #[cfg(feature = "desktop")]
     fn open_mini(&mut self) {
         if self.mini_open {
             return;
@@ -2003,6 +2113,7 @@ impl App {
         self.update_island();
     }
 
+    #[cfg(feature = "desktop")]
     fn close_mini(&mut self) {
         if !self.mini_open {
             return;
@@ -2018,6 +2129,7 @@ impl App {
 
     // ---- Windows media controls ------------------------------------------------------------
 
+    #[cfg(feature = "desktop")]
     fn update_system_media(&mut self) {
         let Some(track) = self.index.and_then(|i| self.queue.get(i)).cloned() else { return };
         let cover = match &track.art {
@@ -2032,6 +2144,7 @@ impl App {
         }
     }
 
+    #[cfg(feature = "desktop")]
     fn register_system_media(&mut self, attempts: u32) {
         let Some(ui) = self.ui() else { return };
         match system_media::SystemMedia::new(ui.window(), |action| {
@@ -2050,6 +2163,7 @@ impl App {
         }
     }
 
+    #[cfg(feature = "desktop")]
     fn media_action(&mut self, action: system_media::Action) {
         use system_media::Action;
         // A key press can arrive twice (hotkey and system media controls): act once.
@@ -2442,6 +2556,7 @@ impl App {
     fn action(&mut self) {
         match self.view {
             View::Folders => {
+                #[cfg(feature = "desktop")]
                 if let Some(dir) = rfd::FileDialog::new().set_title("Abrir carpeta de música").pick_folder() {
                     self.open_dir(Some(dir));
                 }
@@ -2452,6 +2567,7 @@ impl App {
     }
 
     fn add_library_folder(&mut self) {
+        #[cfg(feature = "desktop")]
         if let Some(dir) = rfd::FileDialog::new().set_title("Añadir carpeta a la biblioteca").pick_folder() {
             if !self.settings.library_roots.contains(&dir) {
                 self.settings.library_roots.push(dir);
@@ -2767,10 +2883,13 @@ impl App {
                     Source::File(path) => path.display().to_string(),
                     Source::YouTube { id, .. } => format!("https://music.youtube.com/watch?v={id}"),
                 };
+                #[cfg(feature = "desktop")]
                 match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
                     Ok(()) => self.notify("Copiado al portapapeles".into()),
                     Err(error) => self.notify(format!("No se pudo copiar: {error}")),
                 }
+                #[cfg(not(feature = "desktop"))]
+                let _ = text;
             }
             "download" => self.download(track),
             "favorite" => self.toggle_favorite(&track),
@@ -3294,10 +3413,13 @@ impl App {
                     Target::Album(id) => format!("https://music.youtube.com/browse/{id}"),
                     Target::SongRadio(id, _) => format!("https://music.youtube.com/watch?v={id}&list=RDAMVM{id}"),
                 };
+                #[cfg(feature = "desktop")]
                 match arboard::Clipboard::new().and_then(|mut c| c.set_text(link)) {
                     Ok(()) => self.notify("Enlace copiado".into()),
                     Err(error) => self.notify(format!("No se pudo copiar: {error}")),
                 }
+                #[cfg(not(feature = "desktop"))]
+                let _ = link;
             }
             (_, Target::Artist(_)) => {}
             _ => self.with_list(target, action.to_string()),
@@ -3683,6 +3805,7 @@ impl App {
 
     // ---- voice assistant -----------------------------------------------------------------------
 
+    #[cfg(feature = "voice")]
     fn set_voice(&mut self, on: bool) {
         self.settings.voice = on;
         self.persist_soon();
@@ -3701,6 +3824,7 @@ impl App {
         self.push_settings();
     }
 
+    #[cfg(feature = "voice")]
     fn start_voice(&mut self) {
         let microphones = voice::microphones();
         let microphone = if self.settings.voice_mic.is_empty() || !microphones.contains(&self.settings.voice_mic) { String::new() } else { self.settings.voice_mic.clone() };
@@ -3734,6 +3858,7 @@ impl App {
 
     /// Artist names Whisper should expect, the ones listened to most first (plays weigh more
     /// than songs owned; followed artists count too): it spells them right then.
+    #[cfg(feature = "voice")]
     fn voice_vocabulary(&self) -> String {
         let mut counts: HashMap<&str, usize> = HashMap::new();
         for song in &self.songs {
@@ -3753,6 +3878,7 @@ impl App {
         list.into_iter().take(40).map(|(name, _)| name).collect::<Vec<_>>().join(", ")
     }
 
+    #[cfg(feature = "voice")]
     fn voice_event(&mut self, event: voice::Event) {
         if self.assistant.is_none() {
             return;
@@ -3784,7 +3910,7 @@ impl App {
                 self.unduck();
                 // Heard in conversation (no "Koda" in what was said, and no sense either): quietly
                 // nothing, rather than "No entendí" in the middle of a chat.
-                if matches!(intent, voice::Intent::Unknown(_)) && !voice::intent::calls_koda(&text) {
+                if matches!(intent, voice::Intent::Unknown(_)) && !intent::calls_koda(&text) {
                     voice::debug_log("ignorado: no llamaba a Koda");
                     return self.voice_feedback(0, String::new());
                 }
@@ -3802,14 +3928,20 @@ impl App {
     }
 
     /// The capsule in the window and in the island: 0 hidden, 1 listening, 2 thinking, 3 answer.
+    #[cfg(feature = "voice")]
     fn voice_feedback(&mut self, state: i32, text: String) {
         self.voice_seq += 1;
         if let Some(ui) = self.ui() {
             ui.set_voice_state(state);
             ui.set_voice_text(text.as_str().into());
         }
-        self.island.set_voice_state(state);
-        self.island.set_voice_text(text.into());
+        #[cfg(feature = "desktop")]
+        {
+            self.island.set_voice_state(state);
+            self.island.set_voice_text(text.into());
+        }
+        #[cfg(not(feature = "desktop"))]
+        let _ = text;
         if state == 3 {
             let seq = self.voice_seq;
             Timer::single_shot(Duration::from_millis(2800), move || {
@@ -3881,6 +4013,7 @@ impl App {
     }
 
     /// Does what was asked; returns the answer to show.
+    #[cfg(feature = "voice")]
     fn voice_do(&mut self, intent: voice::Intent, text: &str) -> String {
         use voice::Intent as I;
         let current = self.index.and_then(|i| self.queue.get(i)).cloned();
@@ -3942,7 +4075,7 @@ impl App {
                 if want { "Guardada en Mis favoritos".into() } else { "Quitada de Mis favoritos".into() }
             }
             I::Shuffle => {
-                let said = voice::intent::normalise(text);
+                let said = intent::normalise(text);
                 let off = ["desactiv", "quita", "apaga", "sin "].iter().any(|w| said.contains(w));
                 let on = !off && ["activ", "pon ", "enciende", "mezcla"].iter().any(|w| said.contains(w));
                 if (off && self.settings.shuffle) || (on && !self.settings.shuffle) || (!on && !off) {
@@ -3951,7 +4084,7 @@ impl App {
                 if self.settings.shuffle { "Aleatorio activado".into() } else { "Aleatorio desactivado".into() }
             }
             I::Repeat => {
-                let said = voice::intent::normalise(text);
+                let said = intent::normalise(text);
                 let off = ["desactiv", "quita", "apaga", "sin "].iter().any(|w| said.contains(w));
                 // "Repite esta", "en bucle": this song; "repite la lista": the list; off: no repeat.
                 let wanted = if off {
@@ -3991,7 +4124,7 @@ impl App {
             I::FullScreen => {
                 // "Pantalla completa" means the whole screen, even if Big Picture was last left
                 // in its window ("big picture" / "modo cine" keep that choice).
-                let said = voice::intent::normalise(text);
+                let said = intent::normalise(text);
                 let whole = said.contains("pantalla completa") || said.contains("full screen") || said.contains("fullscreen");
                 if whole && self.settings.big_windowed {
                     self.settings.big_windowed = false;
@@ -4039,7 +4172,7 @@ impl App {
                     format!("Mix de «{}»", track.title)
                 } else {
                     // A misheard name ("deathpilly lex") snaps to the artist it sounds like.
-                    let name = self.sounds_like_artist(&voice::intent::normalise(&query)).unwrap_or(query);
+                    let name = self.sounds_like_artist(&intent::normalise(&query)).unwrap_or(query);
                     self.artist_mix_by_name(name.clone());
                     format!("Mix de {name}")
                 }
@@ -4047,7 +4180,7 @@ impl App {
             I::Unknown(heard) => {
                 // Just a name ("Foster The People"): that artist, if it is one of the library's.
                 match self.sounds_like_artist(&heard).filter(|_| !heard.is_empty() && heard.split(' ').count() <= 5) {
-                    Some(name) if similarity(&heard, &voice::intent::normalise(&name)) >= 0.6 => self.voice_play(&name),
+                    Some(name) if similarity(&heard, &intent::normalise(&name)) >= 0.6 => self.voice_play(&name),
                     _ => {
                         // "…por lo que, Don Bidon, de A$AP Rocky": the end of what was said may name
                         // a song of the library clearly enough.
@@ -4057,7 +4190,7 @@ impl App {
                         let artist = (0..words.len().min(6)).find_map(|k| {
                             let tail = words[k..].join(" ");
                             let tail = tail.strip_prefix("the ").or_else(|| tail.strip_prefix("de ")).unwrap_or(&tail).to_string();
-                            self.sounds_like_artist(&tail).filter(|name| similarity(&tail, &voice::intent::normalise(name)) >= 0.85)
+                            self.sounds_like_artist(&tail).filter(|name| similarity(&tail, &intent::normalise(name)) >= 0.85)
                         });
                         if let Some(name) = artist {
                             let mixish = words.iter().any(|w| matches!(*w, "mix" | "pix" | "miks" | "mics" | "mis" | "radio"));
@@ -4097,7 +4230,7 @@ impl App {
             .flat_map(|s| s.artist.split([',', '&']).map(|a| a.trim().to_string()).collect::<Vec<_>>())
             .chain(self.followed.iter().map(|f| f.name.clone()));
         for name in names {
-            let normal = voice::intent::normalise(&name);
+            let normal = intent::normalise(&name);
             let score = similarity(heard, &normal).max(sound_alike(&heard_sound, &phonetic(&normal)));
             if best.as_ref().is_none_or(|(b, _)| score > *b) {
                 best = Some((score, name));
@@ -4115,21 +4248,21 @@ impl App {
         let mut best: Option<(f32, usize)> = None;
         for (i, song) in self.songs.iter().enumerate() {
             // Each part counts: "DON'T BE DUMB / TRIP BABY", "AIR FORCE (BLACK DEMARCO)".
-            let mut parts: Vec<String> = song.title.split(['/', '|', '(', ')']).map(|p| bare_title(&voice::intent::normalise(p))).filter(|p| !p.is_empty()).collect();
-            parts.push(bare_title(&voice::intent::normalise(&song.title)));
+            let mut parts: Vec<String> = song.title.split(['/', '|', '(', ')']).map(|p| bare_title(&intent::normalise(p))).filter(|p| !p.is_empty()).collect();
+            parts.push(bare_title(&intent::normalise(&song.title)));
             let mut song_best = 0.0f32;
             for title in &parts {
             let title = title.as_str();
             let score = match split {
                 Some((t, a)) => {
-                    let artist = voice::intent::normalise(&song.artist);
+                    let artist = intent::normalise(&song.artist);
                     let by_title = name_score(t, title);
                     (0.6 * by_title + 0.4 * name_score(a, &artist)).max(0.9 * by_title).max(name_score(q, title))
                 }
                 None => {
                     // No "de": "100 drums amaray" may still be the title then the artist, split
                     // anywhere, or both run together.
-                    let artist = voice::intent::normalise(&song.artist);
+                    let artist = intent::normalise(&song.artist);
                     let words: Vec<&str> = q.split(' ').collect();
                     let mut score = name_score(q, title).max(0.9 * name_score(q, &format!("{title} {artist}")));
                     for k in 1..words.len() {
@@ -4149,9 +4282,10 @@ impl App {
         best
     }
 
+    #[cfg(feature = "voice")]
     fn voice_play(&mut self, query: &str) -> String {
         // "ánbum", "albun": "álbum" misheard.
-        let q = spoken(&voice::intent::normalise(query))
+        let q = spoken(&intent::normalise(query))
             .split(' ')
             .map(|w| if matches!(w, "anbum" | "albun" | "ambum" | "albo" | "abum") { "album" } else { w })
             .collect::<Vec<_>>()
@@ -4164,7 +4298,7 @@ impl App {
             let known = self
                 .songs
                 .iter()
-                .flat_map(|s| s.artist.split([',', '&']).map(|a| voice::intent::normalise(a.trim())).collect::<Vec<_>>())
+                .flat_map(|s| s.artist.split([',', '&']).map(|a| intent::normalise(a.trim())).collect::<Vec<_>>())
                 .filter(|a| a.len() >= 4 && rest.contains(a.as_str()))
                 .max_by_key(|a| a.len());
             let (album_q, artist_q) = match known {
@@ -4183,11 +4317,11 @@ impl App {
                 if song.album.is_empty() {
                     continue;
                 }
-                let album = voice::intent::normalise(&song.album);
+                let album = intent::normalise(&song.album);
                 let bare = bare_title(&album);
                 let mut score = name_score(&album_q, &bare).max(part_of(&album_q, &album));
                 if let Some(artist) = &artist_q {
-                    let by = voice::intent::normalise(&song.artist);
+                    let by = intent::normalise(&song.artist);
                     score = (0.75 * score + 0.25 * name_score(artist, &by)).max(0.9 * score);
                 }
                 if best.is_none_or(|(b, _)| score > b) {
@@ -4201,7 +4335,7 @@ impl App {
                 // album names it.
                 let part = album_q.replace(' ', "");
                 let many: Vec<Track> = if part.len() >= 4 {
-                    self.songs.iter().filter(|s| voice::intent::normalise(&s.album).replace(' ', "").contains(&part)).map(Track::from_song).collect()
+                    self.songs.iter().filter(|s| intent::normalise(&s.album).replace(' ', "").contains(&part)).map(Track::from_song).collect()
                 } else {
                     Vec::new()
                 };
@@ -4244,7 +4378,7 @@ impl App {
             .songs
             .iter()
             .enumerate()
-            .filter(|(_, s)| artist_q.is_none() && s.artist.split([',', '&']).any(|a| similarity(&q, &voice::intent::normalise(a)) >= 0.85))
+            .filter(|(_, s)| artist_q.is_none() && s.artist.split([',', '&']).any(|a| similarity(&q, &intent::normalise(a)) >= 0.85))
             .map(|(i, _)| i)
             .collect();
         let _ = &title_q;
@@ -4253,7 +4387,7 @@ impl App {
         let mut named: Option<(String, Vec<usize>)> = None;
         for song in &self.songs {
             for artist in song.artist.split([',', '&']) {
-                let normal = voice::intent::normalise(artist.trim());
+                let normal = intent::normalise(artist.trim());
                 if normal.len() >= 4 && q.contains(&normal) && named.as_ref().is_none_or(|(n, _)| normal.len() > n.len()) {
                     named = Some((normal, Vec::new()));
                 }
@@ -4267,11 +4401,11 @@ impl App {
             let rest = rest.join(" ");
             let mut best: Option<(f32, usize)> = None;
             for (i, song) in self.songs.iter().enumerate() {
-                if !song.artist.split([',', '&']).any(|a| voice::intent::normalise(a.trim()) == artist) {
+                if !song.artist.split([',', '&']).any(|a| intent::normalise(a.trim()) == artist) {
                     continue;
                 }
                 for part in song.title.split(['/', '|', '(', ')']) {
-                    let score = name_score(&rest, &bare_title(&voice::intent::normalise(part)));
+                    let score = name_score(&rest, &bare_title(&intent::normalise(part)));
                     if best.is_none_or(|(b, _)| score > b) {
                         best = Some((score, i));
                     }
@@ -4295,7 +4429,7 @@ impl App {
             }
         }
         if !by_artist.is_empty() {
-            let name = self.songs[by_artist[0]].artist.split([',', '&']).find(|a| similarity(&q, &voice::intent::normalise(a)) >= 0.85).unwrap_or(query).trim().to_string();
+            let name = self.songs[by_artist[0]].artist.split([',', '&']).find(|a| similarity(&q, &intent::normalise(a)) >= 0.85).unwrap_or(query).trim().to_string();
             let tracks: Vec<Track> = by_artist.iter().map(|&i| Track::from_song(&self.songs[i])).collect();
             self.play_list(tracks, 0, true);
             return format!("Reproduciendo a {name}");
@@ -4308,7 +4442,7 @@ impl App {
             for song in &self.songs {
                 for artist in song.artist.split([',', '&']) {
                     let artist = artist.trim();
-                    let score = sound_alike(&heard, &phonetic(&voice::intent::normalise(artist)));
+                    let score = sound_alike(&heard, &phonetic(&intent::normalise(artist)));
                     if best.is_none_or(|(b, _)| score > b) {
                         best = Some((score, artist));
                     }
@@ -4316,11 +4450,11 @@ impl App {
             }
             if let Some((_, artist)) = best.filter(|(score, _)| *score >= 0.6) {
                 let name = artist.to_string();
-                let wanted = voice::intent::normalise(&name);
+                let wanted = intent::normalise(&name);
                 let tracks: Vec<Track> = self
                     .songs
                     .iter()
-                    .filter(|s| s.artist.split([',', '&']).any(|a| voice::intent::normalise(a) == wanted))
+                    .filter(|s| s.artist.split([',', '&']).any(|a| intent::normalise(a) == wanted))
                     .map(Track::from_song)
                     .collect();
                 if !tracks.is_empty() {
@@ -4592,6 +4726,7 @@ impl App {
     /// "Enviar a la papelera" (recoverable) or "Eliminar del disco…" (asks first).
     fn remove_file(&mut self, path: PathBuf, to_bin: bool) {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        #[cfg(feature = "desktop")]
         if !to_bin {
             let answer = rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Warning)
@@ -4603,6 +4738,8 @@ impl App {
                 return;
             }
         }
+        #[cfg(not(feature = "desktop"))]
+        let _ = name;
         // A song that is playing is held open by the player: move on first.
         let playing = self.index.and_then(|i| self.queue.get(i)).is_some_and(|t| matches!(&t.source, Source::File(p) if *p == path));
         if playing {
@@ -5238,24 +5375,34 @@ impl App {
             ui.set_position(0.0);
             ui.set_position_text("0:00".into());
         }
-        self.mini.set_track_title(track.title.as_str().into());
-        self.mini.set_track_artist(track.byline().into());
-        self.mini.set_has_cover(art.is_some());
-        self.mini.set_cover(art.clone().unwrap_or_default());
-        self.mini.set_progress(0.0);
-        self.island.set_track_title(track.title.as_str().into());
-        self.island.set_track_artist(track.byline().into());
-        self.island.set_has_cover(art.is_some());
-        self.island.set_cover(art.unwrap_or_default());
-        self.island.set_progress(0.0);
-        self.island.set_elapsed("0:00".into());
-        self.island.set_remaining(library::format_time(self.duration.max(0.0)).into());
-        self.update_island();
+        #[cfg(feature = "desktop")]
+        {
+            self.mini.set_track_title(track.title.as_str().into());
+            self.mini.set_track_artist(track.byline().into());
+            self.mini.set_has_cover(art.is_some());
+            self.mini.set_cover(art.clone().unwrap_or_default());
+            self.mini.set_progress(0.0);
+            self.island.set_track_title(track.title.as_str().into());
+            self.island.set_track_artist(track.byline().into());
+            self.island.set_has_cover(art.is_some());
+            self.island.set_cover(art.unwrap_or_default());
+            self.island.set_progress(0.0);
+            self.island.set_elapsed("0:00".into());
+            self.island.set_remaining(library::format_time(self.duration.max(0.0)).into());
+            self.update_island();
+        }
+        #[cfg(not(feature = "desktop"))]
+        let _ = art;
         self.apply_accent();
-        if self.big_picture || self.mini_open {
+        #[cfg(feature = "desktop")]
+        let want_large = self.big_picture || self.mini_open;
+        #[cfg(not(feature = "desktop"))]
+        let want_large = self.big_picture;
+        if want_large {
             self.load_large_art();
         }
         self.push_up_next();
+        #[cfg(feature = "desktop")]
         self.update_system_media();
         self.push_now_favorite();
         // Only the playing flag changes: update rows in place instead of re-rendering.
@@ -5328,32 +5475,38 @@ impl App {
                 }
                 ui.set_position_text(library::format_time(position).into());
                 if self.duration > 0.0 {
-                    self.island.set_progress((position / self.duration) as f32);
-                    self.mini.set_progress((position / self.duration) as f32);
-                    // The flyout's timeline: now and then, and after a jump.
-                    if (position - self.system_media_position).abs() > 5.0 {
-                        self.system_media_position = position;
-                        let playing = self.playing;
-                        if let Some(media) = &mut self.system_media {
-                            media.playback(playing, position);
+                    #[cfg(feature = "desktop")]
+                    {
+                        self.island.set_progress((position / self.duration) as f32);
+                        self.mini.set_progress((position / self.duration) as f32);
+                        // The flyout's timeline: now and then, and after a jump.
+                        if (position - self.system_media_position).abs() > 5.0 {
+                            self.system_media_position = position;
+                            let playing = self.playing;
+                            if let Some(media) = &mut self.system_media {
+                                media.playback(playing, position);
+                            }
                         }
+                        self.island.set_elapsed(library::format_time(position).into());
+                        self.island.set_remaining(library::format_time((self.duration - position).max(0.0)).into());
                     }
-                    self.island.set_elapsed(library::format_time(position).into());
-                    self.island.set_remaining(library::format_time((self.duration - position).max(0.0)).into());
                 }
             }
             Event::Playing(playing) => {
                 self.playing = playing;
                 ui.set_playing(playing);
-                self.island.set_playing(playing);
-                self.mini.set_playing(playing);
-                let position = self.position;
-                if let Some(media) = &mut self.system_media {
-                    media.playback(playing, position);
+                #[cfg(feature = "desktop")]
+                {
+                    self.island.set_playing(playing);
+                    self.mini.set_playing(playing);
+                    let position = self.position;
+                    if let Some(media) = &mut self.system_media {
+                        media.playback(playing, position);
+                    }
+                    self.island.global::<Spin>().set_playing(playing);
+                    self.tray.set_playing(playing);
                 }
                 ui.global::<Spin>().set_playing(playing);
-                self.island.global::<Spin>().set_playing(playing);
-                self.tray.set_playing(playing);
             }
             Event::Finished { .. } => {
                 self.end_listen(false);
@@ -5586,8 +5739,11 @@ fn main() -> Result<(), slint::PlatformError> {
     // Menus dark like the rest of the app.
     platform::dark_menus();
     let ui = AppWindow::new()?;
+    #[cfg(feature = "desktop")]
     let island = Island::new()?;
+    #[cfg(feature = "desktop")]
     let mini = MiniPlayer::new()?;
+    #[cfg(feature = "desktop")]
     let tray = Tray::new()?;
     let settings = Settings::load();
 
@@ -5611,8 +5767,13 @@ fn main() -> Result<(), slint::PlatformError> {
     };
     ui.set_eq_presets(strings(presets.iter().map(|p| p.name.clone())));
     ui.set_app_version(update::VERSION.into());
+    ui.set_desktop(cfg!(feature = "desktop"));
+    ui.set_touch(cfg!(target_os = "android"));
+    ui.set_voice_available(cfg!(feature = "voice"));
+    ui.set_visualizer_available(cfg!(feature = "visualizer"));
     ui.set_volume(settings.volume);
     ui.set_sort_options(strings(SORT_OPTIONS.map(String::from)));
+    #[cfg(feature = "desktop")]
     ui.set_island_positions(strings(island::POSITIONS.map(String::from)));
     ui.set_save_formats(strings(SAVE_FORMATS.map(String::from)));
     ui.set_limit_options(strings(LIMITS.map(|l| l.0.to_string())));
@@ -5635,13 +5796,16 @@ fn main() -> Result<(), slint::PlatformError> {
     let spectrum_model = Rc::new(VecModel::from(vec![0.0f32; 2 * spectrum::BANDS]));
     install_scenes(&ui);
     ui.set_spectrum(ModelRc::from(spectrum_model.clone()));
+    #[cfg(feature = "desktop")]
     island.set_levels(ModelRc::from(spectrum_model.clone()));
     let start_dir = settings.last_dir.clone().filter(|d| d.is_dir()).or_else(dirs::audio_dir);
 
     APP.with(|app| {
         *app.borrow_mut() = Some(App {
             ui: ui.as_weak(),
+            #[cfg(feature = "desktop")]
             island: island.clone_strong(),
+            #[cfg(feature = "desktop")]
             tray: tray.clone_strong(),
             engine,
             draft: settings.effects.clone(),
@@ -5649,21 +5813,28 @@ fn main() -> Result<(), slint::PlatformError> {
             settings,
             save_timer: Timer::default(),
             notice_timer: Timer::default(),
+            #[cfg(feature = "desktop")]
             island_timer: Timer::default(),
             storage: StorageUsage::default(),
             storage_busy: false,
+            #[cfg(feature = "desktop")]
             brand_accent: std::cell::Cell::new(None),
             accent_now: std::cell::Cell::new(None),
             accent_to: std::cell::Cell::new(None),
             accent_timer: Timer::default(),
+            #[cfg(feature = "desktop")]
             mini: mini.clone_strong(),
+            #[cfg(feature = "desktop")]
             mini_open: false,
             big_picture: false,
             large_art_for: None,
             analyser: None,
+            #[cfg(feature = "desktop")]
             system_media: None,
             favorite_keys: HashSet::new(),
+            #[cfg(feature = "desktop")]
             system_media_position: 0.0,
+            #[cfg(feature = "desktop")]
             last_media_action: None,
             analyser_starting: false,
             spectrum_timer: Timer::default(),
@@ -5689,7 +5860,9 @@ fn main() -> Result<(), slint::PlatformError> {
             lyrics: None,
             lyrics_line: None,
             scroll_memory: HashMap::new(),
+            #[cfg(feature = "voice")]
             assistant: None,
+            #[cfg(feature = "voice")]
             voice_hotkey: None,
             voice_ducked: false,
             voice_unmute_to: None,
@@ -5934,6 +6107,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }));
 
     // Closing: keep playing in the tray when background playback is on, otherwise quit.
+    #[cfg(feature = "desktop")]
     ui.window().on_close_requested(|| {
         let mut background = false;
         with_app(|app| background = app.settings.background);
@@ -5943,44 +6117,54 @@ fn main() -> Result<(), slint::PlatformError> {
         CloseRequestResponse::HideWindow
     });
 
+    ui.on_system_back(|| {
+        let mut handled = false;
+        with_app(|app| handled = app.system_back());
+        handled
+    });
+
     // ---- island ----
-    island.on_toggle_play(|| with_app(App::toggle_play));
-    island.on_next(|| with_app(App::next));
-    island.on_previous(|| with_app(App::previous));
-    island.on_open_app(|| with_app(|app| app.show_main()));
-    // Grow the clickable shape at once when opening; shrink it once the closing animation is done.
-    island.on_open_changed(|open| with_app(|app| {
-        // Cheap when the style is intact; restores it if the toolkit rewrote it.
-        platform::make_tool_window(app.island.window());
-        app.update_spectrum();
-        if open {
-            app.island_timer.stop();
-            island::shape(&app.island, true);
-        } else {
-            app.island_timer.start(TimerMode::SingleShot, Duration::from_millis(320), || {
-                with_app(|app| {
-                    if !app.island.get_open() {
-                        island::shape(&app.island, false);
-                    }
-                })
-            });
-        }
-    }));
-    island.on_drag_by(|dx, dy| with_app(|app| {
-        trace!("island drag by {dx:.0},{dy:.0}");
-        island::drag_by(&app.island, dx, dy)
-    }));
-    island.on_drag_ended(|| with_app(|app| {
-        trace!("island drag ended");
-        app.settings.island_custom = Some(island::end_drag(&app.island));
-        app.persist_soon();
-    }));
+    #[cfg(feature = "desktop")]
+    {
+        island.on_toggle_play(|| with_app(App::toggle_play));
+        island.on_next(|| with_app(App::next));
+        island.on_previous(|| with_app(App::previous));
+        island.on_open_app(|| with_app(|app| app.show_main()));
+        // Grow the clickable shape at once when opening; shrink it once the closing animation is done.
+        island.on_open_changed(|open| with_app(|app| {
+            // Cheap when the style is intact; restores it if the toolkit rewrote it.
+            platform::make_tool_window(app.island.window());
+            app.update_spectrum();
+            if open {
+                app.island_timer.stop();
+                island::shape(&app.island, true);
+            } else {
+                app.island_timer.start(TimerMode::SingleShot, Duration::from_millis(320), || {
+                    with_app(|app| {
+                        if !app.island.get_open() {
+                            island::shape(&app.island, false);
+                        }
+                    })
+                });
+            }
+        }));
+        island.on_drag_by(|dx, dy| with_app(|app| {
+            trace!("island drag by {dx:.0},{dy:.0}");
+            island::drag_by(&app.island, dx, dy)
+        }));
+        island.on_drag_ended(|| with_app(|app| {
+            trace!("island drag ended");
+            app.settings.island_custom = Some(island::end_drag(&app.island));
+            app.persist_soon();
+        }));
+    }
 
     // ---- Big Picture and mini player ----
     ui.on_toggle_big_picture(|| with_app(|app| {
         let on = !app.big_picture;
         app.set_big_picture(on);
     }));
+    #[cfg(feature = "desktop")]
     ui.on_mini_player(|| with_app(App::open_mini));
     ui.on_toggle_now_favorite(|| with_app(|app| {
         if let Some(track) = app.index.and_then(|i| app.queue.get(i)).cloned() {
@@ -5988,40 +6172,44 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     }));
     ui.on_play_up_next(|i| with_app(|app| app.play_up_next(i.max(0) as usize)));
-    mini.on_toggle_play(|| with_app(App::toggle_play));
-    mini.on_next(|| with_app(App::next));
-    mini.on_previous(|| with_app(App::previous));
-    mini.on_restore(|| with_app(App::close_mini));
-    mini.on_drag_by(|dx, dy| with_app(|app| mini::drag_by(&app.mini, dx, dy)));
-    // Resized: remember the size and keep the grown window on screen.
-    mini.on_resized(|| with_app(|app| {
-        app.settings.mini_side = app.mini.get_side();
-        app.settings.mini_position = Some(mini::position(&app.mini));
-        mini::place(&app.mini, app.settings.mini_position);
-        app.persist_soon();
-    }));
-    mini.on_drag_ended(|| with_app(|app| {
-        app.settings.mini_position = Some(mini::position(&app.mini));
-        app.persist_soon();
-    }));
+    #[cfg(feature = "desktop")]
+    {
+        mini.on_toggle_play(|| with_app(App::toggle_play));
+        mini.on_next(|| with_app(App::next));
+        mini.on_previous(|| with_app(App::previous));
+        mini.on_restore(|| with_app(App::close_mini));
+        mini.on_drag_by(|dx, dy| with_app(|app| mini::drag_by(&app.mini, dx, dy)));
+        // Resized: remember the size and keep the grown window on screen.
+        mini.on_resized(|| with_app(|app| {
+            app.settings.mini_side = app.mini.get_side();
+            app.settings.mini_position = Some(mini::position(&app.mini));
+            mini::place(&app.mini, app.settings.mini_position);
+            app.persist_soon();
+        }));
+        mini.on_drag_ended(|| with_app(|app| {
+            app.settings.mini_position = Some(mini::position(&app.mini));
+            app.persist_soon();
+        }));
 
-    // ---- tray ----
-    tray.on_show_app(|| with_app(|app| app.show_main()));
-    tray.on_toggle_play(|| with_app(App::toggle_play));
-    tray.on_next(|| with_app(App::next));
-    tray.on_previous(|| with_app(App::previous));
-    tray.on_toggle_island(|| with_app(|app| {
-        let on = !app.settings.island;
-        app.setting_bool("island", on);
-    }));
-    tray.on_quit(|| {
-        let _ = slint::quit_event_loop();
-    });
+        // ---- tray ----
+        tray.on_show_app(|| with_app(|app| app.show_main()));
+        tray.on_toggle_play(|| with_app(App::toggle_play));
+        tray.on_next(|| with_app(App::next));
+        tray.on_previous(|| with_app(App::previous));
+        tray.on_toggle_island(|| with_app(|app| {
+            let on = !app.settings.island;
+            app.setting_bool("island", on);
+        }));
+        tray.on_quit(|| {
+            let _ = slint::quit_event_loop();
+        });
+    }
 
     // With ZUNO_UI_DEBUG: report every time the UI thread stops answering for more than 50 ms,
     // whatever the cause (our code, layout, rendering).
     let stall_watch = Timer::default();
     let frame_report = Timer::default();
+    #[cfg(feature = "desktop")]
     if ui_debug() {
         let loop_max = Rc::new(std::cell::Cell::new(Duration::ZERO));
         let last = std::cell::Cell::new(std::time::Instant::now());
@@ -6054,6 +6242,8 @@ fn main() -> Result<(), slint::PlatformError> {
             );
         });
     }
+    #[cfg(not(feature = "desktop"))]
+    let _ = (&stall_watch, &frame_report);
 
     // Testing aid: ZUNO_WINDOW_SIZE=400x820 opens the window at that logical size.
     if let Some((w, h)) = std::env::var("ZUNO_WINDOW_SIZE").ok().and_then(|v| {
@@ -6066,17 +6256,20 @@ fn main() -> Result<(), slint::PlatformError> {
     youtube::update_ytdlp_weekly();
     // The native window only exists once the event loop runs: register with the system media
     // controls a moment later.
-    Timer::single_shot(Duration::from_millis(300), || with_app(|app| app.register_system_media(10)));
-    platform::listen_media_keys(|key| {
-        use system_media::Action;
-        let action = match key {
-            platform::MediaKey::PlayPause => Action::Toggle,
-            platform::MediaKey::Next => Action::Next,
-            platform::MediaKey::Previous => Action::Previous,
-            platform::MediaKey::Stop => Action::Stop,
-        };
-        let _ = slint::invoke_from_event_loop(move || with_app(|app| app.media_action(action)));
-    });
+    #[cfg(feature = "desktop")]
+    {
+        Timer::single_shot(Duration::from_millis(300), || with_app(|app| app.register_system_media(10)));
+        platform::listen_media_keys(|key| {
+            use system_media::Action;
+            let action = match key {
+                platform::MediaKey::PlayPause => Action::Toggle,
+                platform::MediaKey::Next => Action::Next,
+                platform::MediaKey::Previous => Action::Previous,
+                platform::MediaKey::Stop => Action::Stop,
+            };
+            let _ = slint::invoke_from_event_loop(move || with_app(|app| app.media_action(action)));
+        });
+    }
     with_app(|app| {
         app.rebuild_fingerprints();
         app.refresh_favorites();
@@ -6087,8 +6280,12 @@ fn main() -> Result<(), slint::PlatformError> {
         app.push_effect_models();
         app.render();
         app.rescan();
-        app.update_island();
-        app.update_tray();
+        #[cfg(feature = "desktop")]
+        {
+            app.update_island();
+            app.update_tray();
+        }
+        #[cfg(feature = "voice")]
         if app.settings.voice {
             app.start_voice();
         }
@@ -6103,7 +6300,14 @@ fn main() -> Result<(), slint::PlatformError> {
             let mode = std::env::var("ZUNO_AUTOPLAY").unwrap_or_default();
             if mode == "big" || mode == "mini" {
                 Timer::single_shot(Duration::from_secs(3), move || {
-                    with_app(|app| if mode == "big" { app.set_big_picture(true) } else { app.open_mini() })
+                    with_app(|app| {
+                        if mode == "big" {
+                            app.set_big_picture(true);
+                        } else {
+                            #[cfg(feature = "desktop")]
+                            app.open_mini();
+                        }
+                    })
                 });
             }
         }
@@ -6139,6 +6343,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let _ = slint::invoke_from_event_loop(move || with_app(|app| app.instance_message(message)));
     });
     // Files dropped on the window go to the queue, as in VLC.
+    #[cfg(feature = "desktop")]
     {
         use slint::winit_030::winit::event::WindowEvent;
         use slint::winit_030::{WinitWindowAccessor, WinitWindowEventResult};
@@ -6173,8 +6378,11 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let result = slint::run_event_loop_until_quit();
     with_app(|app| {
-        app.assistant = None;
-        app.voice_hotkey = None;
+        #[cfg(feature = "voice")]
+        {
+            app.assistant = None;
+            app.voice_hotkey = None;
+        }
         app.end_listen(true);
         app.settings.save();
         app.engine.send(Command::Stop);

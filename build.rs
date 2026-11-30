@@ -1,6 +1,11 @@
 fn main() {
     let config = slint_build::CompilerConfiguration::new().with_style("fluent-dark".into());
-    slint_build::compile_with_config("ui/app.slint", config).expect("Slint UI failed to compile");
+    let entry = if std::env::var_os("CARGO_FEATURE_DESKTOP").is_some() {
+        "ui/desktop.slint"
+    } else {
+        "ui/app.slint"
+    };
+    slint_build::compile_with_config(entry, config).expect("Slint UI failed to compile");
 
     // Koda's icon in Explorer, the taskbar and Alt+Tab, plus the file details.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
