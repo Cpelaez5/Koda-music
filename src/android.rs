@@ -5,7 +5,7 @@
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 
 use jni::objects::{JClass, JObject, JString, JValue, JValueOwned, Reference as _};
@@ -24,6 +24,17 @@ struct BridgeState {
 }
 
 static STATE: OnceLock<BridgeState> = OnceLock::new();
+static LAST_INSETS: Mutex<(f32, f32, f32, f32)> = Mutex::new((0.0, 0.0, 0.0, 0.0));
+
+fn store_insets(top: f32, bottom: f32, left: f32, right: f32) {
+    if let Ok(mut guard) = LAST_INSETS.lock() {
+        *guard = (top.max(0.0), bottom.max(0.0), left.max(0.0), right.max(0.0));
+    }
+}
+
+pub fn current_insets() -> (f32, f32, f32, f32) {
+    LAST_INSETS.lock().map(|g| *g).unwrap_or((0.0, 0.0, 0.0, 0.0))
+}
 
 fn jstring_from_val(env: &Env<'_>, val: JValueOwned<'_>) -> Result<String, String> {
     match val {
@@ -88,6 +99,15 @@ pub fn init_runtime(app: &slint::android::AndroidApp) {
             let files_dir = lines.next().filter(|s| !s.is_empty()).map(PathBuf::from);
             let cache_dir = lines.next().filter(|s| !s.is_empty()).map(PathBuf::from);
             let vlc_ptr = lines.next().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0);
+            if let Some(inset_line) = lines.next() {
+                let parts: Vec<f32> = inset_line
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<f32>().ok())
+                    .collect();
+                if parts.len() == 4 {
+                    store_insets(parts[0], parts[1], parts[2], parts[3]);
+                }
+            }
             if let (Some(files), Some(cache)) = (files_dir, cache_dir) {
                 let _ = paths::init_roots(files.clone(), cache, files);
             }
@@ -198,9 +218,27 @@ pub fn music_dirs() -> Vec<PathBuf> {
     .unwrap_or_default()
 }
 
+pub fn has_audio_permission() -> bool {
+    with_bridge(|env, bridge, _| {
+        let val = env
+            .call_static_method(bridge, jni_str!("hasAudioPermission"), jni_sig!("()Z"), &[])
+            .map_err(|e| e.to_string())?;
+        Ok(matches!(val, JValueOwned::Bool(ok) if ok == JNI_TRUE))
+    })
+    .unwrap_or(false)
+}
+
 pub fn request_storage_permission() {
     let _ = with_bridge(|env, bridge, _| {
         env.call_static_method(bridge, jni_str!("requestAudioPermission"), jni_sig!("()V"), &[])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
+pub fn request_insets_refresh() {
+    let _ = with_bridge(|env, bridge, _| {
+        env.call_static_method(bridge, jni_str!("requestInsetsRefresh"), jni_sig!("()V"), &[])
             .map_err(|e| e.to_string())?;
         Ok(())
     });
@@ -259,14 +297,15 @@ pub extern "system" fn Java_com_koda_player_KodaBridge_nativeSetInsets<'caller>(
     left: jfloat,
     right: jfloat,
 ) {
+    store_insets(top, bottom, left, right);
     let _ = unowned_env.with_env(|_| -> Result<(), jni::errors::Error> {
         let _ = slint::invoke_from_event_loop(move || {
             with_app(|app| {
                 if let Some(ui) = app.ui() {
-                    ui.set_inset_top(top);
-                    ui.set_inset_bottom(bottom);
-                    ui.set_inset_left(left);
-                    ui.set_inset_right(right);
+                    ui.set_inset_top(top.max(0.0));
+                    ui.set_inset_bottom(bottom.max(0.0));
+                    ui.set_inset_left(left.max(0.0));
+                    ui.set_inset_right(right.max(0.0));
                 }
             });
         });

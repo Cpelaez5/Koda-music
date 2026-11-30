@@ -1,18 +1,25 @@
 package com.koda.player
 
+import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import org.videolan.libvlc.LibVLC
 import java.io.File
 import java.lang.ref.WeakReference
+import java.util.Locale
 
 object KodaBridge {
     @Volatile
@@ -24,22 +31,93 @@ object KodaBridge {
     @Volatile
     private var libVlc: LibVLC? = null
 
+    @Volatile
+    private var nativeLoaded: Boolean = false
+
+    private fun ensureNativeLoaded() {
+        if (!nativeLoaded) {
+            runCatching {
+                System.loadLibrary("zuno_vlc")
+                nativeLoaded = true
+            }
+        }
+    }
+
+    @Volatile
+    private var insetTop: Float = 0f
+
+    @Volatile
+    private var insetBottom: Float = 0f
+
+    @Volatile
+    private var insetLeft: Float = 0f
+
+    @Volatile
+    private var insetRight: Float = 0f
+
     fun attachActivity(activity: MainActivity) {
         appContext = activity.applicationContext
         activityRef = WeakReference(activity)
+        readInitialInsets(activity)
+    }
+
+    private fun readInitialInsets(activity: Activity) {
+        val density = activity.resources.displayMetrics.density.coerceAtLeast(1f)
+        val rootInsets = activity.window?.decorView?.let { ViewCompat.getRootWindowInsets(it) }
+        if (rootInsets != null) {
+            val bars = rootInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            insetTop = bars.top / density
+            insetBottom = bars.bottom / density
+            insetLeft = bars.left / density
+            insetRight = bars.right / density
+            return
+        }
+        // Fallback before first layout pass so the UI never starts underneath the status bar.
+        if (insetTop <= 0f) {
+            val res = activity.resources
+            val statusId = res.getIdentifier("status_bar_height", "dimen", "android")
+            if (statusId > 0) {
+                insetTop = res.getDimensionPixelSize(statusId) / density
+            }
+        }
+        if (insetBottom <= 0f) {
+            val res = activity.resources
+            val navId = res.getIdentifier("navigation_bar_height", "dimen", "android")
+            if (navId > 0) {
+                // Gesture navigation bars are typically ~16-24dp; cap fallback cleanly until real insets arrive.
+                insetBottom = (res.getDimensionPixelSize(navId) / density).coerceAtMost(24f)
+            }
+        }
     }
 
     @JvmStatic
     fun initApp(activity: Activity): String {
+        ensureNativeLoaded()
         val ctx = activity.applicationContext
         appContext = ctx
         if (activity is MainActivity) {
             activityRef = WeakReference(activity)
         }
+        readInitialInsets(activity)
         val ptr = ensureLibVlc(ctx)
         val filesDir = ctx.filesDir?.absolutePath ?: ""
         val cacheDir = ctx.cacheDir?.absolutePath ?: ""
-        return "$filesDir\n$cacheDir\n$ptr"
+        val insets = String.format(Locale.US, "%.2f,%.2f,%.2f,%.2f", insetTop, insetBottom, insetLeft, insetRight)
+        return "$filesDir\n$cacheDir\n$ptr\n$insets"
+    }
+
+    @JvmStatic
+    fun requestInsetsRefresh() {
+        val activity = activityRef?.get() ?: return
+        activity.runOnUiThread {
+            activity.window?.decorView?.let { decor ->
+                ViewCompat.requestApplyInsets(decor)
+                readInitialInsets(activity)
+                safeSetInsets(insetTop, insetBottom, insetLeft, insetRight)
+            }
+        }
     }
 
     @Synchronized
@@ -86,25 +164,30 @@ object KodaBridge {
     }
 
     @JvmStatic
+    fun hasAudioPermission(): Boolean {
+        val ctx = appContext ?: return false
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return ContextCompat.checkSelfPermission(ctx, perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun isExcludedAudioDir(path: String): Boolean {
+        val lower = path.lowercase(Locale.ROOT)
+        return lower.contains("/notifications") ||
+            lower.contains("/ringtones") ||
+            lower.contains("/alarms") ||
+            lower.contains("whatsapp audio") ||
+            lower.contains("whatsapp voice") ||
+            lower.contains("/com.slack/")
+    }
+
+    @JvmStatic
     fun getMusicDirs(): String {
         val ctx = appContext ?: return ""
         val dirs = linkedSetOf<String>()
-
-        runCatching {
-            val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-            val projection = arrayOf(MediaStore.Audio.Media.DATA)
-            ctx.contentResolver.query(uri, projection, "${MediaStore.Audio.Media.IS_MUSIC} != 0", null, null)
-                ?.use { cursor ->
-                    val col = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
-                    while (col >= 0 && cursor.moveToNext()) {
-                        val path = cursor.getString(col) ?: continue
-                        val parent = File(path).parentFile
-                        if (parent != null && parent.isDirectory && parent.canRead()) {
-                            dirs.add(parent.absolutePath)
-                        }
-                    }
-                }
-        }
 
         listOfNotNull(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
@@ -112,6 +195,28 @@ object KodaBridge {
         ).forEach { folder ->
             if (folder.isDirectory && folder.canRead()) {
                 dirs.add(folder.absolutePath)
+            }
+        }
+
+        if (hasAudioPermission()) {
+            runCatching {
+                val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                val projection = arrayOf(MediaStore.Audio.Media.DATA)
+                ctx.contentResolver.query(uri, projection, "${MediaStore.Audio.Media.IS_MUSIC} != 0", null, null)
+                    ?.use { cursor ->
+                        val col = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+                        while (col >= 0 && cursor.moveToNext()) {
+                            val path = cursor.getString(col) ?: continue
+                            val parent = File(path).parentFile ?: continue
+                            val abs = parent.absolutePath
+                            if (parent.isDirectory && parent.canRead() && !isExcludedAudioDir(abs)) {
+                                // Skip subfolders already covered by a parent root (e.g. Music/Telegram).
+                                if (dirs.none { root -> abs == root || abs.startsWith("$root/") }) {
+                                    dirs.add(abs)
+                                }
+                            }
+                        }
+                    }
             }
         }
 
@@ -170,21 +275,31 @@ object KodaBridge {
     }
 
     fun safeSetInsets(top: Float, bottom: Float, left: Float, right: Float) {
+        insetTop = top
+        insetBottom = bottom
+        insetLeft = left
+        insetRight = right
+        ensureNativeLoaded()
         runCatching { nativeSetInsets(top, bottom, left, right) }
     }
 
     fun safeMediaAction(code: Int) {
+        ensureNativeLoaded()
         runCatching { nativeMediaAction(code) }
     }
 
     fun safeMediaSeek(positionMs: Long) {
+        ensureNativeLoaded()
         runCatching { nativeMediaSeek(positionMs) }
     }
 
-    fun safeOnBackPressed(): Boolean =
-        runCatching { nativeOnBackPressed() }.getOrDefault(false)
+    fun safeOnBackPressed(): Boolean {
+        ensureNativeLoaded()
+        return runCatching { nativeOnBackPressed() }.getOrDefault(false)
+    }
 
     fun safeOnLibraryPermissionGranted() {
+        ensureNativeLoaded()
         runCatching { nativeOnLibraryPermissionGranted() }
     }
 

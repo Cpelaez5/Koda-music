@@ -23,9 +23,11 @@ class MainActivity : NativeActivity() {
     }
 
     private var backCallback: OnBackInvokedCallback? = null
+    private var hadAudioPermission: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         KodaBridge.attachActivity(this)
+        hadAudioPermission = KodaBridge.hasAudioPermission()
         super.onCreate(savedInstanceState)
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -66,6 +68,12 @@ class MainActivity : NativeActivity() {
     override fun onResume() {
         super.onResume()
         KodaBridge.attachActivity(this)
+        ViewCompat.requestApplyInsets(window.decorView)
+        val nowHasPerm = KodaBridge.hasAudioPermission()
+        if (nowHasPerm && !hadAudioPermission) {
+            hadAudioPermission = true
+            KodaBridge.safeOnLibraryPermissionGranted()
+        }
     }
 
     override fun onDestroy() {
@@ -75,7 +83,7 @@ class MainActivity : NativeActivity() {
         super.onDestroy()
     }
 
-    @Suppress("DEPRECATION")
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
         handleBackPress()
     }

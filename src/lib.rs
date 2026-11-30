@@ -2592,12 +2592,16 @@ impl App {
                 }
                 #[cfg(target_os = "android")]
                 {
-                    let dirs = android::music_dirs();
-                    if let Some(dir) = dirs.into_iter().next() {
-                        self.open_dir(Some(dir));
-                    } else {
+                    if !android::has_audio_permission() {
                         android::request_storage_permission();
                         self.notify("Concede permiso de audio para explorar tus carpetas".into());
+                    } else {
+                        let dirs = android::music_dirs();
+                        if let Some(dir) = dirs.into_iter().next() {
+                            self.open_dir(Some(dir));
+                        } else {
+                            self.notify("No se encontraron carpetas de música accesibles".into());
+                        }
                     }
                 }
             }
@@ -2618,10 +2622,14 @@ impl App {
         }
         #[cfg(target_os = "android")]
         {
+            if !android::has_audio_permission() {
+                android::request_storage_permission();
+                self.notify("Concede permiso de audio para cargar tu música".into());
+                return;
+            }
             let dirs = android::music_dirs();
             if dirs.is_empty() {
-                android::request_storage_permission();
-                self.notify("Concede permiso de audio para añadir tus carpetas de música".into());
+                self.notify("No se encontraron carpetas de música en el dispositivo".into());
                 return;
             }
             let mut added = false;
@@ -2687,6 +2695,10 @@ impl App {
 
     fn rescan(&mut self) {
         if self.scanning {
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if !android::has_audio_permission() {
             return;
         }
         self.scanning = true;
@@ -5867,6 +5879,15 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.set_app_version(update::VERSION.into());
     ui.set_desktop(cfg!(feature = "desktop"));
     ui.set_touch(cfg!(target_os = "android"));
+    ui.global::<Device>().set_touch(cfg!(target_os = "android"));
+    #[cfg(target_os = "android")]
+    {
+        let (t, b, l, r) = android::current_insets();
+        ui.set_inset_top(t);
+        ui.set_inset_bottom(b);
+        ui.set_inset_left(l);
+        ui.set_inset_right(r);
+    }
     ui.set_voice_available(cfg!(feature = "voice"));
     ui.set_visualizer_available(cfg!(feature = "visualizer"));
     ui.set_volume(settings.volume);
@@ -6138,7 +6159,15 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.on_setting_int(|key, value| with_app(|app| app.setting_int(&key, value)));
     ui.on_setting_float(|key, value| with_app(|app| app.setting_float(&key, value)));
     ui.on_add_library_folder(|| with_app(App::add_library_folder));
-    ui.on_rescan(|| with_app(App::rescan));
+    ui.on_rescan(|| with_app(|app| {
+        #[cfg(target_os = "android")]
+        if !android::has_audio_permission() {
+            android::request_storage_permission();
+            app.notify("Concede permiso de audio para cargar tu música".into());
+            return;
+        }
+        app.rescan();
+    }));
     ui.on_clear_cache(|| with_app(App::clear_cache));
     ui.on_check_updates(|| with_app(|app| app.check_updates(false)));
     ui.on_download_update(|| with_app(App::download_update));
@@ -6438,15 +6467,28 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             Timer::single_shot(Duration::from_secs(3), || with_app(|app| app.check_updates(true)));
         }
         #[cfg(target_os = "android")]
-        if app.settings.library_roots.is_empty() {
-            let dirs = android::music_dirs();
-            if dirs.is_empty() {
-                Timer::single_shot(Duration::from_millis(600), || android::request_storage_permission());
+        {
+            android::request_insets_refresh();
+            Timer::single_shot(Duration::from_millis(350), || android::request_insets_refresh());
+            Timer::single_shot(Duration::from_millis(1000), || android::request_insets_refresh());
+            if !android::has_audio_permission() {
+                Timer::single_shot(Duration::from_millis(450), || android::request_storage_permission());
             } else {
-                app.settings.library_roots = dirs;
-                app.persist_soon();
-                app.push_settings();
-                app.rescan();
+                let dirs = android::music_dirs();
+                let mut added = false;
+                for dir in dirs {
+                    if !app.settings.library_roots.contains(&dir) {
+                        app.settings.library_roots.push(dir);
+                        added = true;
+                    }
+                }
+                if added {
+                    app.persist_soon();
+                    app.push_settings();
+                }
+                if app.songs.is_empty() && !app.settings.library_roots.is_empty() {
+                    app.rescan();
+                }
             }
         }
     });

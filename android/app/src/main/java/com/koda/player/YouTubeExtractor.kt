@@ -1,5 +1,6 @@
 package com.koda.player
 
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.MediaFormat
@@ -15,7 +16,7 @@ import java.util.concurrent.TimeUnit
 
 object YouTubeExtractor {
     private const val USER_AGENT =
-        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
 
     @Volatile
     private var initialized = false
@@ -32,26 +33,37 @@ object YouTubeExtractor {
         NewPipe.init(object : Downloader() {
             override fun execute(request: Request): Response {
                 val builder = okhttp3.Request.Builder().url(request.url())
+                var hasUserAgent = false
+                var contentType: String? = null
+
                 request.headers().forEach { (key, values) ->
+                    if (key.equals("User-Agent", ignoreCase = true)) {
+                        hasUserAgent = true
+                    }
+                    if (key.equals("Content-Type", ignoreCase = true) && values.isNotEmpty()) {
+                        contentType = values.first()
+                    }
+                    builder.removeHeader(key)
                     values.forEach { value -> builder.addHeader(key, value) }
                 }
-                if (!request.headers().containsKey("User-Agent")) {
+                if (!hasUserAgent) {
                     builder.header("User-Agent", USER_AGENT)
                 }
 
                 val bodyBytes = request.dataToSend()
                 val method = request.httpMethod()
+                val mediaType = contentType?.toMediaTypeOrNull()
                 val reqBody = when {
-                    bodyBytes != null -> bodyBytes.toRequestBody(null)
+                    bodyBytes != null -> bodyBytes.toRequestBody(mediaType)
                     method.equals("POST", ignoreCase = true) || method.equals("PUT", ignoreCase = true) ->
-                        ByteArray(0).toRequestBody(null)
+                        ByteArray(0).toRequestBody(mediaType)
                     else -> null
                 }
                 builder.method(method, reqBody)
 
                 client.newCall(builder.build()).execute().use { resp ->
                     if (resp.code == 429) {
-                        throw ReCaptchaException("Too Many Requests", request.url())
+                        throw ReCaptchaException("Demasiadas solicitudes a YouTube", request.url())
                     }
                     val body = resp.body?.string().orEmpty()
                     val latestUrl = resp.request.url.toString()
@@ -65,12 +77,12 @@ object YouTubeExtractor {
     fun resolveAudioUrl(videoId: String, preferOpus: Boolean): String {
         return runCatching {
             ensureInit()
-            val url = "https://music.youtube.com/watch?v=$videoId"
+            val url = "https://www.youtube.com/watch?v=$videoId"
             val info = StreamInfo.getInfo(ServiceList.YouTube, url)
             val streams = info.audioStreams
                 .filter { !it.content.isNullOrBlank() && it.isUrl }
             if (streams.isEmpty()) {
-                return "ERR:No se encontró stream de audio para $videoId"
+                return "ERR:No se encontró audio disponible para esta canción"
             }
             val preferred: AudioStream = if (preferOpus) {
                 streams.filter { it.format == MediaFormat.WEBMA_OPUS || it.codec?.contains("opus", ignoreCase = true) == true }
@@ -83,7 +95,15 @@ object YouTubeExtractor {
             }
             "OK:${preferred.content}"
         }.getOrElse { e ->
-            "ERR:${e.message ?: e::class.java.simpleName}"
+            val msg = e.message.orEmpty()
+            val friendly = when {
+                msg.contains("reloaded", ignoreCase = true) -> "YouTube rechazó la solicitud; intenta de nuevo"
+                msg.contains("Sign in", ignoreCase = true) || msg.contains("bot", ignoreCase = true) ->
+                    "YouTube limitó temporalmente esta conexión"
+                msg.isNotBlank() -> msg
+                else -> "No se pudo obtener el audio de YouTube"
+            }
+            "ERR:$friendly"
         }
     }
 }
