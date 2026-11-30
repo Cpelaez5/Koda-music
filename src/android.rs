@@ -262,6 +262,33 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     })
 }
 
+pub fn save_to_music_library(staged_path: &Path, display_name: &str, mime_type: &str) -> Result<PathBuf, String> {
+    with_bridge(|env, bridge, _| {
+        let j_src = JString::from_str(env, staged_path.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
+        let j_name = JString::from_str(env, display_name).map_err(|e| e.to_string())?;
+        let j_mime = JString::from_str(env, mime_type).map_err(|e| e.to_string())?;
+        let val = env
+            .call_static_method(
+                bridge,
+                jni_str!("saveToMusicLibrary"),
+                jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
+                &[
+                    JValue::Object(j_src.as_ref()),
+                    JValue::Object(j_name.as_ref()),
+                    JValue::Object(j_mime.as_ref()),
+                ],
+            )
+            .map_err(|e| format!("Error guardando en MediaStore: {e}"))?;
+        let res = jstring_from_val(env, val)?;
+        if let Some(path) = res.strip_prefix("OK:") {
+            if !path.is_empty() {
+                return Ok(PathBuf::from(path));
+            }
+        }
+        Err(res.strip_prefix("ERR:").unwrap_or(&res).to_string())
+    })
+}
+
 pub fn install_apk(apk_path: &Path) -> Result<String, String> {
     with_bridge(|env, bridge, _| {
         let j_path = JString::from_str(env, apk_path.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;

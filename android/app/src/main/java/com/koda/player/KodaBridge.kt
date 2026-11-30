@@ -4,9 +4,11 @@ import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -239,6 +241,90 @@ object KodaBridge {
             cm.setPrimaryClip(ClipData.newPlainText("Koda", text))
             true
         }.getOrDefault(false)
+    }
+
+    @JvmStatic
+    fun saveToMusicLibrary(stagedPath: String, displayName: String, mimeType: String): String {
+        val ctx = appContext ?: return "ERR:Contexto Android no disponible"
+        val source = File(stagedPath)
+        if (!source.isFile) {
+            return "ERR:Archivo temporal no encontrado"
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = ctx.contentResolver
+            val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            val relativePath = "${Environment.DIRECTORY_MUSIC}/Koda"
+
+            // Reuse existing saved file if already present in Music/Koda.
+            runCatching {
+                resolver.query(
+                    collection,
+                    arrayOf(MediaStore.Audio.Media.DATA),
+                    "${MediaStore.Audio.Media.DISPLAY_NAME} = ? AND ${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?",
+                    arrayOf(displayName, "$relativePath%"),
+                    null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val existing = cursor.getString(0)
+                        if (!existing.isNullOrBlank() && File(existing).isFile) {
+                            return "OK:$existing"
+                        }
+                    }
+                }
+            }
+
+            val values = ContentValues().apply {
+                put(MediaStore.Audio.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
+                put(MediaStore.Audio.Media.RELATIVE_PATH, relativePath)
+                put(MediaStore.Audio.Media.IS_MUSIC, 1)
+                put(MediaStore.Audio.Media.IS_PENDING, 1)
+            }
+
+            val uri = runCatching { resolver.insert(collection, values) }.getOrElse { e ->
+                return "ERR:MediaStore insert falló: ${e.message ?: e.javaClass.simpleName}"
+            } ?: return "ERR:MediaStore no permitió crear el archivo"
+
+            return try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    source.inputStream().use { input -> input.copyTo(out) }
+                } ?: throw IllegalStateException("No se pudo abrir flujo de escritura")
+
+                val done = ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+
+                var realPath: String? = null
+                runCatching {
+                    resolver.query(uri, arrayOf(MediaStore.Audio.Media.DATA), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            realPath = c.getString(0)
+                        }
+                    }
+                }
+                val fallback = File(
+                    File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "Koda"),
+                    displayName,
+                ).absolutePath
+                "OK:${realPath?.takeIf { it.isNotBlank() } ?: fallback}"
+            } catch (t: Throwable) {
+                runCatching { resolver.delete(uri, null, null) }
+                "ERR:${t.message ?: "Error guardando en Música/Koda"}"
+            }
+        }
+
+        return runCatching {
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "Koda")
+            dir.mkdirs()
+            val target = File(dir, displayName)
+            if (!target.exists()) {
+                source.copyTo(target, overwrite = false)
+            }
+            MediaScannerConnection.scanFile(ctx, arrayOf(target.absolutePath), arrayOf(mimeType), null)
+            "OK:${target.absolutePath}"
+        }.getOrElse { e ->
+            "ERR:${e.message ?: "No se pudo guardar en Música/Koda"}"
+        }
     }
 
     @JvmStatic

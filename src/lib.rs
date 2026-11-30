@@ -192,7 +192,7 @@ impl Default for Settings {
             windows_accent: false,
             accent_color: "#2dd4bf".into(),
             auto_save_youtube: false,
-            save_format: 0,
+            save_format: if cfg!(target_os = "android") { 1 } else { 0 },
             cache_limit: 3,
             save_limit: 6,
             update_auto: true,
@@ -5022,6 +5022,7 @@ impl App {
                 }
             }
             ("save", View::OnlineList(target)) => self.save_online_list(&target),
+            ("download-all", View::OnlineList(target)) => self.download_online_list(&target),
             ("follow", _) => self.toggle_follow(),
             ("artist-online", View::Artist(key)) => {
                 let view = View::Artist(key.clone());
@@ -5242,6 +5243,11 @@ impl App {
         }
         std::thread::spawn(move || {
             let result = if explicit {
+                #[cfg(target_os = "android")]
+                {
+                    youtube::save_from_cache(&id, prefer_opus, &meta, &dest, format, Duration::ZERO)
+                }
+                #[cfg(not(target_os = "android"))]
                 youtube::ensure_cached(&id, prefer_opus).and_then(|_| {
                     youtube::save_from_cache(&id, prefer_opus, &meta, &dest, format, Duration::ZERO)
                 })
@@ -5271,6 +5277,78 @@ impl App {
 
     fn download(&mut self, track: Track) {
         self.save_youtube(&track, true);
+    }
+
+    fn download_online_list(&mut self, target: &Target) {
+        let Some(list) = self.online_lists.get(target).cloned() else { return };
+        let prefer_opus = self.settings.prefer_opus;
+        let mut jobs = Vec::new();
+        for yt in &list.tracks {
+            if self.local_copy(&yt.id, &yt.artist, &yt.title).is_none() {
+                let meta = youtube::SaveMeta {
+                    title: yt.title.clone(),
+                    artist: yt.artist.clone(),
+                    album: yt.album.clone(),
+                    cover_url: yt.thumbnail.clone().filter(|u| !u.is_empty()),
+                };
+                jobs.push((yt.id.clone(), prefer_opus, meta));
+            }
+        }
+        if jobs.is_empty() {
+            self.notify("Todas las canciones de esta lista ya están en tu música".into());
+            return;
+        }
+        let total = jobs.len();
+        let (dest, format) = (self.save_folder(), youtube::SaveFormat::from_index(self.settings.save_format));
+        self.notify(format!("Descargando {total} canciones…"));
+        std::thread::spawn(move || {
+            let mut saved_count = 0usize;
+            let mut failed_count = 0usize;
+            for (idx, (id, prefer_opus, meta)) in jobs.into_iter().enumerate() {
+                let title = meta.title.clone();
+                let step = idx + 1;
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(|app| app.notify(format!("Descargando ({step}/{total}): «{title}»…")));
+                });
+                let result = {
+                    #[cfg(target_os = "android")]
+                    {
+                        youtube::save_from_cache(&id, prefer_opus, &meta, &dest, format, Duration::ZERO)
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    youtube::ensure_cached(&id, prefer_opus).and_then(|_| {
+                        youtube::save_from_cache(&id, prefer_opus, &meta, &dest, format, Duration::ZERO)
+                    })
+                };
+                match result {
+                    Ok(Some(path)) => {
+                        saved_count += 1;
+                        let _ = slint::invoke_from_event_loop(move || {
+                            with_app(|app| {
+                                app.downloads.insert(id, path);
+                                youtube::save_downloads(&app.downloads);
+                            });
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(_) => failed_count += 1,
+                }
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    if saved_count > 0 {
+                        app.rescan();
+                        app.refresh_storage();
+                    }
+                    let msg = if failed_count == 0 {
+                        format!("Guardadas {saved_count} canciones en tu música")
+                    } else {
+                        format!("Guardadas {saved_count} de {total} canciones ({failed_count} fallaron)")
+                    };
+                    app.notify(msg);
+                });
+            });
+        });
     }
 
     // ---- queue and play order --------------------------------------------------------------

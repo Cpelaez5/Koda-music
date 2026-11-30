@@ -377,6 +377,14 @@ pub fn save_from_cache(
     format: SaveFormat,
     wait: Duration,
 ) -> Result<Option<PathBuf>, String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = dest;
+        return android_save_to_library(id, prefer_opus, meta, format, wait);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
     let deadline = Instant::now() + wait;
     let source = loop {
         if let Some(path) = cached(id, prefer_opus) {
@@ -427,21 +435,60 @@ pub fn save_from_cache(
         return Err("ffmpeg no pudo guardar la canción".into());
     }
 
-    let details = {
-        #[cfg(not(target_os = "android"))]
-        {
-            fetch_details(id)
-        }
-        #[cfg(target_os = "android")]
-        {
-            Details::default()
-        }
-    };
+    let details = fetch_details(id);
     let cover = meta.cover_url.as_deref().and_then(fetch_cover);
     if let Err(error) = write_tags(&target, id, meta, &details, cover) {
         eprintln!("[koda] tags not written for {}: {error}", target.display());
     }
     Ok(Some(target))
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_save_to_library(
+    id: &str,
+    prefer_opus: bool,
+    meta: &SaveMeta,
+    format: SaveFormat,
+    wait: Duration,
+) -> Result<Option<PathBuf>, String> {
+    // Auto-save waits for the stream currently playing to finish caching first.
+    if !wait.is_zero() {
+        let deadline = Instant::now() + wait;
+        while cached(id, prefer_opus).is_none() {
+            if Instant::now() > deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    let stem = safe_file_name(&format!("{} - {}", meta.artist, meta.title));
+    let safe_id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    let staging_dir = crate::paths::cache().join("save-staging");
+    std::fs::create_dir_all(&staging_dir).map_err(|e| e.to_string())?;
+
+    match format {
+        SaveFormat::Opus => {
+            let source = android_download(id, true)?;
+            let saved = crate::android::save_to_music_library(&source, &format!("{stem}.webm"), "audio/webm")?;
+            Ok(Some(saved))
+        }
+        // Native YouTube M4A (AAC) needs no ffmpeg transcode, plays everywhere on Android,
+        // and lofty natively writes full MP4 tags + 1200px JPEG cover art into it.
+        SaveFormat::Mp3 | SaveFormat::M4a => {
+            let source = android_download(id, false)?;
+            let staged = staging_dir.join(format!("{safe_id}.m4a"));
+            std::fs::copy(&source, &staged).map_err(|e| e.to_string())?;
+            let cover = meta.cover_url.as_deref().and_then(fetch_cover);
+            if let Err(error) = write_tags(&staged, id, meta, &Details::default(), cover) {
+                eprintln!("[koda] android tags not written for {}: {error}", staged.display());
+            }
+            let saved = crate::android::save_to_music_library(&staged, &format!("{stem}.m4a"), "audio/mp4");
+            let _ = std::fs::remove_file(&staged);
+            saved.map(Some)
+        }
+    }
 }
 
 /// What YouTube Music knows beyond the search result. Every field is optional.

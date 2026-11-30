@@ -716,8 +716,8 @@ component TrackList inherits ListView {
                     Text { text: entry.detail; color: Theme.muted; font-size: Font.small; overflow: elide; horizontal-stretch: 1; }
                 }
             }
-            // Desktop keeps aligned fixed-width status & duration columns; mobile hides them to
-            // keep song titles legible on 360-400dp screens (download lives inside the "⋯" menu).
+            // Desktop keeps aligned fixed-width status & duration columns; mobile hides them on
+            // local tracks to keep titles spacious, while keeping 1-tap download on online tracks.
             if !entry.is-dir && !root.touch: Rectangle {
                 width: 32px;
                 if entry.downloaded: Rectangle {
@@ -727,6 +727,13 @@ component TrackList inherits ListView {
                     Tooltip { text: @markdown("Ya está en tu música: se reproduce desde tu disco, sin descargar otra copia"); }
                 }
                 if root.offer-download && !entry.local && !entry.downloaded: IconButton { icon: @image-url("icons/download-simple.svg"); size: 32px; glyph: 18px; clicked => { root.action(i, "download"); } }
+            }
+            if root.touch && !entry.is-dir && root.offer-download && !entry.local && !entry.downloaded: IconButton {
+                icon: @image-url("icons/download-simple.svg");
+                size: 36px;
+                glyph: 18px;
+                y: (parent.height - self.height) / 2;
+                clicked => { root.action(i, "download"); }
             }
             // The heart shows on hover (or always on touch), and stays (filled) on favourites.
             if root.hearts && !entry.is-dir: VerticalLayout {
@@ -949,6 +956,7 @@ component MediaTile inherits Rectangle {
                 icon: root.card.on ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg");
                 activated => { root.act("favorite"); }
             }
+            if root.card.kind == "song": MenuItem { title: "Descargar"; icon: @image-url("icons/menu/download-simple.svg"); activated => { root.act("download"); } }
             if root.card.kind == "song": MenuItem { title: "Ir al artista"; icon: @image-url("icons/menu/microphone-stage.svg"); activated => { root.act("go-artist"); } }
             if root.card.kind == "list": MenuItem { title: "Guardar como lista"; icon: @image-url("icons/menu/playlist.svg"); activated => { root.act("save"); } }
             if root.card.kind != "song": MenuItem { title: "Copiar enlace"; icon: @image-url("icons/menu/link.svg"); activated => { root.act("copy"); } }
@@ -1027,6 +1035,7 @@ component SongCell inherits Rectangle {
                 icon: root.card.on ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg");
                 activated => { root.act("favorite"); }
             }
+            MenuItem { title: "Descargar"; icon: @image-url("icons/menu/download-simple.svg"); activated => { root.act("download"); } }
             MenuItem { title: "Ir al artista"; icon: @image-url("icons/menu/microphone-stage.svg"); activated => { root.act("go-artist"); } }
         }
         }
@@ -2199,7 +2208,7 @@ component SettingsView inherits ScrollView {
                             clicked => { root.download-update(); }
                         }
                         if root.update-state == 4: Button {
-                            label: "Reiniciar ahora";
+                            label: root.desktop ? "Reiniciar ahora" : "Instalar APK";
                             primary: true;
                             clicked => { root.install-update(); }
                         }
@@ -2328,6 +2337,11 @@ component SettingsView inherits ScrollView {
                 opacity: root.spin-covers || root.spin-big ? 1 : 0.45;
                 Switch { enabled: root.spin-covers || root.spin-big; checked: root.spin-hole; toggled(on) => { root.setting-bool("spin-hole", on); } }
             }
+            if !root.desktop: SettingRow {
+                title: "Carátula giratoria en Now Playing";
+                hint: "La portada grande gira como un disco en la vista de reproducción a pantalla completa.";
+                Switch { checked: root.spin-big; toggled(on) => { root.setting-bool("spin-big", on); } }
+            }
         }
         if root.tab == 3: VerticalLayout {
             spacing: 22px;
@@ -2347,6 +2361,7 @@ component SettingsView inherits ScrollView {
                 }
                 SettingRow {
                     title: "Formato"; info: "MP3: lo abre cualquier reproductor o auto. M4A (AAC): buena calidad y compatible con dispositivos Apple. Opus: el audio tal como lo entrega YouTube, sin perder calidad, pero algunos reproductores antiguos no lo abren.";
+                    hint: root.desktop ? "" : "En Android, M4A (AAC) guarda etiquetas y carátula integradas.";
                     ComboBox { width: 240px; model: root.save-formats; current-index: root.save-format; selected => { root.setting-int("save-format", self.current-index); } }
                 }
             }
@@ -3628,6 +3643,7 @@ export component AppWindow inherits Window {
                             if root.page == "playlist" && root.current-playlist != 0: Button { label: ""; icon: @image-url("icons/x.svg"); has-icon: true; clicked => { root.delete-playlist(); } }
                             if root.page == "online-artist": Button { label: ""; icon: @image-url("icons/radio.svg"); has-icon: true; clicked => { root.online-action("mix"); } }
                             if root.page == "online-list": Button { label: ""; icon: @image-url("icons/plus.svg"); has-icon: true; clicked => { root.online-action("save"); } }
+                            if root.page == "online-list": Button { label: ""; icon: @image-url("icons/download-simple.svg"); has-icon: true; clicked => { root.online-action("download-all"); } }
                             if root.page == "artists": Button { label: ""; icon: @image-url("icons/youtube-logo.svg"); has-icon: true; clicked => { root.online-action("artist-online"); } }
                             if root.page == "artists" || root.page == "online-artist": Button {
                                 label: "";
@@ -3661,6 +3677,7 @@ export component AppWindow inherits Window {
                                 if root.page == "playlist" && root.current-playlist != 0: Button { label: "Eliminar lista"; icon: @image-url("icons/x.svg"); has-icon: true; clicked => { root.delete-playlist(); } }
                                 if root.page == "online-artist": Button { label: "Mix"; icon: @image-url("icons/radio.svg"); has-icon: true; clicked => { root.online-action("mix"); } }
                                 if root.page == "online-list": Button { label: "Guardar lista"; icon: @image-url("icons/plus.svg"); has-icon: true; clicked => { root.online-action("save"); } }
+                                if root.page == "online-list": Button { label: "Descargar todo"; icon: @image-url("icons/download-simple.svg"); has-icon: true; clicked => { root.online-action("download-all"); } }
                                 if root.page == "artists": Button { label: "En YouTube Music"; icon: @image-url("icons/youtube-logo.svg"); has-icon: true; clicked => { root.online-action("artist-online"); } }
                                 if root.page == "artists" || root.page == "online-artist": Button {
                                     label: root.following ? "Siguiendo" : "Seguir";
