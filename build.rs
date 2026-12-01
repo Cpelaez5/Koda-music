@@ -8,6 +8,9 @@ fn main() {
     slint_build::compile_with_config(entry, config).expect("Slint UI failed to compile");
 
     // Koda's icon in Explorer, the taskbar and Alt+Tab, plus the file details.
+    // `winresource` is a build dependency only on Windows hosts (Cargo.toml), so the code that
+    // names it must only be compiled there: the Android build runs on Linux in CI.
+    #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let version = env!("CARGO_PKG_VERSION");
         let mut resource = winresource::WindowsResource::new();

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 
-use jni::objects::{JClass, JObject, JString, JValue, JValueOwned, Reference as _};
+use jni::objects::{JByteArray, JClass, JObject, JString, JValue, JValueOwned, Reference as _};
 use jni::refs::Global;
 use jni::sys::{jboolean, jfloat, jint, jlong, JNI_FALSE, JNI_TRUE};
 use jni::vm::JavaVM;
@@ -100,7 +100,11 @@ pub fn init_runtime(app: &slint::android::AndroidApp) {
             let files_dir = lines.next().filter(|s| !s.is_empty()).map(PathBuf::from);
             let cache_dir = lines.next().filter(|s| !s.is_empty()).map(PathBuf::from);
             let vlc_ptr = lines.next().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0);
-            if let Some(inset_line) = lines.next() {
+            let inset_line = lines.next();
+            if let Some(session) = lines.next().and_then(|s| s.trim().parse::<i64>().ok()) {
+                vlc::set_audio_session(session);
+            }
+            if let Some(inset_line) = inset_line {
                 let parts: Vec<f32> = inset_line
                     .split(',')
                     .filter_map(|s| s.trim().parse::<f32>().ok())
@@ -350,6 +354,59 @@ pub fn save_to_music_library(staged_path: &Path, display_name: &str, mime_type: 
     })
 }
 
+/// Starts Android's `Visualizer` on Koda's audio session. Returns `(sample rate, capture size)`.
+/// Without the microphone permission (Android requires it for any Visualizer) it asks for it and
+/// fails; granting it calls `nativeOnVisualizerPermission`, which retries.
+pub fn visualizer_start() -> Result<(u32, usize), String> {
+    with_bridge(|env, bridge, _| {
+        let val = env
+            .call_static_method(bridge, jni_str!("visualizerStart"), jni_sig!("()Ljava/lang/String;"), &[])
+            .map_err(|e| format!("Visualizador: {e}"))?;
+        let res = jstring_from_val(env, val)?;
+        if let Some(payload) = res.strip_prefix("OK:") {
+            let mut parts = payload.split(',').map(|p| p.trim().parse::<u32>().unwrap_or(0));
+            let rate = parts.next().unwrap_or(0);
+            let size = parts.next().unwrap_or(0) as usize;
+            if rate > 0 && size > 0 {
+                return Ok((rate, size));
+            }
+        }
+        if res == "PERMISSION" {
+            return Err(PERMISSION_NEEDED.into());
+        }
+        Err(res.strip_prefix("ERR:").unwrap_or(&res).to_string())
+    })
+}
+
+/// What the visualizer says while Android's microphone permission is missing.
+pub const PERMISSION_NEEDED: &str = "Android pide el permiso de micrófono para el visualizador: Koda solo lee el sonido que él mismo reproduce, no graba nada";
+
+pub fn visualizer_stop() {
+    let _ = with_bridge(|env, bridge, _| {
+        env.call_static_method(bridge, jni_str!("visualizerStop"), jni_sig!("()V"), &[]).map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
+/// The latest waveform of Koda's audio (8-bit unsigned PCM from Android), as -1..1 into `out`.
+pub fn visualizer_waveform(out: &mut Vec<f32>) -> bool {
+    with_bridge(|env, bridge, _| {
+        let val = env
+            .call_static_method(bridge, jni_str!("visualizerWaveform"), jni_sig!("()[B"), &[])
+            .map_err(|e| e.to_string())?;
+        let JValueOwned::Object(obj) = val else { return Ok(false) };
+        if obj.is_null() {
+            return Ok(false);
+        }
+        let array = env.as_cast::<JByteArray>(&obj).map_err(|e| e.to_string())?;
+        let bytes = env.convert_byte_array(&*array).map_err(|e| e.to_string())?;
+        out.clear();
+        out.extend(bytes.iter().map(|&b| (b as f32 - 128.0) / 128.0));
+        Ok(true)
+    })
+    .unwrap_or(false)
+}
+
 pub fn install_apk(apk_path: &Path) -> Result<String, String> {
     with_bridge(|env, bridge, _| {
         let j_path = JString::from_str(env, apk_path.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
@@ -468,6 +525,18 @@ pub extern "system" fn Java_com_koda_player_KodaBridge_nativeOnBackPressed<'call
         Ok(if handled { JNI_TRUE } else { JNI_FALSE })
     });
     outcome.resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+/// The microphone permission was just granted: open the visualizer if it is still wanted.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_koda_player_KodaBridge_nativeOnVisualizerPermission<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) {
+    let _ = unowned_env.with_env(|_| -> Result<(), jni::errors::Error> {
+        let _ = slint::invoke_from_event_loop(|| with_app(|app| app.update_spectrum()));
+        Ok(())
+    });
 }
 
 #[unsafe(no_mangle)]

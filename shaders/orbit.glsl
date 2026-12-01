@@ -386,6 +386,14 @@ vec4 medallionFace(vec2 q, float aa) {
     return c;
 }
 
+// Ray-march steps for the solids. Phones (OpenGL ES) take fewer: at their smaller render size
+// the difference doesn't show, and it is most of this scene's cost.
+#ifdef GL_ES
+#define SOLID_STEPS 48
+#else
+#define SOLID_STEPS 80
+#endif
+
 // ---- background ------------------------------------------------------------------------------------
 
 // Soft, out-of-focus specks of light drifting slowly and steadily (neutral).
@@ -549,7 +557,7 @@ vec3 scene(vec2 uv, vec2 p) {
     float best = 1e5;
     float bestT = 0.0;
     float mat = 0.0;
-    for (int i = 0; i < 80; i++) {
+    for (int i = 0; i < SOLID_STEPS; i++) {
         vec2 m = map(ro + rd * tt);
         float ratio = m.x / tt;
         if (ratio < best) {

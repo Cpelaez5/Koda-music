@@ -387,6 +387,8 @@ component KSlider inherits Rectangle {
     in property <float> maximum: 100;
     in-out property <float> value;
     in property <float> step: 1;
+    /// Dragging lands on multiples of `step` (effect parameters), not anywhere (seek, volume).
+    in property <bool> snap: false;
     in property <Orientation> orientation: Orientation.horizontal;
     callback changed(float);
     property <bool> vertical: root.orientation == Orientation.vertical;
@@ -398,9 +400,11 @@ component KSlider inherits Rectangle {
     preferred-height: root.vertical ? 140px : 22px;
 
     function set-from(px: length, py: length) {
-        root.value = root.minimum + (root.maximum - root.minimum) * (root.vertical
+        let raw = (root.maximum - root.minimum) * (root.vertical
             ? 1 - clamp((py - track.y) / track.height, 0, 1)
             : clamp((px - track.x) / track.width, 0, 1));
+        // With `snap`, dragging lands on the slider's step, so the number shown is a round one.
+        root.value = clamp(root.minimum + (root.snap && root.step > 0 ? round(raw / root.step) * root.step : raw), root.minimum, root.maximum);
         root.changed(root.value);
     }
     function nudge(direction: float) {
@@ -491,6 +495,7 @@ component WheelSlider inherits TouchArea {
     in-out property <float> value;
     in property <float> step: 1;
     in property <float> fine-step: root.step / 5;
+    in property <bool> snap: false;
     in property <Orientation> orientation: Orientation.horizontal;
     callback changed(float);
     min-width: slider.min-width;
@@ -513,6 +518,7 @@ component WheelSlider inherits TouchArea {
         minimum: root.minimum;
         maximum: root.maximum;
         step: root.step;
+        snap: root.snap;
         value <=> root.value;
         changed(v) => { root.changed(v); }
     }
@@ -576,6 +582,7 @@ component ParamRow inherits VerticalLayout {
         minimum: root.param.min;
         maximum: root.param.max;
         step: root.param.step;
+        snap: true;
         value: root.param.value;
         changed(v) => { root.changed(v); }
     }
@@ -2123,6 +2130,7 @@ component SettingsView inherits PageScroll {
     in-out property <int> tab;
     changed tab => { root.content-y = 0px; }
     in property <bool> desktop: true;
+    in property <bool> visualizer-available: true;
     in property <bool> voice-available: true;
     in property <bool> background;
     in property <bool> island;
@@ -2236,7 +2244,7 @@ component SettingsView inherits PageScroll {
                 Pill { y: (parent.height - self.height) / 2; label: "Apariencia"; selected: root.tab == 1; clicked => { root.tab = 1; } }
                 Pill { y: (parent.height - self.height) / 2; label: "Control remoto"; selected: root.tab == 8; clicked => { root.tab = 8; } }
                 if root.desktop: Pill { y: (parent.height - self.height) / 2; label: "Isla dinámica"; selected: root.tab == 2; clicked => { root.tab = 2; } }
-                if root.desktop: Pill { y: (parent.height - self.height) / 2; label: "Pantalla completa"; selected: root.tab == 5; clicked => { root.tab = 5; } }
+                if root.desktop || root.visualizer-available: Pill { y: (parent.height - self.height) / 2; label: "Pantalla completa"; selected: root.tab == 5; clicked => { root.tab = 5; } }
                 Pill { y: (parent.height - self.height) / 2; label: "Almacenamiento"; selected: root.tab == 3; clicked => { root.tab = 3; } }
                 Pill { y: (parent.height - self.height) / 2; label: "Biblioteca"; selected: root.tab == 4; clicked => { root.tab = 4; } }
                 if root.voice-available: Pill { y: (parent.height - self.height) / 2; label: "Asistente"; selected: root.tab == 6; clicked => { root.tab = 6; } }
@@ -2624,7 +2632,7 @@ component SettingsView inherits PageScroll {
                 }
                 SettingRow {
                     title: "Formato"; info: "MP3: lo abre cualquier reproductor o auto. M4A (AAC): buena calidad y compatible con dispositivos Apple. Opus: el audio tal como lo entrega YouTube, sin perder calidad, pero algunos reproductores antiguos no lo abren.";
-                    hint: root.desktop ? "" : "En Android, M4A (AAC) guarda etiquetas y carátula integradas.";
+                    hint: "";
                     ComboBox { width: min(220px, root.width * 0.48); model: root.save-formats; current-index: root.save-format; selected => { root.setting-int("save-format", self.current-index); } }
                 }
             }
@@ -2685,7 +2693,7 @@ component SettingsView inherits PageScroll {
         if root.tab == 5: VerticalLayout {
             spacing: 22px;
             PreviewCard {
-                caption: "Así se verá con lo que elijas abajo. Pasa el mouse por la vista previa para ver los controles" + (root.big-hide-controls ? " (se ocultan solos al no moverlo)." : ".");
+                caption: root.desktop ? "Así se verá con lo que elijas abajo. Pasa el mouse por la vista previa para ver los controles" + (root.big-hide-controls ? " (se ocultan solos al no moverlo)." : ".") : "Así se verá con lo que elijas abajo.";
                 BigPreview {
                     cover: root.preview-cover;
                     has-cover: root.preview-has-cover;
@@ -2702,7 +2710,7 @@ component SettingsView inherits PageScroll {
                 }
             }
             Text {
-                text: "La canción que suena a pantalla completa, con su carátula grande. Ábrela con F11, con el botón de la barra del reproductor o haciendo clic en la carátula; sal con Esc.";
+                text: root.desktop ? "La canción que suena a pantalla completa, con su carátula grande. Ábrela con F11, con el botón de la barra del reproductor o haciendo clic en la carátula; sal con Esc." : "La canción que suena a pantalla completa, con su carátula grande. Ábrela tocando la carátula del reproductor; sal con Atrás.";
                 color: Theme.muted;
                 font-size: Font.small;
                 wrap: word-wrap;
@@ -2732,7 +2740,7 @@ component SettingsView inherits PageScroll {
                 opacity: root.visualizer > 0 ? 1 : 0.45;
                 Switch { enabled: root.visualizer > 0; checked: root.visualizer-soft; toggled(on) => { root.setting-bool("visualizer-soft", on); } }
             }
-            SettingRow {
+            if root.desktop: SettingRow {
                 title: "Ocultar los controles al no mover el mouse"; info: "A los 3 segundos sin mover el mouse se desvanecen la barra de progreso, los botones y la lista, y el título baja al centro. Al mover el mouse vuelven. El puntero se oculta siempre.";
                 hint: "Deja solo la carátula, el título y el visualizador.";
                 Switch { checked: root.big-hide-controls; toggled(on) => { root.setting-bool("big-hide-controls", on); } }
@@ -2870,7 +2878,10 @@ component NowPlayingInfo inherits VerticalLayout {
                 wrap: word-wrap;
                 overflow: elide;
                 height: self.font-size * 2.5;
-                vertical-alignment: bottom;
+                // A title that fits sits on the artist line; one that doesn't starts at the
+                // top, so its beginning shows and it ends in "…" (bottom-aligned, only its
+                // last words showed).
+                vertical-alignment: self.preferred-height > self.height ? top : bottom;
                 horizontal-alignment: root.centred ? center : left;
             }
             HorizontalLayout {
@@ -3020,6 +3031,9 @@ component BigPicture inherits Rectangle {
     callback cycle-repeat();
     callback exit();
     callback mini();
+    /// Phone: the queue and the effects, opened from here (they show over Big Picture).
+    callback open-queue();
+    callback open-effects();
     callback play-up-next(int);
     /// Lyrics in place of the up-next list (wide) or of the cover (narrow).
     in property <bool> show-lyrics;
@@ -3333,8 +3347,10 @@ component BigPicture inherits Rectangle {
                 }
             }
             // The bar: song on the left, controls in the middle, the next song on the right.
+            // Narrow (phone): the side blocks are hidden at width 0, so no gaps around them
+            // either, or the controls slide right and the duration runs into the edge.
             HorizontalLayout {
-                spacing: Space.xl;
+                spacing: root.narrow ? 0px : Space.xl;
                 HorizontalLayout {
                     width: root.narrow ? 0px : (parent.width - 340px) / 2 - Space.xl;
                     visible: !root.narrow;
@@ -3420,6 +3436,8 @@ component BigPicture inherits Rectangle {
             animate opacity { duration: root.awake ? Motion.fast : Motion.slow; easing: Motion.ease-out; }
             buttons := HorizontalLayout {
                 spacing: Space.sm;
+                if !root.desktop: IconButton { icon: @image-url("icons/queue.svg"); size: 40px; tint: Theme.text; clicked => { root.wake(); root.open-queue(); } }
+                if !root.desktop: IconButton { icon: @image-url("icons/sliders-horizontal.svg"); size: 40px; tint: Theme.text; clicked => { root.wake(); root.open-effects(); } }
                 IconButton { icon: @image-url("icons/lyrics.svg"); size: root.desktop ? 36px : 40px; tint: Theme.text; active: root.show-lyrics; clicked => { root.wake(); root.toggle-lyrics(); } }
                 // Full screen or the simplified view in a window (remembered).
                 if root.desktop: IconButton {
@@ -3669,11 +3687,20 @@ export component AppWindow inherits Window {
     in-out property <float> volume: 100;
     in property <string> error-text;
 
-    // Effects (draft until Aplicar)
+    // Effects (applied and saved as they change)
     in-out property <bool> effects-open: false;
     in-out property <int> effects-tab: 0;
-    in property <bool> effects-dirty;
     in property <[string]> eq-presets;
+    /// 0 = "Personalizado" (the user's own curve), then VLC's presets.
+    in-out property <int> eq-preset-index: 0;
+    /// "Sin perfil" first, then the saved profiles.
+    in property <[string]> effect-profiles: ["Sin perfil"];
+    in-out property <int> effect-profile-index: 0;
+    property <bool> naming-profile: false;
+    in property <bool> bass-enabled;
+    in property <[Param]> bass-params;
+    in property <bool> agc-enabled;
+    in property <[Param]> agc-params;
     in property <bool> eq-enabled;
     in property <[Param]> eq-bands;
     in property <[Param]> eq-preamp;
@@ -3703,8 +3730,10 @@ export component AppWindow inherits Window {
     callback effect-toggled(string, bool);
     callback effect-changed(string, int, float);
     callback eq-preset(int);
-    callback effects-apply();
-    callback effects-discard();
+    callback effects-profile(int);
+    callback effects-save-profile(string);
+    callback effects-delete-profile(int);
+    callback effects-reset();
     callback sort-changed(int, bool);
     callback toggle-shuffle();
     callback cycle-repeat();
@@ -3787,6 +3816,9 @@ export component AppWindow inherits Window {
     // On a phone the queue and effects take the whole content area.
     // Set by update-layout: the queue / effects panel takes the whole content area.
     property <bool> panel-fills: false;
+    /// The queue or the effects were opened from Big Picture (they show in its place until
+    /// closed). Rust clears it whenever Big Picture opens or closes.
+    in-out property <bool> panel-from-big: false;
 
     Timer {
         interval: 16ms;
@@ -3892,7 +3924,7 @@ export component AppWindow inherits Window {
                             current-index: root.sort-index;
                             selected => { root.sort-changed(self.current-index, root.sort-descending); }
                         }
-                        if root.sortable: IconButton {
+                        if root.sortable && !root.tiny && !root.bar-cramped: IconButton {
                             icon: root.sort-descending ? @image-url("icons/sort-descending.svg") : @image-url("icons/sort-ascending.svg");
                             size: root.touch ? 40px : 36px;
                             y: (parent.height - self.height) / 2;
@@ -3913,6 +3945,25 @@ export component AppWindow inherits Window {
                             has-icon: true;
                             y: (parent.height - self.height) / 2;
                             clicked => { root.action(); }
+                        }
+                    }
+
+                    // Phone / narrow window: no room for the sort picker in the bar, so it gets
+                    // its own row (Título, Artista, Álbum, Duración, Año, Archivo + direction).
+                    if root.sortable && (root.tiny || root.bar-cramped): HorizontalLayout {
+                        spacing: Space.sm;
+                        Text { text: "Ordenar por"; color: Theme.muted; font-size: Font.small; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: root.sort-options;
+                            current-index: root.sort-index;
+                            selected => { root.sort-changed(self.current-index, root.sort-descending); }
+                        }
+                        IconButton {
+                            icon: root.sort-descending ? @image-url("icons/sort-descending.svg") : @image-url("icons/sort-ascending.svg");
+                            size: root.touch ? 40px : 36px;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.sort-changed(root.sort-index, !root.sort-descending); }
                         }
                     }
 
@@ -4001,6 +4052,7 @@ export component AppWindow inherits Window {
                         tab <=> root.settings-tab;
                         vertical-stretch: 1;
                         desktop: root.desktop;
+                        visualizer-available: root.visualizer-available;
                         connect-enabled: root.set-connect-enabled;
                         connect-local-addr: root.connect-local-addr;
                         connect-pin: root.connect-pin;
@@ -4259,6 +4311,30 @@ export component AppWindow inherits Window {
                         Text { text: "Efectos"; color: Theme.text; font-size: Font.headline; font-weight: 700; vertical-alignment: center; }
                         IconButton { icon: @image-url("icons/x.svg"); clicked => { root.effects-open = false; } }
                     }
+                    // Saved profiles: load one, save the current settings under a name, delete.
+                    HorizontalLayout {
+                        spacing: Space.sm;
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: root.effect-profiles;
+                            current-index <=> root.effect-profile-index;
+                            selected => { root.effects-profile(self.current-index); }
+                        }
+                        IconButton { icon: @image-url("icons/plus.svg"); active: root.naming-profile; clicked => { root.naming-profile = !root.naming-profile; } }
+                        if root.effect-profile-index > 0: IconButton {
+                            icon: @image-url("icons/menu/trash.svg");
+                            clicked => { root.effects-delete-profile(root.effect-profile-index); }
+                        }
+                    }
+                    if root.naming-profile: HorizontalLayout {
+                        spacing: Space.sm;
+                        profile-name := LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "Nombre del perfil";
+                            accepted(name) => { root.effects-save-profile(name); root.naming-profile = false; }
+                        }
+                        Button { label: "Guardar"; primary: true; clicked => { root.effects-save-profile(profile-name.text); root.naming-profile = false; } }
+                    }
                     HorizontalLayout {
                         spacing: 6px;
                         alignment: start;
@@ -4266,6 +4342,37 @@ export component AppWindow inherits Window {
                         Pill { label: "Dinámica"; selected: root.effects-tab == 1; clicked => { root.effects-tab = 1; } }
                         Pill { label: "Espacio"; selected: root.effects-tab == 2; clicked => { root.effects-tab = 2; } }
                         Pill { label: "Tono"; selected: root.effects-tab == 3; clicked => { root.effects-tab = 3; } }
+                    }
+                    // The equalizer bands stay out of the scrolling area: a page that scrolls
+                    // vertically takes every vertical drag that starts on it (Slint's Flickable
+                    // holds the press back, then claims the move), so on a phone the bands
+                    // could hardly be moved.
+                    if root.effects-tab == 0: VerticalLayout {
+                        spacing: 14px;
+                        vertical-stretch: 0;
+                        padding-right: Device.touch ? 0px : 10px;
+                        SectionHeader { title: "Ecualizador"; help: "Sube o baja grupos de frecuencias: a la izquierda los graves (bajos, bombo), a la derecha los agudos (voces brillantes, platillos). Elige un preset si no sabes por dónde empezar."; enabled: root.eq-enabled; toggled(on) => { root.effect-toggled("eq", on); } }
+                        ComboBox { vertical-stretch: 0; model: root.eq-presets; current-index <=> root.eq-preset-index; selected => { root.eq-preset(self.current-index); } }
+                        HorizontalLayout {
+                            height: Device.touch ? 190px : 210px;
+                            spacing: Space.xxs;
+                            opacity: root.eq-enabled ? 1 : 0.45;
+                            for band[i] in root.eq-bands: VerticalLayout {
+                                spacing: Space.xs;
+                                Text { text: round(eq-slider.value); color: Theme.text; font-size: Font.caption; horizontal-alignment: center; }
+                                eq-slider := WheelSlider {
+                                    orientation: vertical;
+                                    minimum: band.min;
+                                    maximum: band.max;
+                                    step: band.step;
+                                    snap: true;
+                                    value: band.value;
+                                    vertical-stretch: 1;
+                                    changed(v) => { root.effect-changed("eq", i, v); }
+                                }
+                                Text { text: band.label; color: Theme.faint; font-size: Font.micro; horizontal-alignment: center; }
+                            }
+                        }
                     }
                     ef-scroll := PageScroll {
                         vertical-stretch: 1;
@@ -4277,36 +4384,45 @@ export component AppWindow inherits Window {
                             spacing: 14px;
                             if root.effects-tab == 0: VerticalLayout {
                                 spacing: 14px;
-                                SectionHeader { title: "Ecualizador"; help: "Sube o baja grupos de frecuencias: a la izquierda los graves (bajos, bombo), a la derecha los agudos (voces brillantes, platillos). Elige un preset si no sabes por dónde empezar."; enabled: root.eq-enabled; toggled(on) => { root.effect-toggled("eq", on); } }
-                                ComboBox { model: root.eq-presets; selected => { root.eq-preset(self.current-index); } }
-                                HorizontalLayout {
-                                    height: 210px;
-                                    spacing: Space.xxs;
-                                    opacity: root.eq-enabled ? 1 : 0.45;
-                                    for band[i] in root.eq-bands: VerticalLayout {
-                                        spacing: Space.xs;
-                                        Text { text: round(eq-slider.value); color: Theme.text; font-size: Font.caption; horizontal-alignment: center; }
-                                        eq-slider := WheelSlider {
-                                            orientation: vertical;
-                                            minimum: band.min;
-                                            maximum: band.max;
-                                            step: band.step;
-                                            value: band.value;
-                                            vertical-stretch: 1;
-                                            changed(v) => { root.effect-changed("eq", i, v); }
-                                        }
-                                        Text { text: band.label; color: Theme.faint; font-size: Font.micro; horizontal-alignment: center; }
+                                for p[i] in root.eq-preamp: ParamRow { param: p; changed(v) => { root.effect-changed("preamp", i, v); } }
+                                Rectangle { height: Space.sm; }
+                                EffectSection {
+                                    title: "Graves (X-Bass)";
+                                    help: "Refuerza los graves (bajo, bombo) sin tocar tu ecualización. Funciona aunque el ecualizador esté apagado, y baja un poco el volumen general para que el realce no sature.";
+                                    enabled: root.bass-enabled;
+                                    params: root.bass-params;
+                                    toggled(on) => { root.effect-toggled("bass", on); }
+                                    changed(i, v) => { root.effect-changed("bass", i, v); }
+                                }
+                            }
+                            if root.effects-tab == 1: VerticalLayout {
+                                spacing: Space.xxl;
+                                EffectSection {
+                                    title: "Volumen automático";
+                                    help: "Nivela el volumen entre canciones y dentro de cada una: baja lo que suena muy fuerte y sube lo suave. Más intensidad, volumen más parejo.";
+                                    enabled: root.agc-enabled;
+                                    params: root.agc-params;
+                                    toggled(on) => { root.effect-toggled("agc", on); }
+                                    changed(i, v) => { root.effect-changed("agc", i, v); }
+                                }
+                                VerticalLayout {
+                                    spacing: Space.sm;
+                                    EffectSection {
+                                        title: "Compresor";
+                                        help: "Iguala el volumen: baja las partes muy fuertes y deja las suaves, para que no tengas que subir y bajar el volumen a cada rato.";
+                                        enabled: root.comp-enabled;
+                                        params: root.comp-params;
+                                        opacity: root.agc-enabled ? 0.5 : 1;
+                                        toggled(on) => { root.effect-toggled("comp", on); }
+                                        changed(i, v) => { root.effect-changed("comp", i, v); }
+                                    }
+                                    if root.agc-enabled: Text {
+                                        text: "El volumen automático usa el compresor mientras está activo. Tus ajustes del compresor se guardan y vuelven al apagarlo.";
+                                        color: Theme.faint;
+                                        font-size: Font.small;
+                                        wrap: word-wrap;
                                     }
                                 }
-                                for p[i] in root.eq-preamp: ParamRow { param: p; changed(v) => { root.effect-changed("preamp", i, v); } }
-                            }
-                            if root.effects-tab == 1: EffectSection {
-                                title: "Compresor";
-                                help: "Iguala el volumen: baja las partes muy fuertes y deja las suaves, para que no tengas que subir y bajar el volumen a cada rato.";
-                                enabled: root.comp-enabled;
-                                params: root.comp-params;
-                                toggled(on) => { root.effect-toggled("comp", on); }
-                                changed(i, v) => { root.effect-changed("comp", i, v); }
                             }
                             if root.effects-tab == 2: VerticalLayout {
                                 spacing: Space.xxl;
@@ -4337,6 +4453,14 @@ export component AppWindow inherits Window {
                                     toggled(on) => { root.effect-toggled("pitch", on); }
                                     changed(i, v) => { root.effect-changed("pitch", i, v); }
                                 }
+                                // VLC's pitch shifter resamples with its crude "ugly" resampler on
+                                // Android (it ignores the soxr setting): said plainly.
+                                if !root.desktop: Text {
+                                    text: "En Android, cambiar el tono baja un poco la calidad del sonido (los agudos se oyen más ásperos). Apágalo cuando no lo uses.";
+                                    color: Theme.faint;
+                                    font-size: Font.small;
+                                    wrap: word-wrap;
+                                }
                                 VerticalLayout {
                                     spacing: 14px;
                                     Text { text: "Velocidad"; color: Theme.text; font-size: Font.callout; font-weight: 600; }
@@ -4348,9 +4472,8 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         spacing: Space.sm;
                         alignment: end;
-                        if root.effects-dirty: Text { text: "Cambios sin aplicar"; color: Theme.accent; font-size: Font.small; vertical-alignment: center; horizontal-stretch: 1; }
-                        Button { label: "Descartar"; enabled: root.effects-dirty; clicked => { root.effects-discard(); } }
-                        Button { label: "Aplicar"; primary: true; enabled: root.effects-dirty; clicked => { root.effects-apply(); } }
+                        Text { text: "Los cambios se guardan solos"; color: Theme.faint; font-size: Font.small; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                        Button { label: "Restablecer"; clicked => { root.effects-reset(); } }
                     }
                 }
             }
@@ -4721,7 +4844,11 @@ export component AppWindow inherits Window {
         }
     }
 
-    if root.big-picture: BigPicture {
+    // The queue or the effects opened from Big Picture take its place while they are open;
+    // closing them brings Big Picture back.
+    if root.big-picture && !(root.panel-from-big && (root.queue-open || root.effects-open)): BigPicture {
+        open-queue => { root.panel-from-big = true; root.effects-open = false; root.queue-open = true; }
+        open-effects => { root.panel-from-big = true; root.queue-open = false; root.effects-open = true; }
         x: 0;
         y: 0;
         width: root.width;

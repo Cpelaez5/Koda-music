@@ -17,6 +17,9 @@ mod voice;
 #[cfg(feature = "desktop")]
 mod mini;
 mod online;
+// Only Android saves through it (Windows has ffmpeg); built everywhere so it is tested.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod opus_remux;
 mod paths;
 mod platform;
 mod playlists;
@@ -144,6 +147,30 @@ struct Settings {
     update_last_check: u64,
     /// Koda Connect LAN remote control server (off by default).
     connect_enabled: bool,
+    /// The user's own equalizer curve, kept while trying presets ("Personalizado" brings it back).
+    eq_custom: Option<EqCurve>,
+    /// Effect settings saved under a name ("Guardar como").
+    effect_profiles: Vec<EffectProfile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct EqCurve {
+    preamp: f32,
+    bands: [f32; vlc::EQ_BANDS],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+struct EffectProfile {
+    name: String,
+    effects: Effects,
+    rate: f32,
+}
+
+impl Default for EffectProfile {
+    fn default() -> Self {
+        Self { name: String::new(), effects: Effects::default(), rate: 1.0 }
+    }
 }
 
 impl Default for Settings {
@@ -202,6 +229,8 @@ impl Default for Settings {
             update_skipped: String::new(),
             update_last_check: 0,
             connect_enabled: false,
+            eq_custom: None,
+            effect_profiles: Vec::new(),
         }
     }
 }
@@ -641,7 +670,7 @@ struct App {
     spectrum_levels: [f32; spectrum::BANDS],
     beat: spectrum::Beat,
     spectrum_model: Rc<VecModel<f32>>,
-    // effects draft (toggles applied on "Aplicar")
+    // effects as shown in the panel (applied and saved as they change)
     draft: Effects,
     draft_rate: f32,
     presets: Vec<EqPreset>,
@@ -1175,15 +1204,51 @@ impl App {
         ui.set_widen_enabled(fx.widen_enabled);
         ui.set_widen_params(params(&WIDEN_VARS, &fx.widen));
         ui.set_pitch_enabled(fx.pitch_enabled);
-        ui.set_pitch_params(params_with_step(&[("", "Semitonos", -12.0, 12.0)], &[fx.pitch], Some(1.0)));
+        ui.set_pitch_params(params_with_step(&[("", "Semitonos", -12.0, 12.0)], &[fx.pitch], Some(0.1)));
         ui.set_rate_params(params_with_step(&[("", "Velocidad (x)", 0.25, 4.0)], &[self.draft_rate], Some(0.05)));
-        self.update_dirty();
+        ui.set_bass_enabled(fx.bass_enabled);
+        ui.set_bass_params(params_with_step(&[("", "Intensidad (%)", 0.0, 100.0)], &[fx.bass], Some(1.0)));
+        ui.set_agc_enabled(fx.agc_enabled);
+        ui.set_agc_params(params_with_step(&[("", "Intensidad (%)", 0.0, 100.0)], &[fx.agc], Some(1.0)));
+        self.push_effect_choices();
     }
 
-    fn update_dirty(&self) {
-        if let Some(ui) = self.ui() {
-            ui.set_effects_dirty(self.draft != self.settings.effects || self.draft_rate != self.settings.rate);
+    /// The preset and profile pickers follow what is set: "Personalizado" when the curve is
+    /// the user's own, a profile's name while the settings still match it.
+    fn push_effect_choices(&self) {
+        let Some(ui) = self.ui() else { return };
+        let fx = &self.draft;
+        let preset = self
+            .presets
+            .iter()
+            .position(|p| (p.preamp - fx.eq_preamp).abs() < 0.05 && p.bands.iter().zip(fx.eq_bands).all(|(a, b)| (a - b).abs() < 0.05));
+        ui.set_eq_preset_index(preset.map_or(0, |i| i as i32 + 1));
+        let mut names = vec![SharedString::from("Sin perfil")];
+        names.extend(self.settings.effect_profiles.iter().map(|p| SharedString::from(p.name.as_str())));
+        ui.set_effect_profiles(ModelRc::new(VecModel::from(names)));
+        let profile = self
+            .settings
+            .effect_profiles
+            .iter()
+            .position(|p| p.effects.clone().clamped() == fx.clone().clamped() && (p.rate - self.draft_rate).abs() < 0.001);
+        ui.set_effect_profile_index(profile.map_or(0, |i| i as i32 + 1));
+    }
+
+    /// Effects apply and are saved as soon as they change: switches included (that rebuilds
+    /// VLC's filter chain, a short hiccup VLC's own checkboxes have too).
+    fn commit_effects(&mut self) {
+        self.draft = self.draft.clone().clamped();
+        self.draft_rate = self.draft_rate.clamp(0.25, 4.0);
+        if self.draft != self.settings.effects {
+            self.settings.effects = self.draft.clone();
+            self.engine.send(Command::Effects(self.settings.effects.clone()));
         }
+        if self.draft_rate != self.settings.rate {
+            self.settings.rate = self.draft_rate;
+            self.engine.send(Command::Rate(self.settings.rate));
+        }
+        self.persist_soon();
+        self.push_effect_choices();
     }
 
     fn effect_toggled(&mut self, group: &str, on: bool) {
@@ -1194,6 +1259,8 @@ impl App {
             "spat" => fx.spatializer_enabled = on,
             "widen" => fx.widen_enabled = on,
             "pitch" => fx.pitch_enabled = on,
+            "bass" => fx.bass_enabled = on,
+            "agc" => fx.agc_enabled = on,
             _ => return,
         }
         // The switch shows what the app holds: tell it, or a closed and reopened panel would
@@ -1204,14 +1271,17 @@ impl App {
                 "comp" => ui.set_comp_enabled(on),
                 "spat" => ui.set_spat_enabled(on),
                 "widen" => ui.set_widen_enabled(on),
+                "bass" => ui.set_bass_enabled(on),
+                "agc" => ui.set_agc_enabled(on),
                 _ => ui.set_pitch_enabled(on),
             }
         }
-        self.update_dirty();
+        self.commit_effects();
     }
 
     fn effect_changed(&mut self, group: &str, index: usize, value: f32) {
-        // Speed moves in 0.05 / 0.01 steps, everything else in tenths.
+        // Speed moves in 0.05 / 0.01 steps, everything else (semitones included: 1.1, 1.2…)
+        // in tenths.
         let value = if group == "rate" { (value * 100.0).round() / 100.0 } else { (value * 10.0).round() / 10.0 };
         let fx = &mut self.draft;
         let slot = match group {
@@ -1221,63 +1291,95 @@ impl App {
             "spat" => fx.spatializer.get_mut(index),
             "widen" => fx.widen.get_mut(index),
             "pitch" => Some(&mut fx.pitch),
+            "bass" => Some(&mut fx.bass),
+            "agc" => Some(&mut fx.agc),
             "rate" => Some(&mut self.draft_rate),
             _ => None,
         };
-        if let Some(slot) = slot {
-            *slot = value;
+        let Some(slot) = slot else { return };
+        if *slot == value {
+            return;
         }
-        self.push_live();
+        *slot = value;
+        // A curve shaped by hand is the user's own: remember it apart from the presets.
+        if group == "eq" || group == "preamp" {
+            self.settings.eq_custom = Some(EqCurve { preamp: self.draft.eq_preamp, bands: self.draft.eq_bands });
+        }
+        self.commit_effects();
     }
 
-    /// Slider values apply immediately, like VLC; only switching an effect on or off waits for
-    /// Aplicar (that rebuilds VLC's filter chain, which is the audible hiccup).
-    fn push_live(&mut self) {
-        let applied = &self.settings.effects;
-        let mut live = self.draft.clone();
-        live.eq_enabled = applied.eq_enabled;
-        live.compressor_enabled = applied.compressor_enabled;
-        live.spatializer_enabled = applied.spatializer_enabled;
-        live.widen_enabled = applied.widen_enabled;
-        live.pitch_enabled = applied.pitch_enabled;
-        let live = live.clamped();
-        if live != self.settings.effects {
-            self.settings.effects = live;
-            self.engine.send(Command::Effects(self.settings.effects.clone()));
-        }
-        let rate = self.draft_rate.clamp(0.25, 4.0);
-        if rate != self.settings.rate {
-            self.settings.rate = rate;
-            self.engine.send(Command::Rate(rate));
-        }
-        self.persist_soon();
-        self.update_dirty();
-    }
-
+    /// 0 is "Personalizado" (the user's own curve), then VLC's presets.
     fn apply_preset(&mut self, index: usize) {
-        let Some(preset) = self.presets.get(index).cloned() else { return };
-        self.draft.eq_bands = preset.bands;
-        self.draft.eq_preamp = preset.preamp;
+        let curve = match index {
+            0 => match &self.settings.eq_custom {
+                Some(custom) => custom.clone(),
+                None => return self.push_effect_choices(),
+            },
+            i => match self.presets.get(i - 1) {
+                Some(preset) => EqCurve { preamp: preset.preamp, bands: preset.bands },
+                None => return,
+            },
+        };
+        // The first preset tried keeps the curve that was there (if it was a hand-made one).
+        if self.settings.eq_custom.is_none() && index != 0 && !self.is_preset_curve() {
+            self.settings.eq_custom = Some(EqCurve { preamp: self.draft.eq_preamp, bands: self.draft.eq_bands });
+        }
+        self.draft.eq_bands = curve.bands;
+        self.draft.eq_preamp = curve.preamp;
         self.draft.eq_enabled = true;
+        self.commit_effects();
         self.push_effect_models();
-        self.push_live();
     }
 
-    fn effects_apply(&mut self) {
-        self.draft = self.draft.clone().clamped();
-        self.draft_rate = self.draft_rate.clamp(0.25, 4.0);
-        self.settings.effects = self.draft.clone();
-        self.settings.rate = self.draft_rate;
-        self.engine.send(Command::Effects(self.settings.effects.clone()));
-        self.engine.send(Command::Rate(self.settings.rate));
+    fn is_preset_curve(&self) -> bool {
+        let fx = &self.draft;
+        let flat = fx.eq_bands.iter().all(|b| b.abs() < 0.05);
+        flat || self.presets.iter().any(|p| p.bands.iter().zip(fx.eq_bands).all(|(a, b)| (a - b).abs() < 0.05))
+    }
+
+    /// 0 is "Sin perfil" (nothing to load), then the saved profiles.
+    fn load_effect_profile(&mut self, index: usize) {
+        let Some(profile) = index.checked_sub(1).and_then(|i| self.settings.effect_profiles.get(i)).cloned() else {
+            return self.push_effect_choices();
+        };
+        self.draft = profile.effects;
+        self.draft_rate = profile.rate;
+        self.commit_effects();
+        self.push_effect_models();
+        self.notify(format!("Perfil «{}» cargado", profile.name));
+    }
+
+    fn save_effect_profile(&mut self, name: &str) {
+        let name: String = name.trim().chars().filter(|c| !c.is_control()).take(40).collect();
+        if name.is_empty() {
+            return self.notify("Escribe un nombre para el perfil".into());
+        }
+        let profile = EffectProfile { name: name.clone(), effects: self.draft.clone().clamped(), rate: self.draft_rate };
+        let profiles = &mut self.settings.effect_profiles;
+        match profiles.iter_mut().find(|p| p.name.eq_ignore_ascii_case(&name)) {
+            Some(existing) => *existing = profile,
+            None => profiles.push(profile),
+        }
         self.persist_soon();
-        self.update_dirty();
+        self.push_effect_choices();
+        self.notify(format!("Perfil «{name}» guardado"));
     }
 
-    fn effects_discard(&mut self) {
-        self.draft = self.settings.effects.clone();
-        self.draft_rate = self.settings.rate;
+    fn delete_effect_profile(&mut self, index: usize) {
+        let Some(i) = index.checked_sub(1).filter(|&i| i < self.settings.effect_profiles.len()) else { return };
+        let removed = self.settings.effect_profiles.remove(i);
+        self.persist_soon();
+        self.push_effect_choices();
+        self.notify(format!("Perfil «{}» eliminado", removed.name));
+    }
+
+    /// Every effect off and back to its default values (saved profiles and the custom curve stay).
+    fn reset_effects(&mut self) {
+        self.draft = Effects::default();
+        self.draft_rate = 1.0;
+        self.commit_effects();
         self.push_effect_models();
+        self.notify("Efectos restablecidos".into());
     }
 
     // ---- settings, island, tray ------------------------------------------------------------
@@ -1330,7 +1432,7 @@ impl App {
         ui.set_set_voice_duck(s.voice_duck);
         ui.set_set_voice_hotkey(s.voice_hotkey);
         ui.set_set_big_lyrics_layout(s.big_lyrics_layout);
-        ui.set_set_visualizer(s.visualizer);
+        ui.set_set_visualizer(visual::choice_from_setting(s.visualizer.max(0) as usize) as i32);
         ui.set_set_visualizer_soft(s.visualizer_soft);
         ui.set_set_island_spectrum(s.island_spectrum);
         ui.set_set_update_auto(s.update_auto);
@@ -1545,7 +1647,8 @@ impl App {
             return;
         }
         if key == "visualizer" {
-            self.settings.visualizer = value.clamp(0, visual::count() as i32 - 1);
+            // `value` is the position in the list (which leaves Órbita out on phones).
+            self.settings.visualizer = visual::setting_from_choice(value.clamp(0, visual::choices() as i32 - 1) as usize) as i32;
             self.persist_soon();
             self.push_settings();
             self.update_spectrum();
@@ -1830,6 +1933,14 @@ impl App {
     }
 
     fn system_back(&mut self) -> bool {
+        // A panel opened from Big Picture shows over it: Back closes the panel first.
+        if let Some(ui) = self.ui() {
+            if self.big_picture && (ui.get_effects_open() || ui.get_queue_open()) {
+                ui.set_effects_open(false);
+                ui.set_queue_open(false);
+                return true;
+            }
+        }
         if self.big_picture {
             self.set_big_picture(false);
             return true;
@@ -1872,6 +1983,7 @@ impl App {
             self.persist_soon();
         }
         ui.set_big_picture(on);
+        ui.set_panel_from_big(false);
         // In a window it is the simplified view; otherwise it takes the screen.
         #[cfg(feature = "desktop")]
         ui.window().set_fullscreen(on && !self.settings.big_windowed);
@@ -1990,7 +2102,11 @@ impl App {
                             }
                             #[cfg(feature = "desktop")]
                             app.island.set_show_spectrum(false);
-                            if cfg!(feature = "visualizer") {
+                            #[cfg(target_os = "android")]
+                            if error == android::PERMISSION_NEEDED {
+                                return app.notify(error);
+                            }
+                            if cfg!(any(feature = "visualizer", target_os = "android")) {
                                 app.notify(format!("No se pudo leer el audio para el espectro: {error}"));
                             }
                         }
@@ -2022,7 +2138,8 @@ impl App {
         if !self.big_picture || self.settings.performance_mode {
             return visual::NONE;
         }
-        (self.settings.visualizer.max(0) as usize).min(visual::count() - 1)
+        let setting = (self.settings.visualizer.max(0) as usize).min(visual::count() - 1);
+        if visual::shown(setting) { setting } else { visual::NONE }
     }
 
     /// Prepares the next scene frame (drawn on the GPU just before the window paints).
@@ -6388,10 +6505,55 @@ impl App {
 }
 
 /// The GPU scene renderer lives with the window's OpenGL context; the app hands it each frame.
-#[derive(Default)]
 struct SceneState {
     renderer: Option<scenes::Renderer>,
     frame: Option<scenes::Frame>,
+    /// Render size factor (0.25..1) that keeps the scene fluid on the GPU at hand: it drops while
+    /// frames come slower than ~40 per second and creeps back up while there is room.
+    quality: f32,
+    last_frame: Option<std::time::Instant>,
+    /// Smoothed time between frames, in seconds.
+    frame_time: f32,
+    /// When `quality` last changed (changes are spaced out: each one resizes the textures).
+    adjusted: Option<std::time::Instant>,
+}
+
+impl Default for SceneState {
+    fn default() -> Self {
+        // Full size to start; it only drops if this GPU cannot keep up.
+        let quality = 1.0;
+        Self { renderer: None, frame: None, quality, last_frame: None, frame_time: 0.0, adjusted: None }
+    }
+}
+
+impl SceneState {
+    fn adapt(&mut self) {
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last_frame.replace(now) {
+            let dt = now.duration_since(last).as_secs_f32();
+            // A pause (window hidden, nothing playing) is not a slow frame.
+            if dt < 0.5 {
+                self.frame_time = if self.frame_time == 0.0 { dt } else { self.frame_time * 0.9 + dt * 0.1 };
+            }
+        }
+        if self.adjusted.is_some_and(|at| at.elapsed().as_millis() < 400) {
+            return;
+        }
+        // Phones keep at least 0.7: below that the scene looks pixelated, which is worse than a
+        // few frames less.
+        let floor = if cfg!(target_os = "android") { 0.7 } else { 0.4 };
+        let quality = if self.frame_time > 1.0 / 40.0 {
+            (self.quality * 0.85).max(floor)
+        } else if self.frame_time > 0.0 && self.frame_time < 1.0 / 55.0 {
+            (self.quality * 1.05).min(1.0)
+        } else {
+            self.quality
+        };
+        if quality != self.quality {
+            self.quality = quality;
+            self.adjusted = Some(now);
+        }
+    }
 }
 
 thread_local! {
@@ -6417,11 +6579,20 @@ fn install_scenes(ui: &AppWindow) {
             let Some(ui) = weak.upgrade() else { return };
             SCENE.with(|s| {
                 let s = &mut *s.borrow_mut();
+                if s.frame.is_none() || s.renderer.is_none() {
+                    s.last_frame = None;
+                    return;
+                }
+                s.adapt();
+                let quality = s.quality;
                 let (Some(frame), Some(renderer)) = (&s.frame, s.renderer.as_mut()) else { return };
                 // Sharp: up to 1920 px wide (beyond that the eye can't tell, the GPU can);
                 // soft: about a third, which the stretch blurs.
                 let size = ui.window().size();
-                let scale = if frame.soft { 0.35 } else { (1920.0 / size.width.max(1) as f32).min(1.0) };
+                // A phone has a laptop's pixel count but far less GPU: about a megapixel there.
+                let pixels = size.width.max(1) as f32 * size.height.max(1) as f32;
+                let budget = if cfg!(target_os = "android") { (1_000_000.0 / pixels).sqrt() } else { 1.0 };
+                let scale = if frame.soft { 0.35 } else { (1920.0 / size.width.max(1) as f32).min(1.0).min(budget) } * quality;
                 let (width, height) = ((size.width as f32 * scale) as u32, (size.height as f32 * scale) as u32);
                 let Some(output) = (unsafe { renderer.render(frame, width, height) }) else { return };
                 let image = |texture| unsafe {
@@ -6606,7 +6777,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             (Vec::new(), ["60", "170", "310", "600", "1k", "3k", "6k", "12k", "14k", "16k"].map(String::from).to_vec())
         }
     };
-    ui.set_eq_presets(strings(presets.iter().map(|p| p.name.clone())));
+    ui.set_eq_presets(strings(std::iter::once("Personalizado".to_string()).chain(presets.iter().map(|p| p.name.clone()))));
     ui.set_app_version(update::VERSION.into());
     ui.set_desktop(cfg!(feature = "desktop"));
     ui.set_touch(cfg!(target_os = "android"));
@@ -6620,7 +6791,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
         ui.set_inset_right(r);
     }
     ui.set_voice_available(cfg!(feature = "voice"));
-    ui.set_visualizer_available(cfg!(feature = "visualizer"));
+    ui.set_visualizer_available(cfg!(any(feature = "visualizer", target_os = "android")));
     ui.set_volume(settings.volume);
     ui.set_sort_options(strings(SORT_OPTIONS.map(String::from)));
     #[cfg(feature = "desktop")]
@@ -6869,9 +7040,11 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     }));
     ui.on_effect_toggled(|group, on| with_app(|app| app.effect_toggled(&group, on)));
     ui.on_effect_changed(|group, index, value| with_app(|app| app.effect_changed(&group, index as usize, value)));
-    ui.on_eq_preset(|index| with_app(|app| app.apply_preset(index as usize)));
-    ui.on_effects_apply(|| with_app(App::effects_apply));
-    ui.on_effects_discard(|| with_app(App::effects_discard));
+    ui.on_eq_preset(|index| with_app(|app| app.apply_preset(index.max(0) as usize)));
+    ui.on_effects_profile(|index| with_app(|app| app.load_effect_profile(index.max(0) as usize)));
+    ui.on_effects_save_profile(|name| with_app(|app| app.save_effect_profile(&name)));
+    ui.on_effects_delete_profile(|index| with_app(|app| app.delete_effect_profile(index.max(0) as usize)));
+    ui.on_effects_reset(|| with_app(App::reset_effects));
     ui.on_sort_changed(|key, descending| with_app(|app| app.sort_changed(key, descending)));
     ui.on_toggle_shuffle(|| with_app(App::toggle_shuffle));
     ui.on_cycle_repeat(|| with_app(App::cycle_repeat));
@@ -6964,8 +7137,8 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.on_online_action(|action| with_app(|app| app.online_action(&action)));
     ui.on_cycle_visualizer(|step| with_app(|app| {
         // Through the scenes only (skipping "none"), wrapping around.
-        let count = visual::count() as i32;
-        let current = app.visual_kind() as i32;
+        let count = visual::choices() as i32;
+        let current = visual::choice_from_setting(app.visual_kind()) as i32;
         let next = (current - 1 + step).rem_euclid(count - 1) + 1;
         app.setting_int("visualizer", next);
     }));

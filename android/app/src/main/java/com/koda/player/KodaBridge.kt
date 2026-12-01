@@ -107,7 +107,10 @@ object KodaBridge {
         val filesDir = ctx.filesDir?.absolutePath ?: ""
         val cacheDir = ctx.cacheDir?.absolutePath ?: ""
         val insets = String.format(Locale.US, "%.2f,%.2f,%.2f,%.2f", insetTop, insetBottom, insetLeft, insetRight)
-        return "$filesDir\n$cacheDir\n$ptr\n$insets"
+        // An audio session of Koda's own: Rust puts every player in it and the visualizer
+        // listens to it (KodaVisualizer).
+        val session = KodaVisualizer.newSession(ctx)
+        return "$filesDir\n$cacheDir\n$ptr\n$insets\n$session"
     }
 
     @JvmStatic
@@ -125,7 +128,9 @@ object KodaBridge {
     @Synchronized
     private fun ensureLibVlc(ctx: Context): Long {
         val existing = libVlc ?: runCatching {
-            LibVLC(ctx, arrayListOf("--no-video", "--quiet", "--no-osd", "--http-reconnect"))
+            // Initialises libVLC's Java side (JNI, Android audio). Koda's player uses its own
+            // libVLC instance, created in Rust (src/vlc.rs) with the options that matter.
+            LibVLC(ctx, arrayListOf("--no-video", "--quiet", "--no-osd"))
         }.getOrNull()?.also { libVlc = it } ?: return 0L
 
         return extractNativeInstance(existing)
@@ -338,6 +343,27 @@ object KodaBridge {
     }
 
     @JvmStatic
+    fun visualizerStart(): String {
+        val ctx = appContext ?: return "ERR:Contexto Android no disponible"
+        val result = KodaVisualizer.start(ctx)
+        if (result == "PERMISSION") {
+            activityRef?.get()?.let { activity -> activity.runOnUiThread { activity.requestRecordAudio() } }
+        }
+        return result
+    }
+
+    @JvmStatic
+    fun visualizerStop() = KodaVisualizer.stop()
+
+    @JvmStatic
+    fun visualizerWaveform(): ByteArray? = KodaVisualizer.waveform()
+
+    fun safeOnVisualizerPermission() {
+        ensureNativeLoaded()
+        runCatching { nativeOnVisualizerPermission() }
+    }
+
+    @JvmStatic
     fun installApk(apkPath: String): String {
         val ctx = appContext ?: return "ERR:Contexto Android no disponible"
         val file = File(apkPath)
@@ -413,4 +439,7 @@ object KodaBridge {
 
     @JvmStatic
     external fun nativeOnLibraryPermissionGranted()
+
+    @JvmStatic
+    external fun nativeOnVisualizerPermission()
 }

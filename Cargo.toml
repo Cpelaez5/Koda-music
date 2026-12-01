@@ -1,6 +1,6 @@
 [package]
 name = "zuno-vlc"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Reproductor de música nativo en Rust: libVLC + Slint + YouTube (RustyPipe)"
 publish = false
@@ -52,7 +52,7 @@ rquickjs-sys = { version = "0.9", features = ["bindgen"], optional = true }
 
 [features]
 default = ["desktop", "voice", "visualizer"]
-android = ["slint/backend-android-activity-06", "dep:jni", "dep:ndk", "dep:rquickjs-sys"]
+android = ["slint/backend-android-activity-06", "dep:jni", "dep:ndk", "dep:rquickjs-sys", "dep:realfft"]
 desktop = [
     "slint/raw-window-handle-06",
     "slint/unstable-winit-030",

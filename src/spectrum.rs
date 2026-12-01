@@ -1,41 +1,44 @@
-//! Audio spectrum for the visualizer. What the default output device plays is captured with
-//! WASAPI loopback (cpal opens an output device as an input) and analysed on the capture thread
-//! with an FFT into log-spaced bands. It only runs while a visualizer is on screen.
+//! Audio spectrum for the visualizer. It only runs while a visualizer is on screen.
 //!
-//! Loopback hears the whole system mix, so other apps' sounds show too; that is the price of not
-//! taking the audio output away from VLC.
+//! - Windows: what the default output device plays is captured with WASAPI loopback (cpal opens
+//!   an output device as an input) and analysed on the capture thread with an FFT into
+//!   log-spaced bands. Loopback hears the whole system mix, so other apps' sounds show too; that
+//!   is the price of not taking the audio output away from VLC.
+//! - Android: VLC plays into an audio session of Koda's own (`--audiotrack-session-id`) and
+//!   Android's `Visualizer` hands over that session's latest waveform, analysed here each frame
+//!   with the same FFT and bands. Only Koda's sound shows.
 
-#[cfg(feature = "visualizer")]
+#[cfg(any(feature = "visualizer", target_os = "android"))]
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "visualizer")]
 use std::time::Instant;
 
 #[cfg(feature = "visualizer")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-#[cfg(feature = "visualizer")]
+#[cfg(any(feature = "visualizer", target_os = "android"))]
 use realfft::{RealFftPlanner, RealToComplex};
 
 /// Bands from low to high frequency.
 pub const BANDS: usize = 36;
-#[cfg(feature = "visualizer")]
+#[cfg(any(feature = "visualizer", target_os = "android"))]
 const FFT: usize = 2048;
 /// A new analysis every this many samples (about 21 ms at 48 kHz).
 #[cfg(feature = "visualizer")]
 const HOP: usize = 1024;
-#[cfg(feature = "visualizer")]
+#[cfg(any(feature = "visualizer", target_os = "android"))]
 const LOW_HZ: f32 = 40.0;
-#[cfg(feature = "visualizer")]
+#[cfg(any(feature = "visualizer", target_os = "android"))]
 const HIGH_HZ: f32 = 16_000.0;
 /// Level 0 and 1 of a band, in dB relative to a full-scale sine.
-#[cfg(feature = "visualizer")]
+#[cfg(any(feature = "visualizer", target_os = "android"))]
 const FLOOR_DB: f32 = -64.0;
-#[cfg(feature = "visualizer")]
+#[cfg(any(feature = "visualizer", target_os = "android"))]
 const CEILING_DB: f32 = -8.0;
 
 /// Points of the waveform handed to the oscilloscope (every other sample: about 11 ms at 48 kHz).
 pub const WAVE: usize = 256;
 /// Level 0 of the VU meter, in dB below full scale.
-#[cfg(feature = "visualizer")]
+#[cfg(any(feature = "visualizer", target_os = "android"))]
 const VU_FLOOR_DB: f32 = -48.0;
 
 /// One analysis: bands for the spectrum, a waveform for the scope, each channel's level for the
@@ -67,10 +70,10 @@ pub struct Spectrum {
     shared: Arc<Mutex<Shared>>,
 }
 
-#[cfg(not(feature = "visualizer"))]
+#[cfg(not(any(feature = "visualizer", target_os = "android")))]
 pub struct Spectrum;
 
-#[cfg(not(feature = "visualizer"))]
+#[cfg(not(any(feature = "visualizer", target_os = "android")))]
 impl Spectrum {
     pub fn start() -> Result<Self, String> {
         Err("Espectro no disponible".into())
@@ -83,6 +86,46 @@ impl Spectrum {
 
     pub fn snapshot(&self) -> Snapshot {
         Snapshot::SILENT
+    }
+}
+
+/// Android: the latest waveform of Koda's audio session, read and analysed once per frame.
+#[cfg(all(target_os = "android", not(feature = "visualizer")))]
+pub struct Spectrum {
+    analyser: Mutex<Analyser>,
+    samples: Mutex<Vec<f32>>,
+}
+
+#[cfg(all(target_os = "android", not(feature = "visualizer")))]
+impl Spectrum {
+    pub fn start() -> Result<Self, String> {
+        let (sample_rate, size) = crate::android::visualizer_start()?;
+        // The scope needs 768 samples of history; Android's captures are 1024 nearly everywhere.
+        if !(1024..=4096).contains(&size) || !size.is_power_of_two() {
+            crate::android::visualizer_stop();
+            return Err(format!("Este teléfono entrega muestras de {size} para el visualizador"));
+        }
+        Ok(Self { analyser: Mutex::new(Analyser::with_size(sample_rate as f32, size)), samples: Mutex::new(Vec::with_capacity(size)) })
+    }
+
+    #[allow(dead_code)]
+    pub fn levels(&self) -> [f32; BANDS] {
+        self.snapshot().levels
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let (Ok(mut samples), Ok(mut analyser)) = (self.samples.lock(), self.analyser.lock()) else { return Snapshot::SILENT };
+        if !crate::android::visualizer_waveform(&mut samples) || samples.len() != analyser.size {
+            return Snapshot::SILENT;
+        }
+        analyser.analyse_block(&samples)
+    }
+}
+
+#[cfg(all(target_os = "android", not(feature = "visualizer")))]
+impl Drop for Spectrum {
+    fn drop(&mut self) {
+        crate::android::visualizer_stop();
     }
 }
 
@@ -139,9 +182,11 @@ impl Spectrum {
     }
 }
 
-#[cfg(feature = "visualizer")]
+#[cfg(any(feature = "visualizer", target_os = "android"))]
 struct Analyser {
     fft: Arc<dyn RealToComplex<f32>>,
+    /// FFT length: 2048 on Windows, the capture size Android gives (usually 1024).
+    size: usize,
     window: Vec<f32>,
     ring: Vec<f32>,
     write: usize,
@@ -155,18 +200,23 @@ struct Analyser {
     frames: usize,
 }
 
-#[cfg(feature = "visualizer")]
+#[cfg(any(feature = "visualizer", target_os = "android"))]
 impl Analyser {
+    #[cfg(feature = "visualizer")]
     fn new(sample_rate: f32) -> Self {
-        let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FFT);
-        let window = (0..FFT).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / FFT as f32).cos()).collect();
-        let bin_hz = sample_rate / FFT as f32;
+        Self::with_size(sample_rate, FFT)
+    }
+
+    fn with_size(sample_rate: f32, size: usize) -> Self {
+        let fft = RealFftPlanner::<f32>::new().plan_fft_forward(size);
+        let window = (0..size).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / size as f32).cos()).collect();
+        let bin_hz = sample_rate / size as f32;
         let ratio = (HIGH_HZ / LOW_HZ).powf(1.0 / BANDS as f32);
         let bands = (0..BANDS)
             .map(|b| {
                 let (low, high) = (LOW_HZ * ratio.powi(b as i32), LOW_HZ * ratio.powi(b as i32 + 1));
                 let first = ((low / bin_hz).floor() as usize).max(1);
-                let last = ((high / bin_hz).ceil() as usize).max(first + 1).min(FFT / 2);
+                let last = ((high / bin_hz).ceil() as usize).max(first + 1).min(size / 2);
                 let centre = (low * high).sqrt();
                 // Music has far less energy in the highs: lift them a little, never cut the lows much.
                 (first, last, (2.5 * (centre / 1000.0).log2()).clamp(-2.0, 10.0))
@@ -174,9 +224,21 @@ impl Analyser {
             .collect();
         let input = fft.make_input_vec();
         let output = fft.make_output_vec();
-        Self { fft, window, ring: vec![0.0; FFT], write: 0, since_last: 0, input, output, bands, squares: [0.0; 2], frames: 0 }
+        Self { fft, size, window, ring: vec![0.0; size], write: 0, since_last: 0, input, output, bands, squares: [0.0; 2], frames: 0 }
     }
 
+    /// One whole capture (Android): its samples become the window, oldest first.
+    #[cfg(target_os = "android")]
+    fn analyse_block(&mut self, samples: &[f32]) -> Snapshot {
+        self.ring.copy_from_slice(samples);
+        self.write = 0;
+        let square = samples.iter().map(|s| s * s).sum::<f32>();
+        self.squares = [square, square];
+        self.frames = samples.len();
+        Snapshot { levels: self.analyse(), wave: self.wave(), vu: self.vu() }
+    }
+
+    #[cfg(feature = "visualizer")]
     fn push(&mut self, samples: impl Iterator<Item = f32>, channels: usize, shared: &Mutex<Shared>) {
         let (mut sum, mut count) = (0.0, 0);
         for sample in samples {
@@ -193,7 +255,7 @@ impl Analyser {
             }
             self.frames += 1;
             self.ring[self.write] = sum / channels as f32;
-            self.write = (self.write + 1) % FFT;
+            self.write = (self.write + 1) % self.size;
             (sum, count) = (0.0, 0);
             self.since_last += 1;
             if self.since_last >= HOP {
@@ -210,7 +272,8 @@ impl Analyser {
     /// is one (a scope that starts anywhere would jitter on every frame).
     fn wave(&self) -> [f32; WAVE] {
         let span = 2 * WAVE;
-        let at = |back: usize| self.ring[(self.write + FFT - back) % FFT];
+        let size = self.size;
+        let at = |back: usize| self.ring[(self.write + size - back) % size];
         // Look for the crossing in the half window just before the span.
         let mut start = span;
         for back in (span + 1..span + span / 2).rev() {
@@ -240,14 +303,14 @@ impl Analyser {
     }
 
     fn analyse(&mut self) -> [f32; BANDS] {
-        for i in 0..FFT {
-            self.input[i] = self.ring[(self.write + i) % FFT] * self.window[i];
+        for i in 0..self.size {
+            self.input[i] = self.ring[(self.write + i) % self.size] * self.window[i];
         }
         if self.fft.process(&mut self.input, &mut self.output).is_err() {
             return [0.0; BANDS];
         }
-        // A Hann-windowed full-scale sine peaks at FFT / 4.
-        let reference = FFT as f32 / 4.0;
+        // A Hann-windowed full-scale sine peaks at size / 4.
+        let reference = self.size as f32 / 4.0;
         let mut levels = [0.0; BANDS];
         for (level, &(first, last, tilt)) in levels.iter_mut().zip(&self.bands) {
             let peak = self.output[first..last].iter().map(|c| c.norm()).fold(0.0f32, f32::max);

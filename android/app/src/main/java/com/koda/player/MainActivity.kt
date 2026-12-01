@@ -20,6 +20,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 class MainActivity : NativeActivity() {
     companion object {
         const val REQ_MEDIA_PERMISSIONS = 1001
+        const val REQ_RECORD_AUDIO = 1002
     }
 
     private var backCallback: OnBackInvokedCallback? = null
@@ -125,12 +126,24 @@ class MainActivity : NativeActivity() {
         }
     }
 
+    /** Asked only when a visualizer opens: Android needs it for any `Visualizer`. */
+    fun requestRecordAudio() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
+        }
+    }
+
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_RECORD_AUDIO &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
+            KodaBridge.safeOnVisualizerPermission()
+        }
         if (requestCode == REQ_MEDIA_PERMISSIONS) {
             val audioPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 Manifest.permission.READ_MEDIA_AUDIO

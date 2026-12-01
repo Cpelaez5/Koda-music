@@ -53,7 +53,6 @@ type OpenCb = unsafe extern "C" fn(Raw, *mut Raw, *mut u64) -> c_int;
 type ReadCb = unsafe extern "C" fn(Raw, *mut u8, usize) -> isize;
 type SeekCb = unsafe extern "C" fn(Raw, u64) -> c_int;
 type CloseCb = unsafe extern "C" fn(Raw);
-
 /// A byte source VLC reads through callbacks (e.g. a stream we download ourselves).
 pub trait RandomAccess: Send + Sync {
     fn size(&self) -> u64;
@@ -104,6 +103,17 @@ unsafe extern "C" fn cb_close(_opaque: Raw) {}
 const VAR_BOOL: c_int = 0x0020;
 const VAR_STRING: c_int = 0x0040;
 const VAR_FLOAT: c_int = 0x0050;
+#[cfg(target_os = "android")]
+const VAR_INTEGER: c_int = 0x0030;
+
+/// Android: the audio session Koda's players output into (the visualizer listens to it).
+#[cfg(target_os = "android")]
+static AUDIO_SESSION: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+#[cfg(target_os = "android")]
+pub fn set_audio_session(id: i64) {
+    AUDIO_SESSION.store(id.max(0), std::sync::atomic::Ordering::Relaxed);
+}
 
 macro_rules! api {
     ($($name:ident : fn($($arg:ty),*) $(-> $ret:ty)?;)*) => {
@@ -186,6 +196,7 @@ api! {
     libvlc_audio_equalizer_set_amp_at_index: fn(Raw, f32, u32) -> c_int;
     libvlc_audio_equalizer_release: fn(Raw);
     libvlc_media_player_set_equalizer: fn(Raw, Raw) -> c_int;
+    libvlc_log_set_file: fn(Raw, Raw);
 }
 
 pub struct Vlc {
@@ -283,10 +294,28 @@ impl Vlc {
                 .ok_or("No se pudo cargar libvlc")?;
             let api = Api::load(None, &lib)?;
             let core_api = CoreApi::try_load(None, &lib);
-            let instance = if let Some(&raw) = RAW_INSTANCE.get() {
-                raw as Raw
-            } else {
-                let args: Vec<CString> = ["--no-video", "--quiet", "--no-osd", "--http-reconnect"]
+            // Koda's own instance, always: its options decide how the music sounds. (The
+            // instance the Java LibVLC makes is not the one in use; options given there do
+            // nothing.)
+            let instance = {
+                let args: Vec<CString> = [
+                    "--no-video",
+                    "--quiet",
+                    "--no-osd",
+                    "--http-reconnect",
+                    // Android's AudioTrack output always resamples to the phone's rate (48 kHz).
+                    // With no choice, VLC uses its "ugly" resampler (duplicates and drops
+                    // samples): images up to +28 dB above 22 kHz and +10 dB at 16-20 kHz were
+                    // measured on a 44.1 kHz FLAC, heard as harsh, metallic highs. soxr at high
+                    // quality is what VLC's own Android app uses.
+                    "--audio-resampler=soxr,any",
+                    "--soxr-resampler-quality=3",
+                    // Every track starts 75-117 ms off on Android's AudioTrack and VLC spends
+                    // seconds correcting it. With time-stretch on, that correction runs through
+                    // scaletempo (WSOLA: overlapping chunks), heard as a phasey, wobbly sound.
+                    // Off, soxr does it. It comes back per player when the speed isn't 1x.
+                    "--no-audio-time-stretch",
+                ]
                     .iter()
                     .map(|arg| cstring(arg))
                     .collect();
@@ -299,6 +328,20 @@ impl Vlc {
                 }
                 instance
             };
+            // Audio diagnostics on a phone: while files/vlc-log.txt exists, VLC's full log goes to
+            // cache/vlc-run.log (`adb exec-out run-as com.koda.player cat cache/vlc-run.log`).
+            #[cfg(target_os = "android")]
+            if crate::paths::config().join("vlc-log.txt").exists() {
+                extern "C" {
+                    fn fopen(path: *const c_char, mode: *const c_char) -> Raw;
+                    fn setvbuf(file: Raw, buf: *mut c_char, mode: c_int, size: usize) -> c_int;
+                }
+                let file = fopen(cstring(&crate::paths::cache().join("vlc-run.log").to_string_lossy()).as_ptr(), c"w".as_ptr());
+                if !file.is_null() {
+                    setvbuf(file, std::ptr::null_mut(), 2, 0); // unbuffered: nothing lost on exit
+                    (api.libvlc_log_set_file)(instance, file);
+                }
+            }
             Ok(Self { api, core_api, instance, _libs: (None, lib) })
         }
     }
@@ -333,8 +376,15 @@ impl Vlc {
             if mp.is_null() {
                 return Err("VLC no pudo crear el reproductor".into());
             }
-            let player = Player { vlc: self, mp, applied_chain: String::new(), callbacks };
+            let player = Player { vlc: self, mp, applied_chain: String::new(), applied: None, callbacks };
             player.declare_effect_vars();
+            // `audiotrack-session-id` is a private option: VLC ignores it on the command line, so
+            // it goes on the player, where the AudioTrack output inherits it.
+            #[cfg(target_os = "android")]
+            if let (Some(core), session @ 1..) = (&self.core_api, AUDIO_SESSION.load(std::sync::atomic::Ordering::Relaxed)) {
+                (core.var_Create)(mp, c"audiotrack-session-id".as_ptr(), VAR_INTEGER);
+                (core.var_SetChecked)(mp, c"audiotrack-session-id".as_ptr(), VAR_INTEGER, VlcValue { i_int: session });
+            }
             Ok(player)
         }
     }
@@ -370,9 +420,8 @@ impl Vlc {
                     if eq.is_null() {
                         return None;
                     }
-                    let name = CStr::from_ptr((self.api.libvlc_audio_equalizer_get_preset_name)(index))
-                        .to_string_lossy()
-                        .into_owned();
+                    let english = CStr::from_ptr((self.api.libvlc_audio_equalizer_get_preset_name)(index)).to_string_lossy();
+                    let name = preset_name_es(&english);
                     let mut bands = [0.0; EQ_BANDS];
                     for (band, value) in bands.iter_mut().enumerate() {
                         *value = (self.api.libvlc_audio_equalizer_get_amp_at_index)(eq, band as u32);
@@ -417,6 +466,10 @@ pub struct Player {
     vlc: &'static Vlc,
     mp: Raw,
     applied_chain: String,
+    /// The effective effects last pushed to VLC: only what changes is sent again. Setting a
+    /// variable runs the filter's callback even for the same value, and some reset state there
+    /// (`stereo_widen` reallocates its delay line), which was heard as stutter.
+    applied: Option<Effects>,
     /// Kept alive until VLC has released the media that points at it.
     callbacks: Option<Box<CallbackCtx>>,
 }
@@ -464,6 +517,15 @@ impl Player {
         unsafe { (self.vlc.api.libvlc_media_player_set_time)(self.mp, (seconds.max(0.0) * 1000.0) as i64) }
     }
     pub fn set_rate(&self, rate: f32) {
+        // Android: time-stretch (which keeps the pitch at other speeds) only when the speed
+        // asks for it; it takes effect when the player opens. See `--no-audio-time-stretch`.
+        #[cfg(target_os = "android")]
+        if let Some(core) = &self.vlc.core_api {
+            unsafe {
+                (core.var_Create)(self.mp, c"audio-time-stretch".as_ptr(), VAR_BOOL);
+                (core.var_SetChecked)(self.mp, c"audio-time-stretch".as_ptr(), VAR_BOOL, VlcValue { b_bool: (rate - 1.0).abs() > 0.001 });
+            }
+        }
         unsafe { (self.vlc.api.libvlc_media_player_set_rate)(self.mp, rate) };
     }
     /// `gain` 0.0…2.0 — VLC amplifies up to 200 %.
@@ -552,18 +614,22 @@ impl Player {
         (core.vlc_list_release)(list);
     }
 
-    /// Pushes every effect parameter. Moving a slider retunes the running filter in place; only
-    /// switching an effect on or off rebuilds VLC's filter chain (as VLC's own checkboxes do).
-    /// When `libvlccore` internal symbols are unavailable (e.g. Android `libvlc.so`), falls back to
+    /// Pushes the effect parameters that changed since the last call. Moving a slider retunes
+    /// the running filter in place; only switching an effect on or off rebuilds VLC's filter
+    /// chain (as VLC's own checkboxes do). Without `libvlccore`'s internal symbols, falls back to
     /// the public VLC 3 equalizer API (`libvlc_media_player_set_equalizer`).
     pub fn apply_effects(&mut self, effects: &Effects) {
+        let fx = effects.effective();
+        if self.applied.as_ref() == Some(&fx) {
+            return;
+        }
         if self.vlc.core_api.is_none() {
             unsafe {
-                if effects.eq_enabled {
+                if fx.eq_enabled {
                     let eq = (self.vlc.api.libvlc_audio_equalizer_new)();
                     if !eq.is_null() {
-                        (self.vlc.api.libvlc_audio_equalizer_set_preamp)(eq, effects.eq_preamp);
-                        for (band, &amp) in effects.eq_bands.iter().enumerate() {
+                        (self.vlc.api.libvlc_audio_equalizer_set_preamp)(eq, fx.eq_preamp);
+                        for (band, &amp) in fx.eq_bands.iter().enumerate() {
                             (self.vlc.api.libvlc_audio_equalizer_set_amp_at_index)(eq, amp, band as u32);
                         }
                         (self.vlc.api.libvlc_media_player_set_equalizer)(self.mp, eq);
@@ -573,28 +639,50 @@ impl Player {
                     (self.vlc.api.libvlc_media_player_set_equalizer)(self.mp, std::ptr::null_mut());
                 }
             }
+            self.applied = Some(fx);
             return;
         }
-        let chain = effects.filter_chain();
-        let bands = effects.eq_bands_string();
+        let chain = fx.filter_chain();
+        let bands = fx.eq_bands_string();
+        let rebuild = chain != self.applied_chain;
+        let previous = self.applied.as_ref();
+        // A rebuilt chain creates fresh filters, which read every value: send them all then.
+        let changed: Vec<(&str, f32)> = match previous {
+            Some(old) if !rebuild => {
+                let old = old.float_vars();
+                fx.float_vars().into_iter().filter(|var| !old.contains(var)).collect()
+            }
+            _ => fx.float_vars(),
+        };
+        let bands_changed = rebuild || previous.map_or(true, |old| old.eq_bands_string() != bands);
+        // VLC 3's stereo_widen stores a new crossfeed into its feedback field (upstream bug):
+        // whenever crossfeed is sent, feedback goes again right after so it keeps its value.
+        let feedback: Option<(&str, f32)> =
+            changed.iter().any(|(name, _)| *name == "stereowiden-crossfeed").then(|| (WIDEN_VARS[1].0, fx.widen[1]));
         unsafe {
-            let objects = |player: &Self, target: Raw| {
-                for (name, value) in effects.float_vars() {
+            let push = |player: &Self, target: Raw| {
+                for &(name, value) in changed.iter().chain(feedback.iter()) {
                     player.set_float(target, name, value);
                 }
-                player.set_string(target, "equalizer-bands", &bands);
-            };
-            objects(self, self.mp);
-            self.set_string(self.mp, "audio-filter", &chain);
-            let rebuild = chain != self.applied_chain;
-            self.with_aout(|aout| {
-                objects(self, aout);
-                if rebuild {
-                    self.set_string(aout, "audio-filter", &chain);
+                if bands_changed {
+                    player.set_string(target, "equalizer-bands", &bands);
                 }
-            });
+            };
+            push(self, self.mp);
+            if rebuild {
+                self.set_string(self.mp, "audio-filter", &chain);
+            }
+            if !changed.is_empty() || bands_changed {
+                self.with_aout(|aout| {
+                    push(self, aout);
+                    if rebuild {
+                        self.set_string(aout, "audio-filter", &chain);
+                    }
+                });
+            }
         }
         self.applied_chain = chain;
+        self.applied = Some(fx);
     }
 }
 
@@ -626,6 +714,48 @@ pub struct Effects {
     pub pitch_enabled: bool,
     /// Semitones, −12.0…+12.0 (`scaletempo_pitch`).
     pub pitch: f32,
+    /// X-Bass: a low shelf added on top of the equalizer, 0…100 %.
+    pub bass_enabled: bool,
+    pub bass: f32,
+    /// Automatic volume (AGC): the compressor set up as a leveller, 0…100 %.
+    pub agc_enabled: bool,
+    pub agc: f32,
+}
+
+/// How X-Bass lifts each equalizer band (31 Hz … 16 kHz) at full strength, in parts of
+/// `BASS_MAX_DB`: a shelf that fades out by 500 Hz so voices stay clean.
+const BASS_SHAPE: [f32; EQ_BANDS] = [1.0, 0.9, 0.6, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+const BASS_MAX_DB: f32 = 12.0;
+/// Preamp taken off at full X-Bass so the boosted lows don't clip (most of the boost: music is
+/// mastered close to full scale, and clipped bass is heard as distortion).
+const BASS_HEADROOM_DB: f32 = 10.0;
+/// VLC's equalizer scales its input by 0.25: a 12 dB preamp is unity gain.
+pub const EQ_UNITY_PREAMP: f32 = 12.0;
+
+/// VLC's preset names, in Spanish.
+fn preset_name_es(english: &str) -> String {
+    match english {
+        "Flat" => "Plano",
+        "Classical" => "Clásica",
+        "Club" => "Club",
+        "Dance" => "Dance",
+        "Full bass" => "Graves al máximo",
+        "Full bass and treble" => "Graves y agudos",
+        "Full treble" => "Agudos al máximo",
+        "Headphones" => "Audífonos",
+        "Large Hall" => "Sala grande",
+        "Live" => "En vivo",
+        "Party" => "Fiesta",
+        "Pop" => "Pop",
+        "Reggae" => "Reggae",
+        "Rock" => "Rock",
+        "Ska" => "Ska",
+        "Soft" => "Suave",
+        "Soft rock" => "Rock suave",
+        "Techno" => "Techno",
+        other => return other.to_string(),
+    }
+    .to_string()
 }
 
 pub const COMPRESSOR_VARS: [(&str, &str, f32, f32); 7] = [
@@ -665,6 +795,10 @@ impl Default for Effects {
             widen: [20.0, 0.3, 0.3, 0.8],
             pitch_enabled: false,
             pitch: 0.0,
+            bass_enabled: false,
+            bass: 50.0,
+            agc_enabled: false,
+            agc: 50.0,
         }
     }
 }
@@ -681,8 +815,41 @@ impl Effects {
         clamp(&mut self.compressor, &COMPRESSOR_VARS);
         clamp(&mut self.spatializer, &SPATIALIZER_VARS);
         clamp(&mut self.widen, &WIDEN_VARS);
-        self.pitch = self.pitch.clamp(-12.0, 12.0);
+        // Semitones in tenths (1.1, 1.2…): one decimal, no more.
+        self.pitch = (self.pitch.clamp(-12.0, 12.0) * 10.0).round() / 10.0;
+        self.bass = self.bass.clamp(0.0, 100.0);
+        self.agc = self.agc.clamp(0.0, 100.0);
         self
+    }
+
+    /// What VLC actually gets: X-Bass folded into the equalizer and the automatic volume into
+    /// the compressor (the user's own EQ curve and compressor settings stay untouched).
+    pub fn effective(&self) -> Effects {
+        let mut fx = self.clone().clamped();
+        if fx.bass_enabled && fx.bass > 0.0 {
+            let strength = fx.bass / 100.0;
+            let (mut bands, preamp) = if fx.eq_enabled { (fx.eq_bands, fx.eq_preamp) } else { ([0.0; EQ_BANDS], EQ_UNITY_PREAMP) };
+            for (gain, shape) in bands.iter_mut().zip(BASS_SHAPE) {
+                *gain = (*gain + BASS_MAX_DB * strength * shape).clamp(-20.0, 20.0);
+            }
+            fx.eq_bands = bands;
+            fx.eq_preamp = (preamp - BASS_HEADROOM_DB * strength).clamp(-20.0, 20.0);
+            fx.eq_enabled = true;
+        }
+        if fx.agc_enabled {
+            let strength = fx.agc / 100.0;
+            // Gentle (−12 dB, 2:1) to firm (−30 dB, 8:1), RMS-detected, with makeup gain that
+            // brings the levelled music back up to about where it was.
+            let threshold = -12.0 - 18.0 * strength;
+            let ratio = 2.0 + 6.0 * strength;
+            let makeup = (-threshold * (1.0 - 1.0 / ratio) * 0.5).clamp(0.0, 24.0);
+            fx.compressor = [0.0, 20.0, 350.0, threshold, ratio, 6.0, makeup];
+            fx.compressor_enabled = true;
+        }
+        // Only what reaches VLC matters for "did anything change".
+        fx.bass_enabled = false;
+        fx.agc_enabled = false;
+        fx
     }
 
     fn filter_chain(&self) -> String {
@@ -765,5 +932,67 @@ mod tests {
         let fx = fx.clamped();
         assert_eq!(fx.pitch, 12.0);
         assert_eq!(fx.compressor[4], 1.0);
+    }
+
+    #[test]
+    fn xbass_lifts_the_lows_through_the_equalizer() {
+        // Equalizer off: X-Bass alone turns VLC's equalizer on, from unity gain.
+        let mut fx = Effects { bass_enabled: true, bass: 100.0, ..Effects::default() };
+        let out = fx.effective();
+        assert!(out.eq_enabled);
+        assert_eq!(out.eq_bands[0], BASS_MAX_DB);
+        assert!(out.eq_bands[4..].iter().all(|&gain| gain == 0.0), "voices and highs untouched");
+        assert_eq!(out.eq_preamp, EQ_UNITY_PREAMP - BASS_HEADROOM_DB);
+        assert_eq!(out.filter_chain(), "equalizer");
+
+        // Equalizer on: the boost goes on top of the user's own curve, which stays as it was.
+        fx.eq_enabled = true;
+        fx.eq_bands[0] = 3.0;
+        fx.eq_bands[9] = -4.0;
+        fx.eq_preamp = 10.0;
+        fx.bass = 50.0;
+        let out = fx.effective();
+        assert_eq!(out.eq_bands[0], 3.0 + BASS_MAX_DB * 0.5);
+        assert_eq!(out.eq_bands[9], -4.0);
+        assert_eq!(out.eq_preamp, 10.0 - BASS_HEADROOM_DB * 0.5);
+        assert_eq!(fx.eq_bands[0], 3.0);
+    }
+
+    #[test]
+    fn automatic_volume_drives_the_compressor_without_touching_its_settings() {
+        let mut fx = Effects { agc_enabled: true, agc: 100.0, ..Effects::default() };
+        fx.compressor[4] = 13.0;
+        let out = fx.effective();
+        assert!(out.compressor_enabled);
+        assert_eq!(out.compressor[3], -30.0);
+        assert_eq!(out.compressor[4], 8.0);
+        assert!(out.compressor[6] > 0.0, "makeup gain brings the level back up");
+        assert_eq!(fx.compressor[4], 13.0, "the user's compressor is kept for later");
+        assert_eq!(out.filter_chain(), "compressor");
+
+        // Off: nothing reaches VLC, and the result compares equal to a plain default.
+        let off = Effects { agc: 80.0, bass: 10.0, ..Effects::default() }.effective();
+        assert_eq!(off.filter_chain(), "");
+        assert_eq!(off.float_vars(), Effects::default().effective().float_vars());
+    }
+
+    #[test]
+    fn settings_saved_before_the_new_effects_still_load() {
+        let old = r#"{"eq_enabled":true,"eq_preamp":4.0,"eq_bands":[7.2,5.6,0,-7.2,-4.8,1.6,8,11.2,12,12],
+            "compressor_enabled":false,"compressor":[0.2,25,100,-11,4,5,7],"spatializer_enabled":false,
+            "spatializer":[0.85,1,0.4,0.5,0.5],"widen_enabled":false,"widen":[22.5,0.3,0.3,0.8],
+            "pitch_enabled":false,"pitch":-3.0}"#;
+        let fx: Effects = serde_json::from_str(old).unwrap();
+        assert!(fx.eq_enabled);
+        assert_eq!(fx.eq_bands[0], 7.2);
+        assert!(!fx.bass_enabled && !fx.agc_enabled);
+        assert_eq!(fx.bass, 50.0);
+    }
+
+    #[test]
+    fn preset_names_are_in_spanish() {
+        assert_eq!(preset_name_es("Full bass and treble"), "Graves y agudos");
+        assert_eq!(preset_name_es("Headphones"), "Audífonos");
+        assert_eq!(preset_name_es("Something new"), "Something new");
     }
 }

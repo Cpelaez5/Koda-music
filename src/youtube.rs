@@ -458,20 +458,37 @@ fn android_save_to_library(
     };
 
     let is_m4a = source.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("m4a"));
-    if is_m4a {
+    // MediaStore files `.webm` as video and refuses it among music ("Unsupported MIME type"):
+    // Opus is copied into an Ogg `.opus` file instead (same audio, no re-encoding), which also
+    // takes tags and a cover. Should that fail, the M4A stream is saved instead.
+    let (staged, extension, mime) = if is_m4a {
         let staged = staging_dir.join(format!("{safe_id}.m4a"));
         std::fs::copy(&source, &staged).map_err(|e| e.to_string())?;
-        let cover = meta.cover_url.as_deref().and_then(fetch_cover);
-        if let Err(error) = write_tags(&staged, id, meta, &Details::default(), cover) {
-            eprintln!("[koda] android tags not written for {}: {error}", staged.display());
-        }
-        let saved = crate::android::save_to_music_library(&staged, &format!("{stem}.m4a"), "audio/mp4");
-        let _ = std::fs::remove_file(&staged);
-        saved.map(Some)
+        (staged, "m4a", "audio/mp4")
     } else {
-        let saved = crate::android::save_to_music_library(&source, &format!("{stem}.webm"), "audio/webm")?;
-        Ok(Some(saved))
+        let staged = staging_dir.join(format!("{safe_id}.opus"));
+        match crate::opus_remux::remux_file(&source, &staged) {
+            Ok(()) => (staged, "opus", "audio/ogg"),
+            Err(error) => {
+                eprintln!("[koda] opus remux failed for {id}: {error}; saving M4A");
+                let _ = std::fs::remove_file(&staged);
+                let m4a = match cached(id, false) {
+                    Some(path) => path,
+                    None => android_download(id, false)?,
+                };
+                let staged = staging_dir.join(format!("{safe_id}.m4a"));
+                std::fs::copy(&m4a, &staged).map_err(|e| e.to_string())?;
+                (staged, "m4a", "audio/mp4")
+            }
+        }
+    };
+    let cover = meta.cover_url.as_deref().and_then(fetch_cover);
+    if let Err(error) = write_tags(&staged, id, meta, &Details::default(), cover) {
+        eprintln!("[koda] android tags not written for {}: {error}", staged.display());
     }
+    let saved = crate::android::save_to_music_library(&staged, &format!("{stem}.{extension}"), mime);
+    let _ = std::fs::remove_file(&staged);
+    saved.map(Some)
 }
 
 /// What YouTube Music knows beyond the search result. Every field is optional.

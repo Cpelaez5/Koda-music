@@ -10,13 +10,42 @@ pub const AUTO: usize = 1;
 /// Órbita, the first scene.
 pub const ORBIT: usize = 2;
 
-/// The settings list: none, automatic, then every scene.
+/// Phones leave Órbita out: its ray-marched solids are too heavy for a phone GPU (about 18 fps
+/// even at a blurry size, against 90 without it), so it is not offered there.
+pub const SKIPPED: usize = if cfg!(target_os = "android") { 1 } else { 0 };
+
+/// The settings list: none, automatic, then every scene this device shows.
 pub fn names() -> Vec<String> {
-    ["Ninguno", "Automático"].into_iter().map(String::from).chain(SCENES.iter().map(|s| s.name.to_string())).collect()
+    ["Ninguno", "Automático"].into_iter().map(String::from).chain(SCENES.iter().skip(SKIPPED).map(|s| s.name.to_string())).collect()
 }
 
+/// Values the setting can hold (none, automatic, 2 + any scene).
 pub fn count() -> usize {
     2 + SCENES.len()
+}
+
+/// Entries in the settings list on this device.
+pub fn choices() -> usize {
+    count() - SKIPPED
+}
+
+/// List position -> setting value.
+pub fn setting_from_choice(choice: usize) -> usize {
+    if choice >= 2 { (choice + SKIPPED).min(count() - 1) } else { choice }
+}
+
+/// Setting value -> list position (a scene this device leaves out shows as "Ninguno").
+pub fn choice_from_setting(setting: usize) -> usize {
+    match setting {
+        s if s >= 2 + SKIPPED => s - SKIPPED,
+        s if s >= 2 => NONE,
+        s => s,
+    }
+}
+
+/// Whether this device draws the setting's scene (false for a scene it leaves out).
+pub fn shown(setting: usize) -> bool {
+    !(setting >= 2 && setting - 2 < SKIPPED)
 }
 
 /// Seconds a dissolve between scenes takes.
@@ -67,6 +96,9 @@ impl Director {
     }
 
     fn automatic(&mut self, dt: f32, pulse: Pulse) -> usize {
+        if self.scene < SKIPPED {
+            return SKIPPED;
+        }
         self.stay += dt;
         self.quiet = if pulse.energy < 0.25 { self.quiet + dt } else { (self.quiet - dt * 0.5).max(0.0) };
         // A drop: the energy slams back on a kick after more than a second and a half of calm.
@@ -84,13 +116,23 @@ impl Director {
         self.seed ^= self.seed << 13;
         self.seed ^= self.seed >> 17;
         self.seed ^= self.seed << 5;
-        (self.scene + 1 + self.seed as usize % (SCENES.len() - 1)) % SCENES.len()
+        let pool = SCENES.len() - SKIPPED;
+        SKIPPED + (self.scene - SKIPPED + 1 + self.seed as usize % (pool - 1)) % pool
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_positions_and_settings_round_trip() {
+        assert_eq!(names().len(), choices());
+        for choice in 0..choices() {
+            assert_eq!(choice_from_setting(setting_from_choice(choice)), choice);
+            assert!(shown(setting_from_choice(choice)));
+        }
+    }
 
     #[test]
     fn a_picked_scene_dissolves_in() {
