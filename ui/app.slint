@@ -527,19 +527,29 @@ component WheelSlider inherits TouchArea {
 // A small (i) that explains a setting in plain words on hover.
 // The built-in tooltip is a single line that runs off narrow windows: this one wraps at a
 // readable width (about 50 characters) and opens after a short rest on the icon.
+// On a phone there is no hover: a tap opens it and a tap anywhere closes it.
 component InfoTip inherits Rectangle {
     in property <string> text;
-    width: 16px;
-    height: 16px;
-    Icon { source: @image-url("icons/info.svg"); width: 15px; height: 15px; tint: hover.has-hover ? Theme.text : Theme.faint; }
+    // A finger needs a bigger target than the 16 px icon.
+    width: Device.touch ? 28px : 16px;
+    height: Device.touch ? 28px : 16px;
+    Icon {
+        source: @image-url("icons/info.svg");
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: Device.touch ? 18px : 15px;
+        height: self.width;
+        tint: hover.has-hover ? Theme.text : Theme.faint;
+    }
     hover := TouchArea {
         changed has-hover => {
-            if (!self.has-hover) { tip.close(); }
+            if (!self.has-hover && !Device.touch) { tip.close(); }
         }
+        clicked => { if (Device.touch) { tip-touch.show(); } }
     }
     Timer {
         interval: 350ms;
-        running: hover.has-hover;
+        running: hover.has-hover && !Device.touch;
         triggered => { tip.show(); self.running = false; }
     }
     tip := PopupWindow {
@@ -556,6 +566,31 @@ component InfoTip inherits Rectangle {
                 background: transparent;
                 label := Text { width: parent.width; text: root.text; wrap: word-wrap; color: Theme.text; font-size: Font.small; }
                 height: label.preferred-height;
+            }
+        }
+        Rectangle {
+            z: -1;
+            background: Theme.raised;
+            border-radius: Radius.sm;
+            border-width: 1px;
+            border-color: Theme.line;
+        }
+    }
+    // Same tip for a finger: any tap closes it.
+    tip-touch := PopupWindow {
+        close-policy: PopupClosePolicy.close-on-click;
+        x: (root.width - self.width) / 2;
+        y: root.height + 6px;
+        width: min(320px, touch-label.preferred-width + 2 * Space.md);
+        height: touch-box.preferred-height;
+        touch-box := VerticalLayout {
+            padding: Space.sm;
+            padding-left: Space.md;
+            padding-right: Space.md;
+            Rectangle {
+                background: transparent;
+                touch-label := Text { width: parent.width; text: root.text; wrap: word-wrap; color: Theme.text; font-size: Font.small; }
+                height: touch-label.preferred-height;
             }
         }
         Rectangle {
@@ -2692,7 +2727,8 @@ component SettingsView inherits PageScroll {
         }
         if root.tab == 5: VerticalLayout {
             spacing: 22px;
-            PreviewCard {
+            // The preview is a landscape desktop screen in miniature: on a phone it only got in the way.
+            if root.desktop: PreviewCard {
                 caption: root.desktop ? "Así se verá con lo que elijas abajo. Pasa el mouse por la vista previa para ver los controles" + (root.big-hide-controls ? " (se ocultan solos al no moverlo)." : ".") : "Así se verá con lo que elijas abajo.";
                 BigPreview {
                     cover: root.preview-cover;
@@ -2720,20 +2756,21 @@ component SettingsView inherits PageScroll {
                 hint: "En pantalla completa, barras al ritmo de la música en el color de énfasis.";
                 Switch { checked: root.spectrum; toggled(on) => { root.setting-bool("spectrum", on); } }
             }
-            SettingRow {
+            // On a phone (narrow) Big Picture always stacks: the layout choice does nothing there.
+            if root.desktop: SettingRow {
                 title: "Distribución"; info: "Clásica: la carátula a la izquierda y, a su lado, el título, los controles y lo que viene después. Centrada: la carátula grande arriba y el título y los controles debajo. En ventanas angostas siempre se apila.";
                 hint: "Cómo se acomodan la carátula, el título y la cola.";
-                ComboBox { width: 200px; model: ["Clásica", "Centrada"]; current-index: root.big-layout; selected => { root.setting-int("big-layout", self.current-index); } }
+                ComboBox { width: min(200px, root.width * 0.42); model: ["Clásica", "Centrada"]; current-index: root.big-layout; selected => { root.setting-int("big-layout", self.current-index); } }
             }
             SettingRow {
                 title: "Con la letra"; info: "Al lado: la carátula, los controles y la cola a la izquierda y la letra a la derecha. Karaoke: la letra en grande al centro, con una barra abajo con la carátula, los controles y la siguiente canción. La letra se enciende con el botón de letra arriba a la derecha de la pantalla completa.";
                 hint: "Cómo se ve la pantalla completa cuando muestras la letra.";
-                ComboBox { width: 200px; model: ["Al lado", "Karaoke"]; current-index: root.big-lyrics-layout; selected => { root.setting-int("big-lyrics-layout", self.current-index); } }
+                ComboBox { width: min(200px, root.width * 0.42); model: ["Al lado", "Karaoke"]; current-index: root.big-lyrics-layout; selected => { root.setting-int("big-lyrics-layout", self.current-index); } }
             }
             SettingRow {
                 title: "Visualizador"; info: "Escenas animadas a pantalla completa detrás de la carátula, dibujadas por la tarjeta gráfica (nítidas a cualquier tamaño y casi sin gastar procesador). Las primeras son los clásicos de VLC hechos de nuevo: Goom, Barras, Osciloscopio y Líquido (el estilo de projectM). Les siguen Nebulosa, Halo, Túnel, Horizonte, Warp, Caleidoscopio, Orbe, Plasma y Láseres. Automático cambia de escena cuando la música vuelve a entrar con fuerza. Los colores salen de la carátula de lo que suena. Pueden ir junto al espectro de barras y a Órbita; se apagan en Modo rendimiento.";
                 hint: "Con los colores de la carátula. Automático va cambiando con la música.";
-                ComboBox { width: 200px; model: root.visualizer-names; current-index: root.visualizer; selected => { root.setting-int("visualizer", self.current-index); } }
+                ComboBox { width: min(200px, root.width * 0.42); model: root.visualizer-names; current-index: root.visualizer; selected => { root.setting-int("visualizer", self.current-index); } }
             }
             SettingRow {
                 title: "Difuminar el visualizador"; info: "La escena se dibuja a un tercio del tamaño y se amplía suavizada: queda como una luz de fondo, más tenue, y gasta todavía menos.";
@@ -3931,8 +3968,16 @@ export component AppWindow inherits Window {
                             clicked => { root.sort-changed(root.sort-index, !root.sort-descending); }
                         }
                         if root.searchable: LineEdit {
-                            horizontal-stretch: root.tiny && root.page == "youtube" ? 1 : 0;
-                            width: root.tiny && root.page == "youtube" ? 180px : root.tiny ? 172px : root.bar-cramped ? 170px : root.bar-narrow ? 210px : 260px;
+                            // On a phone's search page the field is the whole bar (the title is
+                            // hidden): it must stretch. A fixed width there made the bar rigid, and a
+                            // rigid row caps the width of the whole column below it (the results
+                            // took two thirds of the screen).
+                            property <bool> fills-bar: root.tiny && root.page == "youtube";
+                            property <length> fixed: root.tiny ? 172px : root.bar-cramped ? 170px : root.bar-narrow ? 210px : 260px;
+                            horizontal-stretch: self.fills-bar ? 1 : 0;
+                            min-width: self.fills-bar ? 120px : self.fixed;
+                            preferred-width: self.fills-bar ? 180px : self.fixed;
+                            max-width: self.fills-bar ? 100000px : self.fixed;
                             placeholder-text: root.tiny ? "Buscar" : root.search-hint;
                             text <=> root.search-text;
                             edited(text) => { if (root.page != "youtube" && root.page != "home") { root.search(text); } }

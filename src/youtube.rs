@@ -743,10 +743,14 @@ fn stream(id: &str, prefer_opus: bool, clients: Option<&str>) -> Result<Arc<Stre
             break size as u64;
         }
         if let Ok(Some(_)) = child.try_wait() {
-            let mut stderr = String::new();
+            // Bytes, read leniently: on Windows yt-dlp writes in the console's code page, so a
+            // "you’re" made a UTF-8 read fail and come back empty: the bot check went unseen
+            // (no retry with other clients) and only "no entregó el audio" was shown.
+            let mut raw = Vec::new();
             if let Some(mut err) = child.stderr.take() {
-                let _ = err.read_to_string(&mut stderr);
+                let _ = err.read_to_end(&mut raw);
             }
+            let stderr = String::from_utf8_lossy(&raw);
             let reason = stderr.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("YouTube no entregó el audio");
             return Err(reason.trim_start_matches("ERROR: ").to_string());
         }
@@ -901,6 +905,27 @@ impl RandomAccess for StreamBuffer {
 
 #[cfg(test)]
 mod tests {
+    /// Can RustyPipe get the audio when yt-dlp is bot-checked?
+    /// `KODA_YT_ID=<id> cargo test --lib -- --ignored rustypipe_player --nocapture`
+    #[test]
+    #[ignore]
+    fn rustypipe_player() {
+        let id = std::env::var("KODA_YT_ID").unwrap();
+        let yt = super::get().unwrap();
+        let player = yt.runtime.block_on(yt.client.query().player(&id));
+        match player {
+            Ok(p) => {
+                for a in p.audio_streams.iter().take(4) {
+                    println!("{:?} {} kbps {} bytes", a.format, a.bitrate / 1000, a.size);
+                }
+                let best = p.audio_streams.iter().max_by_key(|a| a.bitrate).expect("no audio");
+                let resp = ureq::get(&best.url).header("Range", "bytes=0-65535").call();
+                println!("GET range -> {:?}", resp.map(|r| r.status()));
+            }
+            Err(e) => println!("player error: {e}"),
+        }
+    }
+
     /// Live network check: `cargo test -- --ignored youtube_live --nocapture`.
     #[test]
     #[ignore]

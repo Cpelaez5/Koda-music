@@ -1305,6 +1305,32 @@ impl App {
         if group == "eq" || group == "preamp" {
             self.settings.eq_custom = Some(EqCurve { preamp: self.draft.eq_preamp, bands: self.draft.eq_bands });
         }
+        // The panel is rebuilt from these models each time it opens: keep the moved row in step
+        // (in place, so a slider being dragged isn't recreated), or a reopened panel showed the
+        // value from before (semitones back at 0 while the music played at -4).
+        if let Some(ui) = self.ui() {
+            let model = match group {
+                "eq" => Some(ui.get_eq_bands()),
+                "preamp" => Some(ui.get_eq_preamp()),
+                "comp" => Some(ui.get_comp_params()),
+                "spat" => Some(ui.get_spat_params()),
+                "widen" => Some(ui.get_widen_params()),
+                "pitch" => Some(ui.get_pitch_params()),
+                "rate" => Some(ui.get_rate_params()),
+                "bass" => Some(ui.get_bass_params()),
+                "agc" => Some(ui.get_agc_params()),
+                _ => None,
+            };
+            if let Some(model) = model {
+                let row = if matches!(group, "eq" | "comp" | "spat" | "widen") { index } else { 0 };
+                if let Some(mut param) = model.row_data(row) {
+                    if param.value != value {
+                        param.value = value;
+                        model.set_row_data(row, param);
+                    }
+                }
+            }
+        }
         self.commit_effects();
     }
 

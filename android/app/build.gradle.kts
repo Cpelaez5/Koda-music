@@ -57,7 +57,16 @@ android {
     }
 
     buildTypes {
+        // Test builds install as a separate app ("Koda (prueba)", com.koda.player.debug): they are
+        // signed with the local debug key, so they could never update the real Koda (signed with
+        // the release key) and must not replace it or its data.
+        debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+            manifestPlaceholders["appLabel"] = "Koda (prueba)"
+        }
         release {
+            manifestPlaceholders["appLabel"] = "Koda"
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release")
             proguardFiles(
