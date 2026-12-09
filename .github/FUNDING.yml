@@ -1,0 +1,3 @@
+# Activa el botón "Sponsor" en la cabecera del repositorio de GitHub
+# (Asegúrate de tener marcada la casilla Settings -> General -> Features -> Sponsorships)
+custom: ["https://github.com/Cpelaez5/Koda-music/blob/main/DONATE.md"]

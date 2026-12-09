@@ -13,6 +13,7 @@ Hecho para escuchar, sin cuentas obligatorias ni rastreo: biblioteca local, desc
 [![Plataformas](https://img.shields.io/badge/plataformas-Windows%20x64%20%7C%20Android%20ARM64-19a08f?style=flat-square)](#descargas-e-instalación-rápida)
 [![Stack](https://img.shields.io/badge/stack-Rust%20%2B%20Slint%20%2B%20libVLC-0f172a?style=flat-square)](#arquitectura)
 [![Seguridad LAN](https://img.shields.io/badge/Koda%20Connect-ChaCha20--Poly1305%20E2E-14b8a6?style=flat-square)](docs/SECURITY-CONNECT.md)
+[![Apoyar con Binance Pay](https://img.shields.io/badge/apoyar-Binance%20Pay-F0B90B?style=flat-square&logo=binance&logoColor=white)](#apoya-el-proyecto)
 
 <p>
   <a href="https://github.com/Cpelaez5/Koda-music/releases/latest"><strong>Descargar para Windows (x64 Portable)</strong></a>
@@ -20,6 +21,8 @@ Hecho para escuchar, sin cuentas obligatorias ni rastreo: biblioteca local, desc
   <a href="https://github.com/Cpelaez5/Koda-music/releases/latest"><strong>Descargar APK para Android (ARM64)</strong></a>
   &nbsp;·&nbsp;
   <a href="#funciones-principales"><strong>Funciones</strong></a>
+  &nbsp;·&nbsp;
+  <a href="#apoya-el-proyecto"><strong>Apoyar</strong></a>
   &nbsp;·&nbsp;
   <a href="#autor-y-créditos"><strong>Créditos</strong></a>
   &nbsp;·&nbsp;
@@ -210,9 +213,32 @@ ymusic-vlc-app/
 │   └── desktop.slint     # Ventanas exclusivas de escritorio (Isla Dinámica, MiniPlayer y Bandeja)
 ├── android/              # Proyecto Gradle Kotlin (MainActivity, KodaPlaybackService, YouTubeExtractor)
 ├── docs/                 # Documentación técnica (UPDATES.md, ANDROID-PORT.md, SECURITY-CONNECT.md)
+├── DONATE.md             # Guía rápida y código QR para apoyar el proyecto
 ├── LICENSE               # Licencia GNU General Public License v3.0
 └── LEGAL.md              # Aviso legal completo y política de uso lícito
 ```
+
+---
+
+## Apoya el proyecto
+
+Koda es software libre (`GPL-3.0`), gratuito, sin anuncios ni telemetría. Si disfrutas usándolo en Windows o Android y quieres apoyar de forma voluntaria su mantenimiento y desarrollo continuo, puedes hacerlo mediante **Binance Pay** (`0 %` de comisión):
+
+- **Binance UID / Pay ID** *(alias `CP445` — usa el botón de copiar a la derecha)*:
+
+```text
+712365146
+```
+
+<details>
+  <summary><strong>Mostrar código QR de Binance Pay</strong> (escanear desde la app de Binance)</summary>
+  <br />
+  <p align="center">
+    <img src="docs/binance-pay-qr.png" width="260" alt="Código QR de Binance Pay — CP445 (UID 712365146)" />
+  </p>
+</details>
+
+*(También disponible directamente en [`DONATE.md`](DONATE.md)).*
 
 ---
 
@@ -262,5 +288,5 @@ Consulta el aviso completo en **[`LEGAL.md`](LEGAL.md)**.
 ---
 
 <div align="center">
-  <sub>Hecho con Rust, Slint y libVLC · Licenciado bajo <a href="LICENSE">GPL-3.0</a> · <a href="LEGAL.md">Aviso legal</a> · <a href="https://github.com/Cpelaez5/Koda-music/releases">Releases</a> · <a href="https://github.com/Cpelaez5/Koda-music/issues">Issues</a></sub>
+  <sub>Hecho con Rust, Slint y libVLC · Licenciado bajo <a href="LICENSE">GPL-3.0</a> · <a href="LEGAL.md">Aviso legal</a> · <a href="DONATE.md">Apoyar</a> · <a href="https://github.com/Cpelaez5/Koda-music/releases">Releases</a> · <a href="https://github.com/Cpelaez5/Koda-music/issues">Issues</a></sub>
 </div>
