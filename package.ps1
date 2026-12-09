@@ -63,8 +63,12 @@ Puedes mover la carpeta completa a donde quieras (por ejemplo a C:\Programas\Kod
 pendrive). No separes Koda.exe de las demás carpetas.
 
 Tu configuración, listas y caché se guardan en tu usuario de Windows, no en esta carpeta.
+
+Software libre e independiente bajo licencia GNU GPL v3.0 (sin garantía; uso lícito responsabilidad del usuario):
+  https://github.com/Cpelaez5/Koda-music
 "@
 [System.IO.File]::WriteAllText((Join-Path $dist "LEEME.txt"), $readme, $utf8NoBom)
+Copy-Item "LICENSE", "LEGAL.md" $dist -ErrorAction SilentlyContinue
 
 # Lightweight update archive (Koda.exe + LEEME.txt) used by the in-app auto-updater.
 $updateZip = Join-Path $distRoot "Koda-$version-windows-x64-update.zip"

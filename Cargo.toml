@@ -2,7 +2,9 @@
 name = "zuno-vlc"
 version = "0.2.1"
 edition = "2021"
-description = "Reproductor de música nativo en Rust: libVLC + Slint + YouTube (RustyPipe)"
+description = "Reproductor de música nativo y local-first en Rust para Windows y Android"
+license = "GPL-3.0-only"
+repository = "https://github.com/Cpelaez5/Koda-music"
 publish = false
 
 [lib]
