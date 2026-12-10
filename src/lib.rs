@@ -64,6 +64,10 @@ slint::include_modules!();
 // Settings
 // ---------------------------------------------------------------------------------------------
 
+/// How long «Ir al álbum» / «Ir al artista» wait for YouTube Music before staying on the library
+/// page (it then offers the button instead, so the page does not change under the user).
+const ONLINE_SWAP: Duration = Duration::from_millis(2500);
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
@@ -157,6 +161,9 @@ struct Settings {
     eq_custom: Option<EqCurve>,
     /// Effect settings saved under a name ("Guardar como").
     effect_profiles: Vec<EffectProfile>,
+    /// "Ir al álbum" / "Ir al artista" open the YouTube Music page when there is a connection
+    /// (the library page otherwise, or when this is off).
+    open_online: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -188,6 +195,7 @@ impl Default for Settings {
             last_dir: None,
             library_roots: dirs::audio_dir().into_iter().collect(),
             prefer_opus: true,
+            open_online: true,
             shuffle: false,
             repeat: 0,
             crossfade: 0.0,
@@ -760,7 +768,7 @@ fn sort_tracks(tracks: &mut [Track], key: i32, descending: bool) {
     });
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum View {
     Home,
     Songs,
@@ -980,6 +988,9 @@ struct App {
     yt_playlists: Vec<online::Card>,
     // YouTube Music pages seen this session: back and forth is instant.
     artist_pages: HashMap<String, online::ArtistPage>,
+    /// Library album/artist pages and their YouTube Music pages, both ways, once looked up.
+    online_twins: HashMap<View, View>,
+    local_twins: HashMap<View, View>,
     online_lists: HashMap<Target, online::OnlineList>,
     artist_genres: HashMap<String, Option<String>>,
     genre_shelves: HashMap<String, Vec<online::Card>>,
@@ -1943,6 +1954,7 @@ impl App {
         ui.set_set_island_position(s.island_position);
         ui.set_set_crossfade(s.crossfade);
         ui.set_prefer_opus(s.prefer_opus);
+        ui.set_open_online(s.open_online);
         ui.set_shuffle(s.shuffle);
         ui.set_repeat_mode(s.repeat);
         ui.set_sort_index(s.sort_key);
@@ -2149,6 +2161,10 @@ impl App {
                 } else {
                     "Modo Bit-Perfect desactivado".into()
                 });
+            }
+            "open-online" => {
+                self.settings.open_online = value;
+                self.persist_soon();
             }
             "opus" => {
                 self.settings.prefer_opus = value;
@@ -3357,6 +3373,7 @@ impl App {
         ui.set_busy((self.yt_busy && self.view == View::YouTube) || loading);
         ui.set_list_title(list_title.into());
         ui.set_following(self.following_index().is_some());
+        ui.set_has_local(self.local_twin().is_some());
         self.shelves = shelves.into_iter().filter(|(_, cards)| !cards.is_empty()).collect();
         self.push_shelf();
         ui.set_searchable(!detail && !matches!(self.view, View::Folders | View::Settings | View::Stats | View::Mood(..)));
@@ -3670,30 +3687,70 @@ impl App {
         }
     }
 
+    /// A file's key by its path, whatever YouTube id it gets linked to later.
+    fn path_key(path: &Path) -> String {
+        format!("f:{}", path.display().to_string().to_lowercase())
+    }
+
+    /// Every key a favourite can be known by. A library file's key changes from its path
+    /// (`f:…`) to its YouTube id (`y:…`) once a YouTube Music page links it (`yt_track`), so a
+    /// set built before that link must still recognise it: both forms go in.
     fn refresh_favorites(&mut self) {
-        let keys: HashSet<String> = self.playlists.first().map(|p| p.items.iter().map(|i| self.item_key(i)).collect()).unwrap_or_default();
+        let mut keys = HashSet::new();
+        if let Some(favorites) = self.playlists.first() {
+            for item in &favorites.items {
+                keys.insert(self.item_key(item));
+                match item {
+                    Item::Local { path, .. } => {
+                        keys.insert(Self::path_key(path));
+                    }
+                    Item::YouTube { id, .. } => {
+                        if let Some(path) = self.downloads.get(id) {
+                            keys.insert(Self::path_key(path));
+                        }
+                    }
+                }
+            }
+        }
         self.favorite_keys = keys;
     }
 
     fn is_favorite(&self, track: &Track) -> bool {
         self.favorite_keys.contains(&self.song_key(&track.source))
+            || matches!(&track.source, Source::File(path) if self.favorite_keys.contains(&Self::path_key(path)))
     }
 
     /// Hearts or un-hearts a song; the newest favourite goes first in Mis favoritos.
     fn toggle_favorite(&mut self, track: &Track) {
         let key = self.song_key(&track.source);
-        let liked = !self.favorite_keys.contains(&key);
+        let file_key = match &track.source {
+            Source::File(path) => Some(Self::path_key(path)),
+            Source::YouTube { .. } => None,
+        };
+        let liked = !self.is_favorite(track);
         let item = track.to_item();
-        let keys: Vec<String> = self.playlists[0].items.iter().map(|i| self.item_key(i)).collect();
+        // Each favourite by its current key and, for files, by its path (see `refresh_favorites`).
+        let keys: Vec<(String, Option<String>)> = self.playlists[0]
+            .items
+            .iter()
+            .map(|i| {
+                let by_path = match i {
+                    Item::Local { path, .. } => Some(Self::path_key(path)),
+                    Item::YouTube { .. } => None,
+                };
+                (self.item_key(i), by_path)
+            })
+            .collect();
         let favorites = &mut self.playlists[0];
         if liked {
             favorites.items.insert(0, item);
         } else {
             let mut index = 0;
             favorites.items.retain(|_| {
-                let keep = keys[index] != key;
+                let (current, by_path) = &keys[index];
+                let same = *current == key || (by_path.is_some() && *by_path == file_key);
                 index += 1;
-                keep
+                !same
             });
         }
         self.save_playlists();
@@ -3762,12 +3819,12 @@ impl App {
             }
             "go-album" => {
                 if let Some(key) = track.album_view {
-                    self.go(View::Album(key));
+                    self.open_with_online(View::Album(key));
                 }
             }
             "go-artist" => {
                 if let Some(key) = track.artist_view {
-                    self.go(View::Artist(key));
+                    self.open_with_online(View::Artist(key));
                 } else if let Some(id) = track.artist_id {
                     self.go(View::OnlineArtist(id));
                 } else if let Some(name) = track.artist.split(", ").next().filter(|n| !n.is_empty()) {
@@ -5932,6 +5989,104 @@ impl App {
         });
     }
 
+    /// "Ir al álbum" / "Ir al artista": the library page at once; with a connection (and the
+    /// setting on) its YouTube Music page takes its place if it is found within `ONLINE_SWAP`.
+    fn open_with_online(&mut self, local: View) {
+        self.go(local.clone());
+        if self.settings.open_online {
+            self.find_online_twin(local, false);
+        }
+    }
+
+    /// The YouTube Music page of a library album or artist. `asked`: from the «En YouTube Music»
+    /// button (always goes there, and says so when it is not found); otherwise only replaces the
+    /// library page if that is still on screen and the answer came quickly.
+    fn find_online_twin(&mut self, local: View, asked: bool) {
+        if let Some(online) = self.online_twins.get(&local).cloned() {
+            if asked || self.view == local {
+                self.replace_view(online);
+            }
+            return;
+        }
+        let group = self.group_list(&local).into_iter().find(|g| match &local {
+            View::Album(key) | View::Artist(key) => &g.key == key,
+            _ => false,
+        });
+        let Some(group) = group else { return };
+        let started = Instant::now();
+        let is_album = matches!(local, View::Album(_));
+        let finish = move |found: Result<Option<View>, String>, label: String| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| match found {
+                    Ok(Some(online)) => {
+                        app.online_twins.insert(local.clone(), online.clone());
+                        app.local_twins.insert(online.clone(), local.clone());
+                        if app.view == local && (asked || started.elapsed() < ONLINE_SWAP) {
+                            app.replace_view(online);
+                        } else if app.view == local {
+                            app.render();
+                        }
+                    }
+                    Ok(None) if asked => app.notify(format!("No encontré {label} en YouTube Music")),
+                    Err(_) if asked => app.notify("Sin conexión con YouTube Music".into()),
+                    _ => {}
+                })
+            });
+        };
+        match is_album {
+            true => {
+                let artist = group
+                    .songs
+                    .first()
+                    .and_then(|&i| self.songs.get(i))
+                    .map(|s| if s.album_artist.is_empty() { s.artist.clone() } else { s.album_artist.clone() })
+                    .unwrap_or_default();
+                let artist = index::split_artists(&artist).into_iter().next().unwrap_or(artist);
+                let title = group.title.clone();
+                if asked {
+                    self.notify(format!("Buscando «{title}» en YouTube Music…"));
+                }
+                online::find_album(artist, title.clone(), move |r| {
+                    finish(r.map(|id| id.map(|id| View::OnlineList(Target::Album(id)))), format!("el álbum «{title}»"))
+                });
+            }
+            false => {
+                let name = group.title.clone();
+                if asked {
+                    self.notify(format!("Buscando a {name} en YouTube Music…"));
+                }
+                online::find_artist_exact(name.clone(), move |r| finish(r.map(|id| id.map(View::OnlineArtist)), format!("a {name}")));
+            }
+        }
+    }
+
+    /// Switches what is on screen without a new step in the history (the same album or artist,
+    /// shown from the library or from YouTube Music): Back still leads to where you came from.
+    fn replace_view(&mut self, view: View) {
+        if view == self.view {
+            return;
+        }
+        self.remember_scroll();
+        self.view = view;
+        self.shelf_tab = 0;
+        self.render();
+        self.restore_scroll();
+    }
+
+    /// The library page of what is on screen in YouTube Music, if the library has it.
+    fn local_twin(&self) -> Option<View> {
+        if let Some(local) = self.local_twins.get(&self.view) {
+            return Some(local.clone());
+        }
+        match &self.view {
+            View::OnlineArtist(id) => {
+                let name = normalize(&self.artist_pages.get(id)?.name);
+                index::artists(&self.songs).into_iter().find(|g| normalize(&g.title) == name).map(|g| View::Artist(g.key))
+            }
+            _ => None,
+        }
+    }
+
     /// Opens the YouTube Music page of the artist best matching `name`.
     fn open_artist_named(&mut self, name: String) {
         self.notify(format!("Buscando a {name} en YouTube Music…"));
@@ -5961,10 +6116,12 @@ impl App {
             ("save", View::OnlineList(target)) => self.save_online_list(&target),
             ("download-all", View::OnlineList(target)) => self.download_online_list(&target),
             ("follow", _) => self.toggle_follow(),
-            ("artist-online", View::Artist(key)) => {
-                let view = View::Artist(key.clone());
-                if let Some(name) = self.group_list(&view).into_iter().find(|g| g.key == key).map(|g| g.title) {
-                    self.open_artist_named(name);
+            ("artist-online", local @ View::Artist(_)) | ("album-online", local @ View::Album(_)) => {
+                self.find_online_twin(local, true);
+            }
+            ("local", _) => {
+                if let Some(local) = self.local_twin() {
+                    self.replace_view(local);
                 }
             }
             _ => {}
@@ -8262,6 +8419,8 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             yt_artists: Vec::new(),
             yt_playlists: Vec::new(),
             artist_pages: HashMap::new(),
+            online_twins: HashMap::new(),
+            local_twins: HashMap::new(),
             online_lists: HashMap::new(),
             artist_genres: HashMap::new(),
             genre_shelves: HashMap::new(),

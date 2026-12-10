@@ -2668,6 +2668,7 @@ component SettingsView inherits PageScroll {
     callback clear-history();
     in property <float> crossfade;
     in property <bool> prefer-opus;
+    in property <bool> open-online;
     in property <[string]> output-devices: ["Predeterminado del sistema"];
     in property <int> output-device: 0;
     in property <bool> bit-perfect: false;
@@ -3056,6 +3057,11 @@ component SettingsView inherits PageScroll {
                 title: "Reproducción en segundo plano"; info: "Cerrar la ventana no detiene la música. Para volver, haz clic en el icono de Koda junto al reloj de Windows; para salir del todo, usa Salir en su menú.";
                 hint: "Al cerrar la ventana la música sigue y la app queda en la bandeja del sistema.";
                 Switch { checked: root.background; toggled(on) => { root.setting-bool("background", on); } }
+            }
+            SettingRow {
+                title: "Álbumes y artistas en YouTube Music"; info: "Con conexión, «Ir al álbum» e «Ir al artista» abren la página completa de YouTube Music (las canciones que ya tienes suenan desde tu disco). Sin conexión, o con esto apagado, se abre tu biblioteca. Siempre puedes cambiar con los botones «En tu biblioteca» y «En YouTube Music».";
+                hint: "Con conexión, «Ir al álbum» e «Ir al artista» muestran el álbum o artista completo.";
+                Switch { checked: root.open-online; toggled(on) => { root.setting-bool("open-online", on); } }
             }
             SettingRow {
                 title: "Crossfade"; info: "Fundido entre canciones: la que termina baja mientras la siguiente sube. En 0 pasan una tras otra sin silencio (gapless), ideal para álbumes en vivo o mezclas.";
@@ -4097,6 +4103,8 @@ export component AppWindow inherits Window {
     callback home-more(int);
     /// The artist on screen is one the user follows.
     in property <bool> following;
+    /// The YouTube Music page on screen also exists in the library («En tu biblioteca»).
+    in property <bool> has-local;
     callback shelf-tab-changed(int);
     callback activate-shelf(int);
     callback shelf-action(int, string);
@@ -4107,6 +4115,7 @@ export component AppWindow inherits Window {
     in property <string> empty-hint;
     in property <bool> busy;
     in property <bool> prefer-opus: true;
+    in property <bool> open-online: true;
     in property <bool> sortable;
     in property <[string]> sort-options;
     in property <int> sort-index;
@@ -4657,6 +4666,8 @@ export component AppWindow inherits Window {
                             if root.page == "online-list": Button { label: ""; icon: @image-url("icons/plus.svg"); has-icon: true; clicked => { root.online-action("save"); } }
                             if root.page == "online-list": Button { label: ""; icon: @image-url("icons/download-simple.svg"); has-icon: true; clicked => { root.online-action("download-all"); } }
                             if root.page == "artists": Button { label: ""; icon: @image-url("icons/youtube-logo.svg"); has-icon: true; clicked => { root.online-action("artist-online"); } }
+                            if root.page == "albums" && root.detail: Button { label: ""; icon: @image-url("icons/youtube-logo.svg"); has-icon: true; clicked => { root.online-action("album-online"); } }
+                            if (root.page == "online-list" || root.page == "online-artist") && root.has-local: Button { label: ""; icon: @image-url("icons/music-note.svg"); has-icon: true; clicked => { root.online-action("local"); } }
                             if root.page == "artists" || root.page == "online-artist": Button {
                                 label: "";
                                 icon: root.following ? @image-url("icons/heart-fill.svg") : @image-url("icons/heart.svg");
@@ -4692,6 +4703,8 @@ export component AppWindow inherits Window {
                                 if root.page == "online-list": Button { label: root.bar-narrow ? "" : "Guardar lista"; icon: @image-url("icons/plus.svg"); has-icon: true; clicked => { root.online-action("save"); } }
                                 if root.page == "online-list": Button { label: root.bar-narrow ? "" : "Descargar todo"; icon: @image-url("icons/download-simple.svg"); has-icon: true; clicked => { root.online-action("download-all"); } }
                                 if root.page == "artists": Button { label: root.bar-narrow ? "" : "En YouTube Music"; icon: @image-url("icons/youtube-logo.svg"); has-icon: true; clicked => { root.online-action("artist-online"); } }
+                                if root.page == "albums" && root.detail: Button { label: root.bar-narrow ? "" : "En YouTube Music"; icon: @image-url("icons/youtube-logo.svg"); has-icon: true; clicked => { root.online-action("album-online"); } }
+                                if (root.page == "online-list" || root.page == "online-artist") && root.has-local: Button { label: root.bar-narrow ? "" : "En tu biblioteca"; icon: @image-url("icons/music-note.svg"); has-icon: true; clicked => { root.online-action("local"); } }
                                 if root.page == "artists" || root.page == "online-artist": Button {
                                     label: root.bar-narrow ? "" : (root.following ? "Siguiendo" : "Seguir");
                                     icon: root.following ? @image-url("icons/heart-fill.svg") : @image-url("icons/heart.svg");
@@ -4760,6 +4773,7 @@ export component AppWindow inherits Window {
                         island-spectrum: root.set-island-spectrum;
                         crossfade: root.set-crossfade;
                         prefer-opus: root.prefer-opus;
+                        open-online: root.open-online;
                         output-devices: root.output-devices;
                         output-device: root.set-output-device;
                         bit-perfect: root.set-bit-perfect;

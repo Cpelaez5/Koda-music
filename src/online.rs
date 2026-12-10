@@ -311,6 +311,49 @@ mod tests {
     }
 }
 
+/// Title or name reduced to letters and digits ("Dancin (feat. Luvli) [Krono Remix]" and
+/// "Dancin (feat. Luvli) (Krono Remix)" match).
+fn simplify(text: &str) -> String {
+    text.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    let (a, b) = (simplify(a), simplify(b));
+    !a.is_empty() && !b.is_empty() && (a == b || (a.len().min(b.len()) >= 4 && (a.starts_with(&b) || b.starts_with(&a))))
+}
+
+/// The YouTube Music album that is this library album (same title, and the artist among its
+/// artists), if there is one. Unlike `search_album`, a near miss is "no".
+pub fn find_album(artist: String, album: String, done: impl FnOnce(Result<Option<String>, String>) + Send + 'static) {
+    run(
+        async move {
+            let yt = youtube::get()?;
+            let found = yt.client.query().music_search_albums(&format!("{artist} {album}")).await.map_err(|e| e.to_string())?;
+            let artist_ok = |names: &[String]| artist.trim().is_empty() || names.iter().any(|n| same_name(n, &artist));
+            Ok(found
+                .items
+                .items
+                .into_iter()
+                .take(10)
+                .find(|a| same_name(&a.name, &album) && artist_ok(&a.artists.iter().map(|x| x.name.clone()).collect::<Vec<_>>()))
+                .map(|a| a.id))
+        },
+        done,
+    );
+}
+
+/// The YouTube Music artist with exactly this name (not just the first result), if any.
+pub fn find_artist_exact(name: String, done: impl FnOnce(Result<Option<String>, String>) + Send + 'static) {
+    run(
+        async move {
+            let yt = youtube::get()?;
+            let found = yt.client.query().music_search_artists(&name).await.map_err(|e| e.to_string())?;
+            Ok(found.items.items.into_iter().take(5).find(|a| same_name(&a.name, &name)).map(|a| a.id))
+        },
+        done,
+    );
+}
+
 /// The album a spoken request names ("Sacred Hearts Club Foster The People"), if YouTube Music
 /// has one.
 pub fn search_album(query: String, done: impl FnOnce(Result<Option<Card>, String>) + Send + 'static) {
