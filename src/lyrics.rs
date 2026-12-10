@@ -4,8 +4,13 @@
 //!   3. the disk cache of earlier lookups;
 //!   4. LRCLIB (lrclib.net, free and open): the exact match by title, artist, album and duration,
 //!      then a search that keeps the closest duration (within 2 s, the gap at which a different
-//!      master's words start landing a line off).
+//!      master's words start landing a line off). Synced lyrics win over plain ones from any of
+//!      these results.
 //! A lookup runs on a worker thread and hands the result back through a callback.
+//!
+//! Only answers are cached: lyrics found, or LRCLIB saying it has none (retried after
+//! `MISS_DAYS`, as its catalogue grows). A lookup that failed because the phone was offline or
+//! the server did not answer is not remembered, so the next play tries again.
 
 use std::path::{Path, PathBuf};
 
@@ -135,18 +140,43 @@ fn find(query: &Query) -> Option<Lyrics> {
     }
 }
 
-/// The disk cache, then LRCLIB (and the answer cached, misses included).
+/// How long "LRCLIB has no lyrics for this song" is trusted before asking again.
+const MISS_DAYS: u64 = 7;
+
+/// What the disk cache holds for a song.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Cached {
+    Found(Lyrics),
+    /// LRCLIB had nothing (Unix seconds of that answer).
+    Missing { missing_since: u64 },
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The disk cache, then LRCLIB. Only real answers are cached (see the module notes).
 fn online(query: &Query) -> Option<Lyrics> {
     let cache = cache_file(&query.key);
-    if let Some(cached) = std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice::<Option<Lyrics>>(&b).ok()) {
-        return cached;
+    // Older Koda versions stored `null` for any miss, network failures included: those are
+    // simply looked up again.
+    match std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice::<Cached>(&b).ok()) {
+        Some(Cached::Found(lyrics)) => return Some(lyrics),
+        Some(Cached::Missing { missing_since }) if now_secs().saturating_sub(missing_since) < MISS_DAYS * 86_400 => return None,
+        _ => {}
     }
-    let found = lrclib(query);
-    // Misses are remembered too (a song without lyrics is not looked up on every play).
+    let Ok(found) = lrclib(query) else {
+        return None; // offline or no answer: try again next time
+    };
+    let entry = match &found {
+        Some(lyrics) => Cached::Found(lyrics.clone()),
+        None => Cached::Missing { missing_since: now_secs() },
+    };
     if let Some(dir) = cache.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(json) = serde_json::to_vec(&found) {
+    if let Ok(json) = serde_json::to_vec(&entry) {
         let _ = std::fs::write(&cache, json);
     }
     found
@@ -182,18 +212,31 @@ struct Record {
 
 const AGENT: &str = "Koda (reproductor de musica de escritorio)";
 
-fn lrclib(query: &Query) -> Option<Lyrics> {
+/// The network failed or LRCLIB did not answer: nothing is known about this song yet.
+struct Unreachable;
+
+/// `Ok(None)` means LRCLIB answered and has no lyrics for the song.
+fn lrclib(query: &Query) -> Result<Option<Lyrics>, Unreachable> {
     let title = clean(&query.title);
     let artist = query.artist.split([',', '&']).next().unwrap_or(&query.artist).trim().to_string();
     if title.is_empty() || artist.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let get = |url: &str, params: &[(&str, String)]| -> Option<String> {
-        let mut request = ureq::get(url).header("User-Agent", AGENT);
+    let agent: ureq::Agent = ureq::config::Config::builder()
+        .timeout_global(Some(std::time::Duration::from_secs(12)))
+        .build()
+        .into();
+    // `Ok(None)` for "not found" (404), `Err` when there was no proper answer.
+    let get = |url: &str, params: &[(&str, String)]| -> Result<Option<String>, Unreachable> {
+        let mut request = agent.get(url).header("User-Agent", AGENT);
         for (k, v) in params {
             request = request.query(*k, v);
         }
-        request.call().ok()?.body_mut().read_to_string().ok()
+        match request.call() {
+            Ok(mut response) => response.body_mut().read_to_string().map(Some).map_err(|_| Unreachable),
+            Err(ureq::Error::StatusCode(404)) => Ok(None),
+            Err(_) => Err(Unreachable),
+        }
     };
     let to_lyrics = |record: Record| -> Option<Lyrics> {
         let (text, synced) = match (record.synced.filter(|s| !s.trim().is_empty()), record.plain.filter(|s| !s.trim().is_empty())) {
@@ -206,7 +249,8 @@ fn lrclib(query: &Query) -> Option<Lyrics> {
         lyrics.source = "LRCLIB".into();
         (!lyrics.lines.is_empty()).then_some(lyrics)
     };
-    // The exact match.
+    // The exact match. Plain-only is kept as a fallback: another entry may be synced.
+    let mut plain = None;
     if query.duration > 0.0 {
         let params = [
             ("track_name", title.clone()),
@@ -214,13 +258,19 @@ fn lrclib(query: &Query) -> Option<Lyrics> {
             ("album_name", query.album.clone()),
             ("duration", format!("{}", query.duration.round() as i64)),
         ];
-        if let Some(found) = get("https://lrclib.net/api/get", &params).and_then(|b| serde_json::from_str::<Record>(&b).ok()).and_then(to_lyrics) {
-            return Some(found);
+        let exact = get("https://lrclib.net/api/get", &params)?;
+        match exact.and_then(|b| serde_json::from_str::<Record>(&b).ok()).and_then(to_lyrics) {
+            Some(found) if found.synced => return Ok(Some(found)),
+            found => plain = found,
         }
     }
     // A search: synced first, closest duration, within 2 s when the duration is known.
-    let body = get("https://lrclib.net/api/search", &[("track_name", title), ("artist_name", artist)])?;
-    let mut records: Vec<Record> = serde_json::from_str(&body).ok()?;
+    let Some(body) = get("https://lrclib.net/api/search", &[("track_name", title), ("artist_name", artist)])? else {
+        return Ok(plain);
+    };
+    let Ok(mut records) = serde_json::from_str::<Vec<Record>>(&body) else {
+        return Ok(plain);
+    };
     let delta = |r: &Record| match (r.duration, query.duration > 0.0) {
         (Some(d), true) => (d - query.duration).abs(),
         _ => 0.0,
@@ -230,7 +280,11 @@ fn lrclib(query: &Query) -> Option<Lyrics> {
         let synced = |r: &Record| r.synced.as_ref().is_some_and(|s| !s.trim().is_empty());
         synced(b).cmp(&synced(a)).then(delta(a).total_cmp(&delta(b)))
     });
-    records.into_iter().find_map(to_lyrics)
+    let best = records.into_iter().find_map(to_lyrics);
+    Ok(match best {
+        Some(found) if found.synced || plain.is_none() => Some(found),
+        _ => plain,
+    })
 }
 
 /// The title without "(feat. …)", "[Remastered]", " - Live" and the like.
@@ -271,6 +325,26 @@ mod tests {
         assert!(!lyrics.synced);
         assert_eq!(lyrics.lines.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["First line", "", "Second verse"]);
         assert_eq!(lyrics.line_at(10.0), None);
+    }
+
+    #[test]
+    #[ignore = "network"]
+    fn lrclib_finds_wasted_eyes() {
+        let q = Query { title: "Wasted Eyes".into(), artist: "Amaarae".into(), album: "Fountain Baby".into(), duration: 148.611, file: None, key: "t".into() };
+        let found = lrclib(&q).ok().flatten();
+        println!("{:?}", found.as_ref().map(|l| (l.synced, l.lines.len())));
+        assert!(found.is_some_and(|l| l.synced));
+    }
+
+    #[test]
+    fn cache_entries_round_trip_and_old_misses_are_retried() {
+        let found = Cached::Found(parse("[00:01.00]Hi"));
+        let json = serde_json::to_vec(&found).unwrap();
+        assert!(matches!(serde_json::from_slice::<Cached>(&json), Ok(Cached::Found(l)) if l.synced));
+        let miss = serde_json::to_vec(&Cached::Missing { missing_since: 5 }).unwrap();
+        assert!(matches!(serde_json::from_slice::<Cached>(&miss), Ok(Cached::Missing { missing_since: 5 })));
+        // What Koda 0.2 wrote for every miss, network failures included.
+        assert!(serde_json::from_slice::<Cached>(b"null").is_err());
     }
 
     #[test]

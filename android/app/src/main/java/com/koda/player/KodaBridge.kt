@@ -36,6 +36,12 @@ object KodaBridge {
     @Volatile
     private var nativeLoaded: Boolean = false
 
+    @Volatile
+    private var remoteControlActive: Boolean = false
+
+    @JvmStatic
+    fun isRemoteControlActive(): Boolean = remoteControlActive
+
     private fun ensureNativeLoaded() {
         if (!nativeLoaded) {
             runCatching {
@@ -68,7 +74,9 @@ object KodaBridge {
         val rootInsets = activity.window?.decorView?.let { ViewCompat.getRootWindowInsets(it) }
         if (rootInsets != null) {
             val bars = rootInsets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
             )
             insetTop = bars.top / density
             insetBottom = bars.bottom / density
@@ -107,9 +115,9 @@ object KodaBridge {
         val filesDir = ctx.filesDir?.absolutePath ?: ""
         val cacheDir = ctx.cacheDir?.absolutePath ?: ""
         val insets = String.format(Locale.US, "%.2f,%.2f,%.2f,%.2f", insetTop, insetBottom, insetLeft, insetRight)
-        // An audio session of Koda's own: Rust puts every player in it and the visualizer
-        // listens to it (KodaVisualizer).
-        val session = KodaVisualizer.newSession(ctx)
+        // Koda DeepSound outputs directly via native AAudio Float32 (`AAUDIO_SESSION_ID_NONE`) and
+        // computes FFT internally in Rust without Android Visualizer or OEM AudioEffect sessions.
+        val session = 0
         return "$filesDir\n$cacheDir\n$ptr\n$insets\n$session"
     }
 
@@ -172,6 +180,13 @@ object KodaBridge {
     ) {
         val ctx = appContext ?: return
         KodaPlaybackService.update(ctx, title, artist, album, durationMs, positionMs, playing, art)
+    }
+
+    @JvmStatic
+    fun setRemoteVolumeState(active: Boolean, volumePct: Int) {
+        remoteControlActive = active
+        val ctx = appContext ?: return
+        KodaPlaybackService.updateRemoteVolume(ctx, active, volumePct)
     }
 
     @JvmStatic
@@ -425,6 +440,26 @@ object KodaBridge {
         runCatching { nativeOnLibraryPermissionGranted() }
     }
 
+    fun safeOnRemoteVolumeStep(deltaPct: Int) {
+        ensureNativeLoaded()
+        runCatching { nativeOnRemoteVolumeStep(deltaPct) }
+    }
+
+    fun safeOnRemoteVolumeSet(volumePct: Int) {
+        ensureNativeLoaded()
+        runCatching { nativeOnRemoteVolumeSet(volumePct) }
+    }
+
+    fun safeOnTrimMemory(level: Int) {
+        ensureNativeLoaded()
+        runCatching { nativeOnTrimMemory(level) }
+    }
+
+    fun safeOnResume() {
+        ensureNativeLoaded()
+        runCatching { nativeOnResume() }
+    }
+
     @JvmStatic
     external fun nativeSetInsets(top: Float, bottom: Float, left: Float, right: Float)
 
@@ -442,4 +477,16 @@ object KodaBridge {
 
     @JvmStatic
     external fun nativeOnVisualizerPermission()
+
+    @JvmStatic
+    external fun nativeOnRemoteVolumeStep(deltaPct: Int)
+
+    @JvmStatic
+    external fun nativeOnRemoteVolumeSet(volumePct: Int)
+
+    @JvmStatic
+    external fun nativeOnTrimMemory(level: Int)
+
+    @JvmStatic
+    external fun nativeOnResume()
 }

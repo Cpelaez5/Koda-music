@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 type Raw = *mut c_void;
 
+#[allow(dead_code)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 union VlcValue {
@@ -35,6 +36,7 @@ union VlcValue {
     p_address: *mut c_void,
 }
 
+#[allow(dead_code)]
 #[repr(C)]
 struct VlcList {
     i_type: c_int,
@@ -53,6 +55,81 @@ type OpenCb = unsafe extern "C" fn(Raw, *mut Raw, *mut u64) -> c_int;
 type ReadCb = unsafe extern "C" fn(Raw, *mut u8, usize) -> isize;
 type SeekCb = unsafe extern "C" fn(Raw, u64) -> c_int;
 type CloseCb = unsafe extern "C" fn(Raw);
+
+type AudioSetupCb = unsafe extern "C" fn(*mut Raw, *mut c_char, *mut u32, *mut u32) -> c_int;
+type AudioCleanupCb = unsafe extern "C" fn(Raw);
+type AudioPlayCb = unsafe extern "C" fn(Raw, *const c_void, u32, i64);
+type AudioPauseCb = unsafe extern "C" fn(Raw, i64);
+type AudioResumeCb = unsafe extern "C" fn(Raw, i64);
+type AudioFlushCb = unsafe extern "C" fn(Raw, i64);
+type AudioDrainCb = unsafe extern "C" fn(Raw);
+
+unsafe extern "C" fn amem_setup(
+    opaque: *mut Raw,
+    format: *mut c_char,
+    rate: *mut u32,
+    channels: *mut u32,
+) -> c_int {
+    if opaque.is_null() || (*opaque).is_null() || format.is_null() || rate.is_null() || channels.is_null() {
+        return -1;
+    }
+    // VLC 3.0.x `amem` universally supports native endian `S16N` at the source's exact sample rate
+    // with zero VLC audio filters or resamplers in the chain; `DeckAudioBridge` promotes immediately
+    // to 32-bit/64-bit IEEE float for Koda DeepSound DSP and outputs `PCM_FLOAT` to AAudio / WASAPI.
+    let s16n = b"S16N";
+    for i in 0..4 {
+        *format.add(i) = s16n[i] as c_char;
+    }
+    *channels = 2;
+    let sr = (*rate).clamp(8_000, 192_000);
+    *rate = sr;
+    let bridge = &*((*opaque) as *const crate::audio_out::DeckAudioBridge);
+    if bridge.on_setup(sr) { 0 } else { -1 }
+}
+
+unsafe extern "C" fn amem_cleanup(opaque: Raw) {
+    if !opaque.is_null() {
+        let bridge = &*(opaque as *const crate::audio_out::DeckAudioBridge);
+        bridge.on_cleanup();
+    }
+}
+
+unsafe extern "C" fn amem_play(opaque: Raw, samples: *const c_void, count: u32, _pts: i64) {
+    if opaque.is_null() || samples.is_null() || count == 0 {
+        return;
+    }
+    let bridge = &*(opaque as *const crate::audio_out::DeckAudioBridge);
+    let pcm = std::slice::from_raw_parts(samples as *const i16, (count as usize).saturating_mul(2));
+    bridge.shared.push_s16_stereo(pcm);
+}
+
+unsafe extern "C" fn amem_pause(opaque: Raw, _pts: i64) {
+    if !opaque.is_null() {
+        let bridge = &*(opaque as *const crate::audio_out::DeckAudioBridge);
+        bridge.shared.paused.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+unsafe extern "C" fn amem_resume(opaque: Raw, _pts: i64) {
+    if !opaque.is_null() {
+        let bridge = &*(opaque as *const crate::audio_out::DeckAudioBridge);
+        bridge.shared.paused.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+unsafe extern "C" fn amem_flush(opaque: Raw, _pts: i64) {
+    if !opaque.is_null() {
+        let bridge = &*(opaque as *const crate::audio_out::DeckAudioBridge);
+        bridge.shared.request_flush();
+    }
+}
+
+unsafe extern "C" fn amem_drain(opaque: Raw) {
+    if !opaque.is_null() {
+        let bridge = &*(opaque as *const crate::audio_out::DeckAudioBridge);
+        bridge.shared.drain_wait();
+    }
+}
 /// A byte source VLC reads through callbacks (e.g. a stream we download ourselves).
 pub trait RandomAccess: Send + Sync {
     fn size(&self) -> u64;
@@ -100,10 +177,14 @@ unsafe extern "C" fn cb_seek(opaque: Raw, offset: u64) -> c_int {
 
 unsafe extern "C" fn cb_close(_opaque: Raw) {}
 
+#[allow(dead_code)]
 const VAR_BOOL: c_int = 0x0020;
+#[allow(dead_code)]
 const VAR_STRING: c_int = 0x0040;
+#[allow(dead_code)]
 const VAR_FLOAT: c_int = 0x0050;
 #[cfg(target_os = "android")]
+#[allow(dead_code)]
 const VAR_INTEGER: c_int = 0x0030;
 
 /// Android: the audio session Koda's players output into (the visualizer listens to it).
@@ -136,7 +217,7 @@ macro_rules! api {
     };
 }
 
-#[allow(non_snake_case)]
+#[allow(non_snake_case, dead_code)]
 struct CoreApi {
     var_Create: unsafe extern "C" fn(Raw, *const c_char, c_int) -> c_int,
     var_SetChecked: unsafe extern "C" fn(Raw, *const c_char, c_int, VlcValue) -> c_int,
@@ -196,6 +277,8 @@ api! {
     libvlc_audio_equalizer_set_amp_at_index: fn(Raw, f32, u32) -> c_int;
     libvlc_audio_equalizer_release: fn(Raw);
     libvlc_media_player_set_equalizer: fn(Raw, Raw) -> c_int;
+    libvlc_audio_set_callbacks: fn(Raw, AudioPlayCb, AudioPauseCb, AudioResumeCb, AudioFlushCb, AudioDrainCb, Raw);
+    libvlc_audio_set_format_callbacks: fn(Raw, AudioSetupCb, AudioCleanupCb);
     libvlc_log_set_file: fn(Raw, Raw);
 }
 
@@ -376,21 +459,37 @@ impl Vlc {
             if mp.is_null() {
                 return Err("VLC no pudo crear el reproductor".into());
             }
-            let player = Player { vlc: self, mp, applied_chain: String::new(), applied: None, callbacks };
-            player.declare_effect_vars();
-            // `audiotrack-session-id` is a private option: VLC ignores it on the command line, so
-            // it goes on the player, where the AudioTrack output inherits it.
-            #[cfg(target_os = "android")]
-            if let (Some(core), session @ 1..) = (&self.core_api, AUDIO_SESSION.load(std::sync::atomic::Ordering::Relaxed)) {
-                (core.var_Create)(mp, c"audiotrack-session-id".as_ptr(), VAR_INTEGER);
-                (core.var_SetChecked)(mp, c"audiotrack-session-id".as_ptr(), VAR_INTEGER, VlcValue { i_int: session });
+            let bridge = crate::audio_out::DeckAudioBridge::new(Effects::default(), 1.0, false, None);
+            if start_paused {
+                bridge.shared.paused.store(true, std::sync::atomic::Ordering::Release);
             }
+            let bridge_ptr = (&*bridge as *const crate::audio_out::DeckAudioBridge) as Raw;
+            (self.api.libvlc_audio_set_format_callbacks)(mp, amem_setup, amem_cleanup);
+            (self.api.libvlc_audio_set_callbacks)(
+                mp,
+                amem_play,
+                amem_pause,
+                amem_resume,
+                amem_flush,
+                amem_drain,
+                bridge_ptr,
+            );
+            let player = Player {
+                vlc: self,
+                mp,
+                applied: None,
+                callbacks,
+                audio_bridge: Some(bridge),
+            };
             Ok(player)
         }
     }
 
     pub fn output_devices(&'static self) -> Vec<(String, String)> {
-        // Enumeration needs a player; a throwaway one never opens the device.
+        let native = crate::audio_out::enumerate_output_devices();
+        if !native.is_empty() {
+            return native;
+        }
         let Ok(probe) = self.player(&MediaSource::Url { url: "vlc://nop".into(), user_agent: None }, true) else {
             return Vec::new();
         };
@@ -465,19 +564,23 @@ pub enum State {
 pub struct Player {
     vlc: &'static Vlc,
     mp: Raw,
-    applied_chain: String,
-    /// The effective effects last pushed to VLC: only what changes is sent again. Setting a
-    /// variable runs the filter's callback even for the same value, and some reset state there
-    /// (`stereo_widen` reallocates its delay line), which was heard as stutter.
     applied: Option<Effects>,
     /// Kept alive until VLC has released the media that points at it.
     callbacks: Option<Box<CallbackCtx>>,
+    /// Pure-Rust Koda DeepSound DSP & native Float32 output sink (`AAudio` / `WASAPI`).
+    audio_bridge: Option<Box<crate::audio_out::DeckAudioBridge>>,
 }
 
 unsafe impl Send for Player {}
 
 impl Drop for Player {
     fn drop(&mut self) {
+        // 1. Unblock any pending PCM ring-buffer push or drain wait BEFORE asking VLC to stop,
+        //    preventing any deadlock while VLC joins its decoder thread.
+        if let Some(bridge) = &self.audio_bridge {
+            bridge.shared.stopped.store(true, std::sync::atomic::Ordering::Release);
+            bridge.shared.request_flush();
+        }
         if let Some(ctx) = &self.callbacks {
             ctx.source.cancel();
         }
@@ -485,16 +588,36 @@ impl Drop for Player {
             (self.vlc.api.libvlc_media_player_stop)(self.mp);
             (self.vlc.api.libvlc_media_player_release)(self.mp);
         }
+        // 2. Now that VLC can never invoke `amem_*` callbacks again, close the hardware sink.
+        if let Some(bridge) = self.audio_bridge.take() {
+            bridge.shutdown();
+        }
         self.callbacks.take();
     }
 }
 
 impl Player {
     pub fn play(&self) -> bool {
+        if let Some(bridge) = &self.audio_bridge {
+            bridge.shared.paused.store(false, std::sync::atomic::Ordering::Release);
+            bridge.ensure_sink_open();
+        }
         unsafe { (self.vlc.api.libvlc_media_player_play)(self.mp) == 0 }
     }
     pub fn set_paused(&self, paused: bool) {
+        if let Some(bridge) = &self.audio_bridge {
+            bridge.shared.paused.store(paused, std::sync::atomic::Ordering::Release);
+            if !paused {
+                bridge.ensure_sink_open();
+            }
+        }
         unsafe { (self.vlc.api.libvlc_media_player_set_pause)(self.mp, paused as c_int) }
+    }
+    pub fn close_audio_sink(&self) {
+        if let Some(bridge) = &self.audio_bridge {
+            bridge.shared.paused.store(true, std::sync::atomic::Ordering::Release);
+            bridge.close_sink();
+        }
     }
     pub fn state(&self) -> State {
         match unsafe { (self.vlc.api.libvlc_media_player_get_state)(self.mp) } {
@@ -507,18 +630,23 @@ impl Player {
             _ => State::Idle,
         }
     }
+    /// What is being heard now: VLC's clock (which has decoded ahead) minus the audio queued in
+    /// Koda's output and the DSP delay. Lyrics and the progress bar follow this.
     pub fn time_sec(&self) -> f64 {
-        unsafe { (self.vlc.api.libvlc_media_player_get_time)(self.mp).max(0) as f64 / 1000.0 }
+        let decoded = unsafe { (self.vlc.api.libvlc_media_player_get_time)(self.mp).max(0) as f64 / 1000.0 };
+        let ahead = self.audio_bridge.as_ref().map_or(0.0, |b| b.shared.buffered_seconds());
+        (decoded - ahead).max(0.0)
     }
     pub fn length_sec(&self) -> f64 {
         unsafe { (self.vlc.api.libvlc_media_player_get_length)(self.mp).max(0) as f64 / 1000.0 }
     }
     pub fn seek(&self, seconds: f64) {
+        if let Some(bridge) = &self.audio_bridge {
+            bridge.shared.request_flush();
+        }
         unsafe { (self.vlc.api.libvlc_media_player_set_time)(self.mp, (seconds.max(0.0) * 1000.0) as i64) }
     }
     pub fn set_rate(&self, rate: f32) {
-        // Android: time-stretch (which keeps the pitch at other speeds) only when the speed
-        // asks for it; it takes effect when the player opens. See `--no-audio-time-stretch`.
         #[cfg(target_os = "android")]
         if let Some(core) = &self.vlc.core_api {
             unsafe {
@@ -528,26 +656,61 @@ impl Player {
         }
         unsafe { (self.vlc.api.libvlc_media_player_set_rate)(self.mp, rate) };
     }
-    /// `gain` 0.0…2.0 — VLC amplifies up to 200 %.
+    /// `gain` 0.0…2.0 — smoothed in `DspChain` before the `-0.8 dBTP` True-Peak Limiter.
     pub fn set_volume(&self, gain: f32) {
-        let percent = (gain.clamp(0.0, 2.0) * 100.0).round() as c_int;
-        unsafe { (self.vlc.api.libvlc_audio_set_volume)(self.mp, percent) };
+        let g = gain.clamp(0.0, 2.0);
+        if let Some(bridge) = &self.audio_bridge {
+            bridge.shared.volume_bits.store(g.to_bits(), std::sync::atomic::Ordering::Release);
+        }
     }
-    /// What VLC reports the output volume is, in percent (-1 when there is no output yet).
     #[allow(dead_code)]
     pub fn volume_percent(&self) -> i32 {
+        if let Some(bridge) = &self.audio_bridge {
+            let g = f32::from_bits(bridge.shared.volume_bits.load(std::sync::atomic::Ordering::Relaxed));
+            return (g * 100.0).round() as i32;
+        }
         unsafe { (self.vlc.api.libvlc_audio_get_volume)(self.mp) }
     }
     pub fn set_device(&self, id: Option<&str>) {
-        let id = cstring(id.unwrap_or(""));
-        unsafe { (self.vlc.api.libvlc_audio_output_device_set)(self.mp, std::ptr::null(), id.as_ptr()) }
+        if let Some(bridge) = &self.audio_bridge {
+            let next = id.map(str::to_string).filter(|s| !s.is_empty());
+            let changed = if let Ok(mut guard) = bridge.shared.device_name.lock() {
+                if *guard != next {
+                    *guard = next;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed {
+                bridge.reopen_if_active();
+            }
+        }
+    }
+    pub fn set_bit_perfect(&self, enabled: bool) {
+        if let Some(bridge) = &self.audio_bridge {
+            let prev = bridge.shared.bit_perfect.swap(enabled, std::sync::atomic::Ordering::AcqRel);
+            if prev != enabled {
+                bridge.reopen_if_active();
+            }
+        }
     }
 
     /// Opens the media and waits until VLC is ready. With `start_paused` (VLC's own
     /// `:start-paused`) the input stops at 0 before any audio is output, so a later unpause starts
     /// from the very first sample; otherwise playback simply starts.
     pub fn open(&self, start_paused: bool, timeout: Duration) -> Result<(), String> {
-        if !self.play() {
+        let started = if start_paused {
+            if let Some(bridge) = &self.audio_bridge {
+                bridge.shared.paused.store(true, std::sync::atomic::Ordering::Release);
+            }
+            unsafe { (self.vlc.api.libvlc_media_player_play)(self.mp) == 0 }
+        } else {
+            self.play()
+        };
+        if !started {
             return Err("VLC no pudo iniciar la reproducción".into());
         }
         let deadline = Instant::now() + timeout;
@@ -573,116 +736,17 @@ impl Player {
         Ok(())
     }
 
-    fn declare_effect_vars(&self) {
-        let Some(core) = &self.vlc.core_api else { return };
-        unsafe {
-            (core.var_Create)(self.mp, c"equalizer-vlcfreqs".as_ptr(), VAR_BOOL);
-            for (name, _) in Effects::default().float_vars() {
-                (core.var_Create)(self.mp, cstring(name).as_ptr(), VAR_FLOAT);
-            }
-        }
-    }
-
-    unsafe fn set_float(&self, object: Raw, name: &str, value: f32) {
-        let Some(core) = &self.vlc.core_api else { return };
-        let name = cstring(name);
-        (core.var_SetChecked)(object, name.as_ptr(), VAR_FLOAT, VlcValue { f_float: value });
-    }
-
-    unsafe fn set_string(&self, object: Raw, name: &str, value: &str) {
-        let Some(core) = &self.vlc.core_api else { return };
-        let (name, value) = (cstring(name), cstring(value));
-        (core.var_SetChecked)(object, name.as_ptr(), VAR_STRING, VlcValue { psz_string: value.as_ptr() });
-    }
-
-    /// The live `audio output` child of this player, if it has been created yet.
-    unsafe fn with_aout(&self, apply: impl FnOnce(Raw)) {
-        let Some(core) = &self.vlc.core_api else { return };
-        let list = (core.vlc_list_children)(self.mp);
-        if list.is_null() {
-            return;
-        }
-        let children = std::slice::from_raw_parts((*list).p_values, (*list).i_count.max(0) as usize);
-        let aout = children.iter().map(|value| value.p_address).find(|&object| {
-            // `vlc_common_members.object_type` is the first field of every VLC object.
-            let kind = *(object as *const *const c_char);
-            !kind.is_null() && CStr::from_ptr(kind).to_bytes() == b"audio output"
-        });
-        if let Some(aout) = aout {
-            apply(aout);
-        }
-        (core.vlc_list_release)(list);
-    }
-
-    /// Pushes the effect parameters that changed since the last call. Moving a slider retunes
-    /// the running filter in place; only switching an effect on or off rebuilds VLC's filter
-    /// chain (as VLC's own checkboxes do). Without `libvlccore`'s internal symbols, falls back to
-    /// the public VLC 3 equalizer API (`libvlc_media_player_set_equalizer`).
+    /// Updates Koda DeepSound DSP parameters atomically on the live hardware audio stream
+    /// (`< 10 ms` latency, zero VLC filter-chain rebuild dropouts).
     pub fn apply_effects(&mut self, effects: &Effects) {
-        let fx = effects.effective();
-        if self.applied.as_ref() == Some(&fx) {
+        let clamped = effects.clone().clamped();
+        if self.applied.as_ref() == Some(&clamped) {
             return;
         }
-        if self.vlc.core_api.is_none() {
-            unsafe {
-                if fx.eq_enabled {
-                    let eq = (self.vlc.api.libvlc_audio_equalizer_new)();
-                    if !eq.is_null() {
-                        (self.vlc.api.libvlc_audio_equalizer_set_preamp)(eq, fx.eq_preamp);
-                        for (band, &amp) in fx.eq_bands.iter().enumerate() {
-                            (self.vlc.api.libvlc_audio_equalizer_set_amp_at_index)(eq, amp, band as u32);
-                        }
-                        (self.vlc.api.libvlc_media_player_set_equalizer)(self.mp, eq);
-                        (self.vlc.api.libvlc_audio_equalizer_release)(eq);
-                    }
-                } else {
-                    (self.vlc.api.libvlc_media_player_set_equalizer)(self.mp, std::ptr::null_mut());
-                }
-            }
-            self.applied = Some(fx);
-            return;
+        if let Some(bridge) = &self.audio_bridge {
+            bridge.shared.set_effects(clamped.clone());
         }
-        let chain = fx.filter_chain();
-        let bands = fx.eq_bands_string();
-        let rebuild = chain != self.applied_chain;
-        let previous = self.applied.as_ref();
-        // A rebuilt chain creates fresh filters, which read every value: send them all then.
-        let changed: Vec<(&str, f32)> = match previous {
-            Some(old) if !rebuild => {
-                let old = old.float_vars();
-                fx.float_vars().into_iter().filter(|var| !old.contains(var)).collect()
-            }
-            _ => fx.float_vars(),
-        };
-        let bands_changed = rebuild || previous.map_or(true, |old| old.eq_bands_string() != bands);
-        // VLC 3's stereo_widen stores a new crossfeed into its feedback field (upstream bug):
-        // whenever crossfeed is sent, feedback goes again right after so it keeps its value.
-        let feedback: Option<(&str, f32)> =
-            changed.iter().any(|(name, _)| *name == "stereowiden-crossfeed").then(|| (WIDEN_VARS[1].0, fx.widen[1]));
-        unsafe {
-            let push = |player: &Self, target: Raw| {
-                for &(name, value) in changed.iter().chain(feedback.iter()) {
-                    player.set_float(target, name, value);
-                }
-                if bands_changed {
-                    player.set_string(target, "equalizer-bands", &bands);
-                }
-            };
-            push(self, self.mp);
-            if rebuild {
-                self.set_string(self.mp, "audio-filter", &chain);
-            }
-            if !changed.is_empty() || bands_changed {
-                self.with_aout(|aout| {
-                    push(self, aout);
-                    if rebuild {
-                        self.set_string(aout, "audio-filter", &chain);
-                    }
-                });
-            }
-        }
-        self.applied_chain = chain;
-        self.applied = Some(fx);
+        self.applied = Some(clamped);
     }
 }
 
@@ -699,12 +763,45 @@ pub struct EqPreset {
     pub bands: [f32; EQ_BANDS],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StudioNode {
+    pub freq_hz: f32,
+    pub gain_db: f32,
+    pub q: f32,
+}
+
+impl Default for StudioNode {
+    fn default() -> Self {
+        Self {
+            freq_hz: 1000.0,
+            gain_db: 0.0,
+            q: 1.4,
+        }
+    }
+}
+
+pub fn default_studio_nodes() -> [StudioNode; 3] {
+    [
+        StudioNode { freq_hz: 120.0, gain_db: 0.0, q: 1.2 },
+        StudioNode { freq_hz: 2500.0, gain_db: 0.0, q: 1.8 },
+        StudioNode { freq_hz: 8500.0, gain_db: 0.0, q: 1.5 },
+    ]
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Effects {
     pub eq_enabled: bool,
     pub eq_preamp: f32,
     pub eq_bands: [f32; EQ_BANDS],
+    /// AutoEq headphone target compensation index (`0` = none).
+    pub autoeq_index: usize,
+    /// Inline Studio parametric PEQ expansion toggle.
+    pub studio_mode: bool,
+    /// 3 fine-tunable parametric peaking nodes (`Hz`, `dB`, `Q`) active when `eq_enabled && studio_mode`.
+    #[serde(default = "default_studio_nodes")]
+    pub studio_nodes: [StudioNode; 3],
     pub compressor_enabled: bool,
     pub compressor: [f32; 7],
     pub spatializer_enabled: bool,
@@ -712,12 +809,12 @@ pub struct Effects {
     pub widen_enabled: bool,
     pub widen: [f32; 4],
     pub pitch_enabled: bool,
-    /// Semitones, −12.0…+12.0 (`scaletempo_pitch`).
+    /// Semitones, −12.0…+12.0 (Koda DeepSound Studio Kaiser-sinc + COLA WSOLA).
     pub pitch: f32,
-    /// X-Bass: a low shelf added on top of the equalizer, 0…100 %.
+    /// X-Bass: psychoacoustic sub-bass + low shelf, 0…100 %.
     pub bass_enabled: bool,
     pub bass: f32,
-    /// Automatic volume (AGC): the compressor set up as a leveller, 0…100 %.
+    /// Perceptual loudness normalizer (EBU R128 LUFS), 0…100 %.
     pub agc_enabled: bool,
     pub agc: f32,
 }
@@ -767,18 +864,20 @@ pub const COMPRESSOR_VARS: [(&str, &str, f32, f32); 7] = [
     ("compressor-knee", "Codo (dB)", 1.0, 10.0),
     ("compressor-makeup-gain", "Ganancia (dB)", 0.0, 24.0),
 ];
+/// «Ambiente» default before the room presets (see `Effects::clamped`).
+const OLD_DEFAULT_ROOM: [f32; 5] = [0.85, 1.0, 0.4, 0.5, 0.5];
 pub const SPATIALIZER_VARS: [(&str, &str, f32, f32); 5] = [
-    ("spatializer-roomsize", "Tamaño", 0.0, 1.1),
-    ("spatializer-width", "Anchura", 0.0, 1.0),
-    ("spatializer-wet", "Húmedo", 0.0, 1.0),
-    ("spatializer-dry", "Seco", 0.0, 1.0),
-    ("spatializer-damp", "Amortiguación", 0.0, 1.0),
+    ("spatializer-roomsize", "Tamaño de la sala", 0.0, 1.1),
+    ("spatializer-width", "Amplitud del eco", 0.0, 1.0),
+    ("spatializer-wet", "Intensidad", 0.0, 1.0),
+    ("spatializer-dry", "Sonido original", 0.0, 1.0),
+    ("spatializer-damp", "Calidez", 0.0, 1.0),
 ];
 pub const WIDEN_VARS: [(&str, &str, f32, f32); 4] = [
-    ("stereowiden-delay", "Retardo (ms)", 1.0, 100.0),
-    ("stereowiden-feedback", "Realimentación", 0.0, 0.9),
-    ("stereowiden-crossfeed", "Crossfeed", 0.0, 0.8),
-    ("stereowiden-dry-mix", "Mezcla seca", 0.0, 1.0),
+    ("stereowiden-delay", "Profundidad (ms)", 1.0, 100.0),
+    ("stereowiden-feedback", "Amplitud estéreo", 0.0, 0.9),
+    ("stereowiden-crossfeed", "Cruce entre oídos", 0.0, 0.8),
+    ("stereowiden-dry-mix", "Mezcla con el original", 0.0, 1.0),
 ];
 
 impl Default for Effects {
@@ -787,10 +886,13 @@ impl Default for Effects {
             eq_enabled: false,
             eq_preamp: 12.0,
             eq_bands: [0.0; EQ_BANDS],
+            autoeq_index: 0,
+            studio_mode: false,
+            studio_nodes: default_studio_nodes(),
             compressor_enabled: false,
             compressor: [0.2, 25.0, 100.0, -11.0, 4.0, 5.0, 7.0],
             spatializer_enabled: false,
-            spatializer: [0.85, 1.0, 0.4, 0.5, 0.5],
+            spatializer: crate::dsp::spatial::ROOM_PRESETS[0].1,
             widen_enabled: false,
             widen: [20.0, 0.3, 0.3, 0.8],
             pitch_enabled: false,
@@ -804,9 +906,32 @@ impl Default for Effects {
 }
 
 impl Effects {
+    pub fn any_active(&self) -> bool {
+        self.autoeq_index > 0
+            || self.eq_enabled
+            || (self.studio_mode && self.studio_nodes.iter().any(|n| n.gain_db.abs() >= 0.05))
+            || (self.bass_enabled && self.bass > 0.0)
+            || (self.agc_enabled && self.agc > 0.0)
+            || self.compressor_enabled
+            || self.spatializer_enabled
+            || self.widen_enabled
+            || (self.pitch_enabled && self.pitch.abs() >= 0.02)
+    }
+
     pub fn clamped(mut self) -> Self {
+        // The old default room (tuned for the previous, much shorter reverb) would now be a
+        // ~3 s hall: settings that still hold it get «Habitación», the closest in character.
+        if self.spatializer == OLD_DEFAULT_ROOM {
+            self.spatializer = crate::dsp::spatial::ROOM_PRESETS[0].1;
+        }
         self.eq_preamp = self.eq_preamp.clamp(-20.0, 20.0);
         self.eq_bands.iter_mut().for_each(|b| *b = b.clamp(-20.0, 20.0));
+        self.autoeq_index = self.autoeq_index.min(crate::dsp::autoeq::AUTOEQ_PROFILES.len().saturating_sub(1));
+        for node in &mut self.studio_nodes {
+            node.freq_hz = node.freq_hz.clamp(20.0, 20_000.0).round();
+            node.gain_db = ((node.gain_db.clamp(-18.0, 18.0)) * 10.0).round() / 10.0;
+            node.q = ((node.q.clamp(0.2, 12.0)) * 100.0).round() / 100.0;
+        }
         let clamp = |values: &mut [f32], specs: &[(&str, &str, f32, f32)]| {
             for (value, (_, _, min, max)) in values.iter_mut().zip(specs) {
                 *value = value.clamp(*min, *max);

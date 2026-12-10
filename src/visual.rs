@@ -79,7 +79,9 @@ impl Director {
     pub fn step(&mut self, choice: usize, dt: f32, pulse: Pulse) -> Shot {
         let wanted = if choice >= 2 { (choice - 2).min(SCENES.len() - 1) } else { self.automatic(dt, pulse) };
         if wanted != self.scene {
-            self.previous = Some(self.scene);
+            // Never dissolve out of a scene this device hides (Órbita on Android): the director
+            // starts on scene 0, and fading out of it would draw it for the whole dissolve.
+            self.previous = (self.scene >= SKIPPED).then_some(self.scene);
             self.scene = wanted;
             self.fade = 0.0;
             self.stay = 0.0;
@@ -146,6 +148,14 @@ mod tests {
         assert!(mix < 0.05);
         let later = (0..200).fold(shot, |_, _| d.step(5, 0.016, calm));
         assert_eq!(later.previous, None, "the dissolve ends");
+    }
+
+    #[test]
+    fn a_hidden_scene_is_never_drawn() {
+        let mut d = Director::default();
+        let shot = d.step(AUTO, 0.016, Pulse::default());
+        assert!(shot.scene >= SKIPPED);
+        assert!(shot.previous.is_none_or(|(p, _)| p >= SKIPPED), "dissolving out of a hidden scene");
     }
 
     #[test]

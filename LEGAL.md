@@ -44,7 +44,7 @@ El autor de Koda **no promueve, apoya ni aprueba la piratería ni la infracción
 
 - El código fuente original de **Koda** se distribuye bajo los términos de la **GNU General Public License v3.0 (`GPL-3.0-only`)**; consulta el archivo [`LICENSE`](LICENSE) para el texto íntegro.
 - Esta licencia cubre únicamente el código fuente del proyecto y **no se extiende** a marcas registradas, servicios externos ni contenidos multimedia de terceros.
-- En paquetes portables o compilaciones que interactúan con herramientas y bibliotecas independientes de terceros —tales como **libVLC** (`LGPL-2.1+`), **FFmpeg** (`LGPL-2.1+` / `GPL`), **yt-dlp** (`Unlicense`), **Node.js** (`MIT`), **Slint** (`GPL-3.0`), **RustyPipe** (`GPL-3.0`), **NewPipeExtractor** (`GPL-3.0`) o **whisper.cpp** (`MIT`)—, cada componente mantiene su propia licencia y avisos de copyright originales.
+- En paquetes portables o compilaciones que interactúan con herramientas y bibliotecas independientes de terceros —tales como **libVLC** (`LGPL-2.1+`), **FFmpeg** (`LGPL-2.1+` / `GPL`), **yt-dlp** (`Unlicense`), **Node.js** (`MIT`), **Slint** (`GPL-3.0`), **RustyPipe** (`GPL-3.0`), **NewPipeExtractor** (`GPL-3.0`), **whisper.cpp** (`MIT`) o **Signalsmith Stretch** (`MIT`, incluido en `third_party/signalsmith` con sus avisos)—, cada componente mantiene su propia licencia y avisos de copyright originales.
 
 ---
 

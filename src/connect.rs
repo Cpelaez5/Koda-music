@@ -388,7 +388,7 @@ pub fn sanitize_bundle(mut bundle: SyncBundle) -> SyncBundle {
         l.k = match &l.item {
             Item::YouTube { id, .. } => format!("y:{id}"),
             Item::Local { artist, title, .. } => {
-                format!("fp:{}\u{1f}{}", artist.trim().to_lowercase(), title.trim().to_lowercase())
+                format!("fp:{}", crate::fingerprint(artist, title))
             }
         };
         l.t > 0 && l.secs.is_finite() && l.secs >= 0.0 && l.secs <= 86_400.0
@@ -538,6 +538,51 @@ pub enum RpcResponse {
     Error(String),
 }
 
+fn default_remote_rate() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RemoteTrackSpec {
+    pub yt_id: Option<String>,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: f64,
+    pub thumbnail: Option<String>,
+}
+
+impl RemoteTrackSpec {
+    pub fn sanitized(mut self) -> Option<Self> {
+        self.yt_id = self.yt_id.filter(|id| is_valid_yt_id(id));
+        self.title = sanitize_str(&self.title, MAX_STR_LEN);
+        self.artist = sanitize_str(&self.artist, MAX_STR_LEN);
+        self.album = sanitize_str(&self.album, MAX_STR_LEN);
+        if !self.duration.is_finite() || self.duration < 0.0 || self.duration > 86_400.0 {
+            self.duration = 0.0;
+        }
+        self.thumbnail = self.thumbnail.map(|u| sanitize_url(&u)).filter(|u| !u.is_empty());
+        (!self.title.is_empty() || self.yt_id.is_some()).then_some(self)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RemoteQueueEntry {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: f64,
+    pub playing: bool,
+    pub yt_id: Option<String>,
+    pub cover_url: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnqueueMode {
+    PlayNext,
+    AddToQueue,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RemoteState {
     pub host_name: String,
@@ -551,6 +596,12 @@ pub struct RemoteState {
     pub volume: f32,
     pub shuffle: bool,
     pub repeat_mode: i32,
+    #[serde(default)]
+    pub effects: Option<crate::vlc::Effects>,
+    #[serde(default = "default_remote_rate")]
+    pub rate: f32,
+    #[serde(default)]
+    pub queue: Vec<RemoteQueueEntry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -571,6 +622,27 @@ pub enum RemoteCmd {
         album: String,
         duration: f64,
         thumbnail: Option<String>,
+    },
+    PlayTracks {
+        tracks: Vec<RemoteTrackSpec>,
+        start: usize,
+        shuffled: bool,
+    },
+    EnqueueTracks {
+        mode: EnqueueMode,
+        tracks: Vec<RemoteTrackSpec>,
+    },
+    QueueActivate(usize),
+    QueueRemove(usize),
+    QueuePlayNext(usize),
+    QueueMove {
+        from: usize,
+        to: usize,
+    },
+    QueueClear,
+    SetEffects {
+        effects: crate::vlc::Effects,
+        rate: f32,
     },
 }
 
@@ -608,8 +680,8 @@ struct ServerSecurity {
     challenges: HashMap<String, PendingChallenge>,
     failed_attempts: u32,
     locked_until: Option<Instant>,
-    /// Anti-replay tracker: `device_id -> (session_id, highest_seq)`.
-    replay: HashMap<String, (u64, u64)>,
+    /// RFC-6479 64-packet sliding-window anti-replay tracker: `device_id -> (session_id, max_seq, seen_bitmap)`.
+    replay: HashMap<String, (u64, u64, u64)>,
 }
 
 pub type AppRpcHandler = Arc<dyn Fn(RpcRequest) -> RpcResponse + Send + Sync + 'static>;
@@ -1000,18 +1072,28 @@ fn process_rpc_request(
         return fail("Marca de tiempo fuera de rango (verifica la hora de tus dispositivos)");
     }
 
-    // Replay check under lock: monotonic `seq` within `session_id`.
+    // Replay check under lock: 64-packet sliding window within `session_id` (RFC-6479 bitmap).
+    if inner.seq == 0 {
+        return fail("Secuencia inválida");
+    }
     {
         let Ok(mut guard) = sec.lock() else { return fail("Error interno") };
         match guard.replay.get_mut(&env.device_id) {
-            Some((last_session, last_seq)) if *last_session == inner.session_id => {
-                if inner.seq <= *last_seq {
-                    return fail("Paquete repetido rechazado (anti-replay)");
+            Some((last_session, max_seq, mask)) if *last_session == inner.session_id => {
+                if inner.seq > *max_seq {
+                    let shift = inner.seq - *max_seq;
+                    *mask = if shift >= 64 { 1u64 } else { (*mask << shift) | 1u64 };
+                    *max_seq = inner.seq;
+                } else {
+                    let diff = *max_seq - inner.seq;
+                    if diff >= 64 || (*mask & (1u64 << diff)) != 0 {
+                        return fail("Paquete repetido rechazado (anti-replay)");
+                    }
+                    *mask |= 1u64 << diff;
                 }
-                *last_seq = inner.seq;
             }
             _ => {
-                guard.replay.insert(env.device_id.clone(), (inner.session_id, inner.seq));
+                guard.replay.insert(env.device_id.clone(), (inner.session_id, inner.seq, 1u64));
             }
         }
     }
@@ -1035,6 +1117,27 @@ fn process_rpc_request(
                 duration: if duration.is_finite() && (0.0..=86_400.0).contains(&duration) { duration } else { 0.0 },
                 thumbnail: thumbnail.map(|u| sanitize_url(&u)).filter(|u| !u.is_empty()),
             })
+        }
+        RpcRequest::Command(RemoteCmd::PlayTracks { tracks, start, shuffled }) => {
+            let clean: Vec<RemoteTrackSpec> = tracks
+                .into_iter()
+                .take(1024)
+                .filter_map(RemoteTrackSpec::sanitized)
+                .collect();
+            let clamped_start = start.min(clean.len().saturating_sub(1));
+            RpcRequest::Command(RemoteCmd::PlayTracks { tracks: clean, start: clamped_start, shuffled })
+        }
+        RpcRequest::Command(RemoteCmd::EnqueueTracks { mode, tracks }) => {
+            let clean: Vec<RemoteTrackSpec> = tracks
+                .into_iter()
+                .take(1024)
+                .filter_map(RemoteTrackSpec::sanitized)
+                .collect();
+            RpcRequest::Command(RemoteCmd::EnqueueTracks { mode, tracks: clean })
+        }
+        RpcRequest::Command(RemoteCmd::SetEffects { effects, rate }) => {
+            let clean_rate = if rate.is_finite() { rate.clamp(0.25, 4.0) } else { 1.0 };
+            RpcRequest::Command(RemoteCmd::SetEffects { effects: effects.clamped(), rate: clean_rate })
         }
         other => other,
     };
@@ -1251,6 +1354,115 @@ pub fn send_rpc(target: &SavedTarget, op: RpcRequest, timeout: Duration) -> Resu
     }
 }
 
+type RpcDone = Box<dyn FnOnce(Result<RpcResponse, String>) + Send + 'static>;
+
+#[derive(Default)]
+struct CoalescedClientQueue {
+    discrete: std::collections::VecDeque<(SavedTarget, RpcRequest, Duration, RpcDone)>,
+    latest_volume: Option<(SavedTarget, f32, Duration, RpcDone)>,
+    latest_seek: Option<(SavedTarget, f64, Duration, RpcDone)>,
+    latest_effects: Option<(SavedTarget, crate::vlc::Effects, f32, Duration, RpcDone)>,
+    latest_poll: Option<(SavedTarget, Duration, RpcDone)>,
+}
+
+impl CoalescedClientQueue {
+    fn pop_next(&mut self) -> Option<(SavedTarget, RpcRequest, Duration, RpcDone)> {
+        if let Some(item) = self.discrete.pop_front() {
+            return Some(item);
+        }
+        if let Some((t, v, d, cb)) = self.latest_volume.take() {
+            return Some((t, RpcRequest::Command(RemoteCmd::Volume(v)), d, cb));
+        }
+        if let Some((t, s, d, cb)) = self.latest_seek.take() {
+            return Some((t, RpcRequest::Command(RemoteCmd::Seek(s)), d, cb));
+        }
+        if let Some((t, fx, r, d, cb)) = self.latest_effects.take() {
+            return Some((
+                t,
+                RpcRequest::Command(RemoteCmd::SetEffects { effects: fx, rate: r }),
+                d,
+                cb,
+            ));
+        }
+        if let Some((t, d, cb)) = self.latest_poll.take() {
+            return Some((t, RpcRequest::GetState, d, cb));
+        }
+        None
+    }
+}
+
+struct ClientRpcWorker {
+    queue: Mutex<CoalescedClientQueue>,
+    cv: std::sync::Condvar,
+}
+
+static CLIENT_WORKER: std::sync::OnceLock<Arc<ClientRpcWorker>> = std::sync::OnceLock::new();
+
+fn client_worker() -> &'static Arc<ClientRpcWorker> {
+    CLIENT_WORKER.get_or_init(|| {
+        let worker = Arc::new(ClientRpcWorker {
+            queue: Mutex::new(CoalescedClientQueue::default()),
+            cv: std::sync::Condvar::new(),
+        });
+        let w = worker.clone();
+        let _ = std::thread::Builder::new()
+            .name("koda-connect-client".into())
+            .spawn(move || loop {
+                let job = {
+                    let Ok(mut g) = w.queue.lock() else { break };
+                    loop {
+                        if let Some(next) = g.pop_next() {
+                            break next;
+                        }
+                        match w.cv.wait(g) {
+                            Ok(waited) => g = waited,
+                            Err(_) => return,
+                        }
+                    }
+                };
+                let (target, op, timeout, done) = job;
+                let res = send_rpc(&target, op, timeout);
+                done(res);
+            });
+        worker
+    })
+}
+
+/// Enqueues an encrypted client RPC on Koda's single serialized LAN worker, coalescing rapid
+/// hardware volume repeats, slider drags (`Volume`, `Seek`, `SetEffects`), and `GetState` polls
+/// so wire `CLIENT_SEQ` stays strictly ordered and connection slots are never exhausted.
+pub fn enqueue_rpc(
+    target: SavedTarget,
+    op: RpcRequest,
+    timeout: Duration,
+    done: impl FnOnce(Result<RpcResponse, String>) + Send + 'static,
+) {
+    let w = client_worker();
+    if let Ok(mut g) = w.queue.lock() {
+        let boxed: RpcDone = Box::new(done);
+        match op {
+            RpcRequest::GetState => {
+                g.latest_poll = Some((target, timeout, boxed));
+            }
+            RpcRequest::Command(RemoteCmd::Volume(v)) => {
+                g.latest_volume = Some((target, v, timeout, boxed));
+            }
+            RpcRequest::Command(RemoteCmd::Seek(s)) => {
+                g.latest_seek = Some((target, s, timeout, boxed));
+            }
+            RpcRequest::Command(RemoteCmd::SetEffects { effects, rate }) => {
+                g.latest_effects = Some((target, effects, rate, timeout, boxed));
+            }
+            other => {
+                if g.discrete.len() < 64 {
+                    g.discrete.push_back((target, other, timeout, boxed));
+                }
+            }
+        }
+        w.cv.notify_one();
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Minimal hardened HTTP/1.1 framing over raw TcpStream (zero browser/CORS surface)
 // ---------------------------------------------------------------------------------------------
@@ -1279,9 +1491,13 @@ fn http_post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Result<(String, Vec<u8>), String> {
+    let deadline = Instant::now() + Duration::from_secs(8);
     let mut hdr_buf = Vec::with_capacity(1024);
     let mut byte = [0u8; 1];
     while hdr_buf.len() < 8192 {
+        if Instant::now() >= deadline {
+            return Err("Tiempo de espera HTTP agotado".into());
+        }
         let n = stream.read(&mut byte).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
@@ -1333,6 +1549,11 @@ fn read_http_request(stream: &mut TcpStream) -> Result<(String, Vec<u8>), String
         return Err("Cuerpo excede el límite máximo permitido".into());
     }
 
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err("Tiempo de espera HTTP agotado".into());
+    }
+    let _ = stream.set_read_timeout(Some(rem));
     let mut body = vec![0u8; len];
     stream.read_exact(&mut body).map_err(|e| format!("Cuerpo incompleto: {e}"))?;
     Ok((path.to_string(), body))
@@ -1511,6 +1732,224 @@ mod tests {
         assert!(locked_err.contains("bloqueada") || locked_err.contains("Demasiados intentos"));
 
         assert!(store_path().starts_with(std::env::temp_dir()), "tests must not write the real connect.json");
+        let _ = std::fs::remove_file(store_path());
+    }
+
+    #[test]
+    fn remote_effects_and_queue_rpc_round_trip_and_sanitization() {
+        let mut store = ConnectStore::default();
+        store.pin = "246810".into();
+        store.host_name = "StudioPC".into();
+
+        let state_cell: Arc<Mutex<RemoteState>> = Arc::new(Mutex::new(RemoteState {
+            host_name: "StudioPC".into(),
+            volume: 80.0,
+            rate: 1.0,
+            effects: Some(crate::vlc::Effects::default()),
+            queue: Vec::new(),
+            ..Default::default()
+        }));
+        let handler_state = state_cell.clone();
+
+        let server = start_server(
+            store,
+            0,
+            Arc::new(move |op| {
+                let mut st = handler_state.lock().unwrap();
+                match op {
+                    RpcRequest::GetState => RpcResponse::State(st.clone()),
+                    RpcRequest::Command(cmd) => {
+                        match cmd {
+                            RemoteCmd::Volume(v) => st.volume = v,
+                            RemoteCmd::SetEffects { effects, rate } => {
+                                st.effects = Some(effects);
+                                st.rate = rate;
+                            }
+                            RemoteCmd::PlayTracks { tracks, start, shuffled } => {
+                                st.shuffle = shuffled;
+                                st.queue = tracks
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, t)| RemoteQueueEntry {
+                                        title: t.title,
+                                        artist: t.artist,
+                                        album: t.album,
+                                        duration: t.duration,
+                                        playing: i == start,
+                                        yt_id: t.yt_id,
+                                        cover_url: t.thumbnail,
+                                    })
+                                    .collect();
+                            }
+                            RemoteCmd::EnqueueTracks { mode, tracks } => {
+                                let entries: Vec<RemoteQueueEntry> = tracks
+                                    .into_iter()
+                                    .map(|t| RemoteQueueEntry {
+                                        title: t.title,
+                                        artist: t.artist,
+                                        album: t.album,
+                                        duration: t.duration,
+                                        playing: false,
+                                        yt_id: t.yt_id,
+                                        cover_url: t.thumbnail,
+                                    })
+                                    .collect();
+                                match mode {
+                                    EnqueueMode::PlayNext => {
+                                        let pos = st.queue.iter().position(|e| e.playing).map_or(st.queue.len(), |i| i + 1);
+                                        for (offset, e) in entries.into_iter().enumerate() {
+                                            st.queue.insert(pos + offset, e);
+                                        }
+                                    }
+                                    EnqueueMode::AddToQueue => st.queue.extend(entries),
+                                }
+                            }
+                            RemoteCmd::QueueMove { from, to } => {
+                                if from < st.queue.len() && to < st.queue.len() {
+                                    let item = st.queue.remove(from);
+                                    st.queue.insert(to, item);
+                                }
+                            }
+                            RemoteCmd::QueueRemove(idx) => {
+                                if idx < st.queue.len() {
+                                    st.queue.remove(idx);
+                                }
+                            }
+                            RemoteCmd::QueueClear => {
+                                st.queue.retain(|e| e.playing);
+                            }
+                            _ => {}
+                        }
+                        RpcResponse::Ack(st.clone())
+                    }
+                    RpcRequest::Sync(b) => RpcResponse::Synced { bundle: b, summary: SyncCounts::default() },
+                }
+            }),
+        )
+        .expect("bind ephemeral port");
+
+        let addr = format!("127.0.0.1:{}", server.port());
+        let target = pair_with_host(&addr, "246810", "Redmi 15 4G").expect("pair ok");
+
+        // 1. PlayTracks sanitizes bad YouTube IDs / HTTP URLs and populates remote queue.
+        let play_resp = send_rpc(
+            &target,
+            RpcRequest::Command(RemoteCmd::PlayTracks {
+                tracks: vec![
+                    RemoteTrackSpec {
+                        yt_id: Some("JseJETvMtHY".into()),
+                        title: "Disguise\u{0007}".into(),
+                        artist: "Amaarae".into(),
+                        album: "Fountain Baby".into(),
+                        duration: 170.0,
+                        thumbnail: Some("https://i.ytimg.com/vi/JseJETvMtHY/hqdefault.jpg".into()),
+                    },
+                    RemoteTrackSpec {
+                        yt_id: Some("../evil".into()),
+                        title: "Disguise (Remix) (feat. 6LACK)".into(),
+                        artist: "Amaarae".into(),
+                        album: "roses are red".into(),
+                        duration: 171.0,
+                        thumbnail: Some("http://plaintext.bad/cover.jpg".into()),
+                    },
+                ],
+                start: 1,
+                shuffled: false,
+            }),
+            Duration::from_secs(3),
+        )
+        .expect("PlayTracks ok");
+        let RpcResponse::Ack(st) = play_resp else { panic!("expected Ack") };
+        assert_eq!(st.queue.len(), 2);
+        assert_eq!(st.queue[0].title, "Disguise");
+        assert!(st.queue[1].playing);
+        assert_eq!(st.queue[1].yt_id, None, "invalid yt_id must be stripped");
+        assert_eq!(st.queue[1].cover_url, None, "non-HTTPS thumbnail must be stripped");
+
+        // 2. EnqueueTracks + QueueMove + QueueClear round-trip.
+        send_rpc(
+            &target,
+            RpcRequest::Command(RemoteCmd::EnqueueTracks {
+                mode: EnqueueMode::PlayNext,
+                tracks: vec![RemoteTrackSpec {
+                    yt_id: None,
+                    title: "Next Up".into(),
+                    artist: "Koda".into(),
+                    album: String::new(),
+                    duration: 200.0,
+                    thumbnail: None,
+                }],
+            }),
+            Duration::from_secs(3),
+        )
+        .expect("EnqueueTracks ok");
+
+        let RpcResponse::Ack(st_moved) = send_rpc(
+            &target,
+            RpcRequest::Command(RemoteCmd::QueueMove { from: 2, to: 0 }),
+            Duration::from_secs(3),
+        )
+        .expect("QueueMove ok") else {
+            panic!("expected Ack");
+        };
+        assert_eq!(st_moved.queue[0].title, "Next Up");
+
+        // 3. SetEffects clamps out-of-range values and preserves Semitones, AutoEq, Studio PEQ.
+        let mut fx = crate::vlc::Effects::default();
+        fx.eq_enabled = true;
+        fx.autoeq_index = 4;
+        fx.studio_mode = true;
+        fx.pitch_enabled = true;
+        fx.pitch = 25.0; // must clamp to +12.0 st
+        fx.bass_enabled = true;
+        fx.bass = 75.0;
+        fx.agc_enabled = true;
+        let RpcResponse::Ack(st_fx) = send_rpc(
+            &target,
+            RpcRequest::Command(RemoteCmd::SetEffects { effects: fx, rate: 9.0 }),
+            Duration::from_secs(3),
+        )
+        .expect("SetEffects ok") else {
+            panic!("expected Ack");
+        };
+        let got_fx = st_fx.effects.expect("effects present");
+        assert!(got_fx.eq_enabled && got_fx.studio_mode && got_fx.pitch_enabled && got_fx.bass_enabled && got_fx.agc_enabled);
+        assert_eq!(got_fx.autoeq_index, 4);
+        assert!((got_fx.pitch - 12.0).abs() < 1e-4, "semitones must clamp to 12.0");
+        assert!((st_fx.rate - 4.0).abs() < 1e-4, "rate must clamp to 4.0");
+
+        let RpcResponse::Ack(st_cleared) = send_rpc(
+            &target,
+            RpcRequest::Command(RemoteCmd::QueueClear),
+            Duration::from_secs(3),
+        )
+        .expect("QueueClear ok") else {
+            panic!("expected Ack");
+        };
+        assert_eq!(st_cleared.queue.len(), 1, "QueueClear keeps currently playing track");
+        assert!(st_cleared.queue[0].playing);
+
+        // 4. Rapid concurrent volume burst via `enqueue_rpc` coalesces cleanly without anti-replay rejections.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        for step in 1..=20 {
+            let tx_step = if step == 20 { Some(done_tx.clone()) } else { None };
+            enqueue_rpc(
+                target.clone(),
+                RpcRequest::Command(RemoteCmd::Volume(50.0 + step as f32 * 5.0)),
+                Duration::from_secs(3),
+                move |res| {
+                    if let Some(tx) = tx_step {
+                        let _ = tx.send(res);
+                    }
+                },
+            );
+        }
+        let burst_res = done_rx.recv_timeout(Duration::from_secs(5)).expect("coalesced RPC finishes");
+        let RpcResponse::Ack(st_vol) = burst_res.expect("burst Ack ok") else {
+            panic!("expected Ack");
+        };
+        assert!((st_vol.volume - 150.0).abs() < 1e-3, "final coalesced volume must reach 150%");
+
         let _ = std::fs::remove_file(store_path());
     }
 }

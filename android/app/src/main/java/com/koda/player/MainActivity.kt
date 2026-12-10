@@ -44,7 +44,9 @@ class MainActivity : NativeActivity() {
 
         ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { _, insets ->
             val bars = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
             )
             val density = resources.displayMetrics.density.coerceAtLeast(1f)
             KodaBridge.safeSetInsets(
@@ -70,11 +72,23 @@ class MainActivity : NativeActivity() {
         super.onResume()
         KodaBridge.attachActivity(this)
         ViewCompat.requestApplyInsets(window.decorView)
+        KodaBridge.safeOnResume()
         val nowHasPerm = KodaBridge.hasAudioPermission()
         if (nowHasPerm && !hadAudioPermission) {
             hadAudioPermission = true
             KodaBridge.safeOnLibraryPermissionGranted()
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Release decoded UI cover textures & sleep spectrum/shaders when Koda goes to background.
+        KodaBridge.safeOnTrimMemory(20)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        KodaBridge.safeOnTrimMemory(level)
     }
 
     override fun onDestroy() {
@@ -90,6 +104,15 @@ class MainActivity : NativeActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (KodaBridge.isRemoteControlActive()) {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    val step = if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) 5 else -5
+                    KodaBridge.safeOnRemoteVolumeStep(step)
+                }
+                return true
+            }
+        }
         if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
             handleBackPress()
             return true

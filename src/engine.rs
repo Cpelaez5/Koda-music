@@ -1,4 +1,4 @@
-﻿//! Two-deck playback over libVLC.
+//! Two-deck playback over libVLC.
 //!
 //! The active deck plays; the standby deck holds the next track prerolled and paused, so a
 //! handover is an unpause (gapless) or an equal-power volume ramp (crossfade) rather than an
@@ -65,6 +65,7 @@ pub enum Command {
     Rate(f32),
     Effects(Effects),
     Device(Option<String>),
+    BitPerfect(bool),
     Crossfade(Duration),
     Stop,
     Prepared { slot: Slot, generation: u64, id: TrackId, result: Result<Player, String>, start_at: f64, autoplay: bool },
@@ -142,6 +143,7 @@ struct Engine {
     rate: f32,
     effects: Effects,
     device: Option<String>,
+    bit_perfect: bool,
     crossfade: Duration,
 }
 
@@ -160,6 +162,7 @@ impl Engine {
             rate: 1.0,
             effects: Effects::default(),
             device: None,
+            bit_perfect: false,
             crossfade: Duration::ZERO,
         }
     }
@@ -185,7 +188,13 @@ impl Engine {
         let index = slot as usize;
         self.generation[index] += 1;
         let generation = self.generation[index];
-        let (effects, device, rate, back) = (self.effects.clone(), self.device.clone(), self.rate, self.commands.clone());
+        let (effects, device, bit_perfect, rate, back) = (
+            self.effects.clone(),
+            self.device.clone(),
+            self.bit_perfect,
+            self.rate,
+            self.commands.clone(),
+        );
         // A track asked to play now just starts (at full volume, no fade-in to lose); everything
         // else opens paused at 0 so it can start instantly and from its first sample later.
         let start_paused = !(slot == Slot::Active && autoplay && start_at <= 0.0);
@@ -195,11 +204,11 @@ impl Engine {
                 let source = source.resolve()?;
                 let mut player = vlc.player(&source, start_paused)?;
                 player.set_device(device.as_deref());
+                player.set_bit_perfect(bit_perfect);
                 player.apply_effects(&effects);
                 player.set_rate(rate);
                 player.set_volume(volume);
                 player.open(start_paused, OPEN_TIMEOUT)?;
-                // The aout exists now: push the parameters onto the live filters too.
                 player.apply_effects(&effects);
                 Ok(player)
             });
@@ -321,6 +330,12 @@ impl Engine {
                     deck.player.set_device(self.device.as_deref());
                 }
             }
+            Command::BitPerfect(bp) => {
+                self.bit_perfect = bp;
+                for deck in self.decks() {
+                    deck.player.set_bit_perfect(bp);
+                }
+            }
             Command::Crossfade(duration) => self.crossfade = duration,
             Command::Stop => {
                 self.cancel_fade();
@@ -378,6 +393,11 @@ impl Engine {
     fn hand_over(&mut self, fade: Duration) -> bool {
         let Some(next) = self.standby.take() else { return false };
         self.cancel_fade();
+        if fade.is_zero() {
+            if let Some(cur) = &self.active {
+                cur.player.close_audio_sink();
+            }
+        }
         next.player.set_volume(if fade.is_zero() { self.volume } else { 0.0 });
         next.player.set_paused(false);
         (self.emit)(Event::Started { id: next.id, duration: next.duration });

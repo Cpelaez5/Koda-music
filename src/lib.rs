@@ -1,9 +1,11 @@
 #[cfg(target_os = "android")]
 mod android;
 mod art;
+mod audio_out;
 #[cfg(feature = "desktop")]
 mod brand;
 mod connect;
+mod dsp;
 mod engine;
 mod follow;
 mod index;
@@ -147,6 +149,10 @@ struct Settings {
     update_last_check: u64,
     /// Koda Connect LAN remote control server (off by default).
     connect_enabled: bool,
+    /// Selected hardware audio output device name (empty = OS default).
+    output_device: String,
+    /// Audiophile Bit-Perfect bypass & native sample-rate mode.
+    bit_perfect: bool,
     /// The user's own equalizer curve, kept while trying presets ("Personalizado" brings it back).
     eq_custom: Option<EqCurve>,
     /// Effect settings saved under a name ("Guardar como").
@@ -229,6 +235,8 @@ impl Default for Settings {
             update_skipped: String::new(),
             update_last_check: 0,
             connect_enabled: false,
+            output_device: String::new(),
+            bit_perfect: false,
             eq_custom: None,
             effect_profiles: Vec::new(),
         }
@@ -316,27 +324,256 @@ struct Track {
     downloaded: bool,
 }
 
-/// "artist|title" reduced to letters and digits, without "(feat. …)", "[Remastered]" and the
-/// like, so "Sit Next to Me" by "Foster The People" matches however the file was tagged.
-fn fingerprint(artist: &str, title: &str) -> String {
-    fn clean(text: &str) -> String {
-        let mut out = String::new();
-        let mut depth = 0;
+/// "artist|title" reduced to letters and digits, stripping non-musical decoration like
+/// "(feat. …)", "(Official Video)" or "[2017 Remaster]" while strictly preserving musical version
+/// qualifiers ("Remix", "Live", "Acoustic", "Instrumental", "Sped Up", "Slowed", "VIP", "Edit",
+/// "Demo", "Extended Mix", etc.) across both bracketed `(...)`/`[...]` and hyphenated ` - ...`
+/// notations so a Remix or Live recording never collides with the studio original.
+pub(crate) fn fingerprint(artist: &str, title: &str) -> String {
+    fn alnum_words(text: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut cur = String::new();
         for ch in text.to_lowercase().chars() {
-            match ch {
-                '(' | '[' => depth += 1,
-                ')' | ']' => depth = (depth - 1).max(0),
-                c if depth == 0 && c.is_alphanumeric() => out.push(c),
-                _ => {}
+            let ch = if ch == 'ı' { 'i' } else { ch };
+            if ch.is_alphanumeric() {
+                cur.push(ch);
+            } else if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
             }
         }
-        out
+        if !cur.is_empty() {
+            words.push(cur);
+        }
+        words
     }
-    let title = title.to_lowercase();
-    let title = title.split(" feat").next().unwrap_or(&title).split(" ft.").next().unwrap_or(&title).to_string();
+
+    const VERSION_KEYWORDS: &[&str] = &[
+        "remix",
+        "remezcla",
+        "rmx",
+        "rework",
+        "vip",
+        "bootleg",
+        "mashup",
+        "flip",
+        "edit",
+        "extended",
+        "club",
+        "dub",
+        "live",
+        "vivo",
+        "directo",
+        "direct",
+        "unplugged",
+        "acoustic",
+        "acustico",
+        "acústico",
+        "acustica",
+        "acústica",
+        "acoustique",
+        "instrumental",
+        "instrumentale",
+        "karaoke",
+        "acapella",
+        "cappella",
+        "sped",
+        "acelerado",
+        "acelerada",
+        "nightcore",
+        "slowed",
+        "ralentizado",
+        "ralentizada",
+        "reverb",
+        "chopped",
+        "screwed",
+        "8d",
+        "lofi",
+        "boosted",
+        "demo",
+        "alternate",
+        "stripped",
+        "piano",
+        "orchestral",
+        "symphonic",
+        "cover",
+        "session",
+        "mix",
+    ];
+
+    const NOISE_WORDS: &[&str] = &[
+        "official",
+        "oficial",
+        "music",
+        "video",
+        "audio",
+        "lyric",
+        "lyrics",
+        "visualizer",
+        "hd",
+        "hq",
+        "4k",
+        "mv",
+        "explicit",
+        "clean",
+        "remaster",
+        "remastered",
+        "remasterizado",
+        "remasterizada",
+        "version",
+        "versión",
+        "versão",
+        "edition",
+    ];
+
+    // Always slices `lower` directly (never `raw` with an index computed on `lower`),
+    // avoiding UTF-8 byte-length mismatches on characters like Turkish `'İ'` or German `'ẞ'`.
+    fn strip_feature_tail(raw: &str) -> String {
+        let lower = raw.to_lowercase();
+        let trimmed = lower.trim_start();
+        for prefix in ["feat.", "feat ", "ft.", "ft ", "featuring ", "prod.", "prod "] {
+            if trimmed.starts_with(prefix) {
+                return String::new();
+            }
+        }
+        let mut cut = lower.len();
+        for marker in [" feat.", " feat ", " ft.", " ft ", " featuring ", " prod.", " prod by "] {
+            if let Some(idx) = lower.find(marker) {
+                cut = cut.min(idx);
+            }
+        }
+        lower[..cut].to_string()
+    }
+
+    fn extract_version_tag(clause: &str) -> Option<String> {
+        let cleaned = strip_feature_tail(clause);
+        let mut words = alnum_words(&cleaned);
+        // Handle clauses like `(feat. 6LACK Remix)` where a trailing version keyword sits after `feat.`:
+        if words.is_empty() {
+            let all_words = alnum_words(clause);
+            words = all_words
+                .into_iter()
+                .filter(|w| VERSION_KEYWORDS.contains(&w.as_str()))
+                .collect();
+        }
+        if words.is_empty() {
+            return None;
+        }
+        // Standard original-recording labels are equivalent to the base track.
+        let joined = words.join(" ");
+        if matches!(
+            joined.as_str(),
+            "original mix"
+                | "original version"
+                | "album version"
+                | "single version"
+                | "explicit version"
+                | "clean version"
+                | "official version"
+        ) {
+            return None;
+        }
+        let has_version = words.iter().any(|w| VERSION_KEYWORDS.contains(&w.as_str()));
+        if !has_version {
+            return None;
+        }
+        let kept: String = words
+            .into_iter()
+            .filter(|w| !NOISE_WORDS.contains(&w.as_str()))
+            .collect::<Vec<_>>()
+            .join("");
+        (!kept.is_empty()).then_some(kept)
+    }
+
+    fn is_pure_noise_or_feature(clause: &str) -> bool {
+        let cleaned = strip_feature_tail(clause);
+        if cleaned.trim().is_empty() && !clause.trim().is_empty() {
+            return true;
+        }
+        let words = alnum_words(&cleaned);
+        !words.is_empty()
+            && words.iter().all(|w| {
+                NOISE_WORDS.contains(&w.as_str())
+                    || (w.len() == 4 && w.chars().all(|c| c.is_ascii_digit()))
+            })
+    }
+
+    // 1. Separate outside text from `(...)` and `[...]` clauses.
+    let mut base_raw = String::new();
+    let mut clauses: Vec<String> = Vec::new();
+    let mut cur_clause = String::new();
+    let mut depth = 0i32;
+    for ch in title.chars() {
+        match ch {
+            '(' | '[' => {
+                if depth > 0 {
+                    cur_clause.push(' ');
+                }
+                depth += 1;
+            }
+            ')' | ']' => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        clauses.push(std::mem::take(&mut cur_clause));
+                    } else {
+                        cur_clause.push(' ');
+                    }
+                }
+            }
+            c => {
+                if depth > 0 {
+                    cur_clause.push(c);
+                } else {
+                    base_raw.push(c);
+                }
+            }
+        }
+    }
+    if !cur_clause.trim().is_empty() {
+        clauses.push(cur_clause);
+    }
+
+    // 2. Inspect hyphenated suffixes from the right (`Title - Remix`, `Title — 2017 Remastered`),
+    // detaching `tail` ONLY when it is a musical version tag, feature credit, or remaster/noise tag
+    // so titles like `"Amaarae - Disguise"` or `"Song - Part II"` never lose their actual song name!
+    let mut base_part = base_raw.trim();
+    loop {
+        let mut stripped = false;
+        for sep in [" - ", " — ", " – "] {
+            if let Some((head, tail)) = base_part.rsplit_once(sep) {
+                if !head.trim().is_empty()
+                    && (extract_version_tag(tail).is_some() || is_pure_noise_or_feature(tail))
+                {
+                    clauses.insert(0, tail.to_string());
+                    base_part = head.trim();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+
+    let base_clean: String = alnum_words(&strip_feature_tail(base_part)).join("");
+    let mut versions: Vec<String> = Vec::new();
+    for clause in &clauses {
+        if let Some(tag) = extract_version_tag(clause) {
+            if !versions.contains(&tag) {
+                versions.push(tag);
+            }
+        }
+    }
+
     let first_artist = index::split_artists(artist).into_iter().next().unwrap_or_default();
-    let first_artist = first_artist.split(',').next().unwrap_or("").to_string();
-    format!("{}|{}", clean(&first_artist), clean(&title))
+    let first_artist = first_artist.split(',').next().unwrap_or("");
+    let artist_clean = alnum_words(first_artist).join("");
+    if versions.is_empty() {
+        format!("{artist_clean}|{base_clean}")
+    } else {
+        format!("{artist_clean}|{base_clean}~{}", versions.join("_"))
+    }
 }
 
 impl Track {
@@ -681,7 +918,7 @@ struct App {
     playlists: Vec<Playlist>,
     /// YouTube id -> file Koda saved, and the library's "artist|title" fingerprints.
     downloads: HashMap<String, PathBuf>,
-    fingerprints: HashMap<String, PathBuf>,
+    fingerprints: HashMap<String, Vec<(PathBuf, f64)>>,
     /// The YouTube id behind a downloaded result shown as a local file (for its menu).
     yt_ids: HashMap<PathBuf, String>,
     // folders
@@ -789,6 +1026,7 @@ struct App {
     cards: Rc<VecModel<Card>>,
     // artwork
     art: HashMap<String, Option<Image>>,
+    art_lru: std::collections::VecDeque<String>,
     art_requested: HashSet<String>,
     art_tx: Sender<(String, ArtSource)>,
     // playback: `queue` never reorders (ids point into it); `order` is the play order
@@ -816,6 +1054,16 @@ struct App {
     connect_poll_timer: Timer,
     connect_hosts: Rc<VecModel<ConnectHost>>,
     connect_cover_url: Option<String>,
+    remote_effects_edited_at: Option<Instant>,
+    remote_volume: f32,
+    remote_volume_edited_at: Option<Instant>,
+    remote_state_synced: bool,
+    remote_eq_custom: Option<EqCurve>,
+    last_remote_state: Option<connect::RemoteState>,
+    remote_media_sig: String,
+    remote_queue_art_keys: Vec<Option<String>>,
+    import_busy: bool,
+    output_device_ids: Vec<String>,
 }
 
 thread_local! {
@@ -938,20 +1186,39 @@ fn param_help(label: &str) -> &'static str {
         "Ratio" => "Cuánto reduce lo que pasa del umbral. 4 significa que lo que sobra queda en la cuarta parte. 1 no hace nada.",
         "Codo (dB)" => "Suavidad de la entrada en acción: alto = transición gradual y natural; bajo = más brusca.",
         "Ganancia (dB)" => "Sube el volumen general después de comprimir, para recuperar lo que se bajó.",
-        "Tamaño" => "Tamaño de la sala imaginaria: más grande = eco más largo.",
-        "Anchura" => "Qué tan repartido se escucha el eco entre izquierda y derecha.",
-        "Húmedo" => "Cuánto eco de la sala se mezcla con la música.",
-        "Seco" => "Cuánto del sonido original, sin eco, se conserva.",
-        "Amortiguación" => "Cuánto se apagan los agudos del eco: alto = sala cálida (con cortinas); bajo = sala brillante (paredes duras).",
-        "Retardo (ms)" => "Una diferencia mínima de tiempo entre los dos lados que crea la sensación de amplitud.",
-        "Realimentación" => "Cuánto se repite el efecto sobre sí mismo. Valores altos pueden sonar metálicos.",
-        "Crossfeed" => "Mezcla un poco de cada lado, invertido, en el otro: abre la imagen estéreo.",
-        "Mezcla seca" => "Cuánto del sonido original se conserva junto al efecto.",
+        "Tamaño de la sala" => "Más grande = el eco tarda más en apagarse y llega un poco más tarde, como en un recinto amplio.",
+        "Amplitud del eco" => "Qué tan repartido se escucha el eco entre izquierda y derecha.",
+        "Intensidad" => "Cuánto del efecto se mezcla con la música.",
+        "Sonido original" => "Cuánto del sonido original, sin eco, se conserva.",
+        "Calidez" => "Cuánto se apagan los agudos del eco: alto = sala cálida (cortinas, butacas); bajo = sala brillante (paredes duras).",
+        "Profundidad (ms)" => "La pequeña diferencia de tiempo con la que cada oído escucha el lado contrario. Más alto = escena más ancha.",
+        "Amplitud estéreo" => "Abre los instrumentos hacia los lados sin tocar los graves ni la voz central.",
+        "Cruce entre oídos" => "Deja que cada oído escuche un poco del otro lado, como con altavoces: menos cansancio y el sonido sale de dentro de la cabeza.",
+        "Mezcla con el original" => "Cuánto del efecto se mezcla con el sonido sin procesar.",
         "Preamplificador (dB)" => "Sube o baja todo antes del ecualizador. Si al subir bandas notas distorsión, baja el preamplificador.",
         "Semitonos" => "Cuántos semitonos subir (positivo) o bajar (negativo). 12 = una octava.",
         "Velocidad (x)" => "1 es normal. Más alto acelera, más bajo ralentiza, sin cambiar el tono.",
         _ => "",
     }
+}
+
+/// Controls tucked under «Ajuste fino»: the panel first shows only what most people reach for.
+fn param_advanced(label: &str) -> bool {
+    matches!(
+        label,
+        "RMS/pico"
+            | "Ataque (ms)"
+            | "Liberación (ms)"
+            | "Codo (dB)"
+            | "Ganancia (dB)"
+            | "Tamaño de la sala"
+            | "Amplitud del eco"
+            | "Sonido original"
+            | "Calidez"
+            | "Profundidad (ms)"
+            | "Mezcla con el original"
+            | "Preamplificador (dB)"
+    )
 }
 
 fn params(specs: &[(&str, &str, f32, f32)], values: &[f32]) -> ModelRc<Param> {
@@ -969,6 +1236,7 @@ fn params_with_step(specs: &[(&str, &str, f32, f32)], values: &[f32], step: Opti
             max: *max,
             step: step.unwrap_or_else(|| nice_step(*min, *max)),
             help: param_help(label).into(),
+            advanced: param_advanced(label),
         })
         .collect();
     ModelRc::new(VecModel::from(rows))
@@ -1099,8 +1367,53 @@ impl App {
     }
 
     fn art_arrived(&mut self, key: String, image: Option<Image>) {
+        // Hard cap decoded cover buffers in RAM (`Cero Grasa`): keep <= 96 decoded `Image`s on Android,
+        // <= 200 on Desktop via FIFO/LRU order while keeping 0-byte `None` negative-cache entries so
+        // coverless files are never re-read from disk.
+        const MAX_ART_ENTRIES: usize = if cfg!(target_os = "android") { 96 } else { 200 };
+        if image.is_some() && !matches!(self.art.get(&key), Some(Some(_))) {
+            if self.art_lru.len() >= MAX_ART_ENTRIES {
+                let playing_key = self
+                    .index
+                    .and_then(|i| self.queue.get(i))
+                    .map(|t| t.art_key.clone());
+                let remote_now_key = self.connect_cover_url.as_ref().map(|u| format!("remote:{u}"));
+                let is_protected = |cand: &str| -> bool {
+                    Some(cand) == playing_key.as_deref()
+                        || Some(cand) == remote_now_key.as_deref()
+                        || Some(cand) == self.header_key.as_deref()
+                };
+                let pos = self
+                    .art_lru
+                    .iter()
+                    .position(|cand| {
+                        !is_protected(cand)
+                            && !self.row_art.iter().take(20).any(|r| r.as_deref() == Some(cand.as_str()))
+                            && !self.card_art.iter().take(20).any(|c| c.as_deref() == Some(cand.as_str()))
+                    })
+                    .or_else(|| self.art_lru.iter().position(|cand| !is_protected(cand)));
+                if let Some(idx) = pos {
+                    if let Some(evict) = self.art_lru.remove(idx) {
+                        self.art.remove(&evict);
+                        self.art_requested.remove(&evict);
+                    }
+                }
+            }
+            self.art_lru.push_back(key.clone());
+        }
         self.art.insert(key.clone(), image.clone());
         let Some(image) = image else { return };
+        if self.connect_remote_active
+            && self
+                .connect_cover_url
+                .as_ref()
+                .is_some_and(|u| format!("remote:{u}") == key)
+        {
+            if let Some(ui) = self.ui() {
+                ui.set_now_cover(image.clone());
+                ui.set_has_now_cover(true);
+            }
+        }
         for (row, row_key) in self.row_art.iter().enumerate() {
             if row_key.as_deref() == Some(key.as_str()) {
                 if let Some(mut entry) = self.entries.row_data(row) {
@@ -1119,12 +1432,24 @@ impl App {
                 }
             }
         }
-        for (row, &index) in self.order.iter().enumerate() {
-            if self.queue.get(index).is_some_and(|t| t.art_key == key) {
-                if let Some(mut entry) = self.queue_entries.row_data(row) {
-                    entry.cover = image.clone();
-                    entry.has_cover = true;
-                    self.queue_entries.set_row_data(row, entry);
+        if self.connect_remote_active {
+            for (row, q_key) in self.remote_queue_art_keys.iter().enumerate() {
+                if q_key.as_deref() == Some(key.as_str()) {
+                    if let Some(mut entry) = self.queue_entries.row_data(row) {
+                        entry.cover = image.clone();
+                        entry.has_cover = true;
+                        self.queue_entries.set_row_data(row, entry);
+                    }
+                }
+            }
+        } else {
+            for (row, &index) in self.order.iter().enumerate() {
+                if self.queue.get(index).is_some_and(|t| t.art_key == key) {
+                    if let Some(mut entry) = self.queue_entries.row_data(row) {
+                        entry.cover = image.clone();
+                        entry.has_cover = true;
+                        self.queue_entries.set_row_data(row, entry);
+                    }
                 }
             }
         }
@@ -1192,11 +1517,39 @@ impl App {
             .band_labels
             .iter()
             .zip(fx.eq_bands)
-            .map(|(label, value)| Param { label: label.as_str().into(), value, min: -20.0, max: 20.0, step: 0.5, help: SharedString::new() })
+            .map(|(label, value)| Param { label: label.as_str().into(), value, min: -20.0, max: 20.0, step: 0.5, help: SharedString::new(), advanced: false })
             .collect();
         ui.set_eq_bands(ModelRc::new(VecModel::from(bands)));
         ui.set_eq_preamp(params_with_step(&[("", "Preamplificador (dB)", -20.0, 20.0)], &[fx.eq_preamp], Some(0.5)));
         ui.set_eq_enabled(fx.eq_enabled);
+        ui.set_autoeq_index(fx.autoeq_index as i32);
+        ui.set_studio_mode(fx.studio_mode);
+        let studio_params = |n: &vlc::StudioNode| {
+            let specs = [
+                ("", "Frecuencia (Hz)", 20.0, 18_000.0, 10.0),
+                ("", "Ganancia (dB)", -18.0, 18.0, 0.5),
+                ("", "Factor Q", 0.2, 10.0, 0.1),
+            ];
+            let vals = [n.freq_hz, n.gain_db, n.q];
+            let vec: Vec<Param> = specs
+                .iter()
+                .zip(vals)
+                .map(|((_, label, min, max, step), value)| Param {
+                    label: (*label).into(),
+                    value,
+                    min: *min,
+                    max: *max,
+                    step: *step,
+                    help: SharedString::new(),
+                    advanced: false,
+                })
+                .collect();
+            ModelRc::new(VecModel::from(vec))
+        };
+        ui.set_studio_node1(studio_params(&fx.studio_nodes[0]));
+        ui.set_studio_node2(studio_params(&fx.studio_nodes[1]));
+        ui.set_studio_node3(studio_params(&fx.studio_nodes[2]));
+        self.refresh_limiter_status();
         ui.set_comp_enabled(fx.compressor_enabled);
         ui.set_comp_params(params(&COMPRESSOR_VARS, &fx.compressor));
         ui.set_spat_enabled(fx.spatializer_enabled);
@@ -1223,6 +1576,14 @@ impl App {
             .iter()
             .position(|p| (p.preamp - fx.eq_preamp).abs() < 0.05 && p.bands.iter().zip(fx.eq_bands).all(|(a, b)| (a - b).abs() < 0.05));
         ui.set_eq_preset_index(preset.map_or(0, |i| i as i32 + 1));
+        // The room picker names the room while its character (everything but intensity) matches.
+        let mut rooms = vec![SharedString::from("Personalizado")];
+        rooms.extend(dsp::spatial::ROOM_PRESETS.iter().map(|(name, _)| SharedString::from(*name)));
+        ui.set_room_presets(ModelRc::new(VecModel::from(rooms)));
+        let room = dsp::spatial::ROOM_PRESETS
+            .iter()
+            .position(|(_, v)| [0, 1, 3, 4].iter().all(|&k| (v[k] - fx.spatializer[k]).abs() < 0.005));
+        ui.set_room_preset_index(room.map_or(0, |i| i as i32 + 1));
         let mut names = vec![SharedString::from("Sin perfil")];
         names.extend(self.settings.effect_profiles.iter().map(|p| SharedString::from(p.name.as_str())));
         ui.set_effect_profiles(ModelRc::new(VecModel::from(names)));
@@ -1234,11 +1595,42 @@ impl App {
         ui.set_effect_profile_index(profile.map_or(0, |i| i as i32 + 1));
     }
 
-    /// Effects apply and are saved as soon as they change: switches included (that rebuilds
-    /// VLC's filter chain, a short hiccup VLC's own checkboxes have too).
+    fn refresh_limiter_status(&self) {
+        let Some(ui) = self.ui() else { return };
+        let vol = if self.connect_remote_active { self.remote_volume } else { self.settings.volume };
+        let active_chain = self.draft.any_active() || (!self.settings.bit_perfect && vol > 100.0);
+        let label = if !active_chain {
+            "Limitador True-Peak en espera (bypass 0 % CPU)".to_string()
+        } else if self.connect_remote_active {
+            "Limitador True-Peak activo en tu PC (techo -0.8 dBTP)".to_string()
+        } else {
+            let gr = dsp::latest_limiter_gr_db();
+            if gr < -0.1 {
+                format!("Limitador True-Peak protegiendo ({gr:.1} dB GR · techo -0.8 dBTP)")
+            } else {
+                "Limitador True-Peak activo (techo -0.8 dBTP · 0.0 dB GR)".to_string()
+            }
+        };
+        ui.set_limiter_status(label.into());
+    }
+
+    /// Effects apply and are saved as soon as they change.
     fn commit_effects(&mut self) {
         self.draft = self.draft.clone().clamped();
         self.draft_rate = self.draft_rate.clamp(0.25, 4.0);
+        self.refresh_limiter_status();
+        if self.connect_remote_active {
+            self.push_effect_choices();
+            if !self.remote_state_synced {
+                return;
+            }
+            self.remote_effects_edited_at = Some(Instant::now());
+            self.send_remote_cmd(connect::RemoteCmd::SetEffects {
+                effects: self.draft.clone(),
+                rate: self.draft_rate,
+            });
+            return;
+        }
         if self.draft != self.settings.effects {
             self.settings.effects = self.draft.clone();
             self.engine.send(Command::Effects(self.settings.effects.clone()));
@@ -1255,6 +1647,7 @@ impl App {
         let fx = &mut self.draft;
         match group {
             "eq" => fx.eq_enabled = on,
+            "studio" => fx.studio_mode = on,
             "comp" => fx.compressor_enabled = on,
             "spat" => fx.spatializer_enabled = on,
             "widen" => fx.widen_enabled = on,
@@ -1263,11 +1656,10 @@ impl App {
             "agc" => fx.agc_enabled = on,
             _ => return,
         }
-        // The switch shows what the app holds: tell it, or a closed and reopened panel would
-        // show the old state.
         if let Some(ui) = self.ui() {
             match group {
                 "eq" => ui.set_eq_enabled(on),
+                "studio" => ui.set_studio_mode(on),
                 "comp" => ui.set_comp_enabled(on),
                 "spat" => ui.set_spat_enabled(on),
                 "widen" => ui.set_widen_enabled(on),
@@ -1279,14 +1671,64 @@ impl App {
         self.commit_effects();
     }
 
+    fn apply_autoeq(&mut self, index: usize) {
+        let clamped = index.min(dsp::autoeq::AUTOEQ_PROFILES.len().saturating_sub(1));
+        if self.draft.autoeq_index == clamped {
+            return;
+        }
+        self.draft.autoeq_index = clamped;
+        if let Some(ui) = self.ui() {
+            ui.set_autoeq_index(clamped as i32);
+        }
+        self.commit_effects();
+        if clamped > 0 {
+            self.notify(format!("AutoEq: {}", dsp::autoeq::AUTOEQ_PROFILES[clamped].name));
+        }
+    }
+
+    fn step_pitch(&mut self, delta_or_zero: f32) {
+        if delta_or_zero == 0.0 {
+            self.draft.pitch = 0.0;
+            self.draft.pitch_enabled = false;
+        } else {
+            let next = ((self.draft.pitch + delta_or_zero).clamp(-12.0, 12.0) * 10.0).round() / 10.0;
+            self.draft.pitch = next;
+            self.draft.pitch_enabled = next.abs() >= 0.05;
+        }
+        self.commit_effects();
+        self.push_effect_models();
+    }
+
     fn effect_changed(&mut self, group: &str, index: usize, value: f32) {
-        // Speed moves in 0.05 / 0.01 steps, everything else (semitones included: 1.1, 1.2…)
-        // in tenths.
-        let value = if group == "rate" { (value * 100.0).round() / 100.0 } else { (value * 10.0).round() / 10.0 };
+        let value = if group == "rate" {
+            (value * 100.0).round() / 100.0
+        } else if matches!(group, "studio1" | "studio2" | "studio3") && index == 0 {
+            value.round()
+        } else {
+            (value * 10.0).round() / 10.0
+        };
         let fx = &mut self.draft;
         let slot = match group {
             "eq" => fx.eq_bands.get_mut(index),
             "preamp" => Some(&mut fx.eq_preamp),
+            "studio1" => match index {
+                0 => Some(&mut fx.studio_nodes[0].freq_hz),
+                1 => Some(&mut fx.studio_nodes[0].gain_db),
+                2 => Some(&mut fx.studio_nodes[0].q),
+                _ => None,
+            },
+            "studio2" => match index {
+                0 => Some(&mut fx.studio_nodes[1].freq_hz),
+                1 => Some(&mut fx.studio_nodes[1].gain_db),
+                2 => Some(&mut fx.studio_nodes[1].q),
+                _ => None,
+            },
+            "studio3" => match index {
+                0 => Some(&mut fx.studio_nodes[2].freq_hz),
+                1 => Some(&mut fx.studio_nodes[2].gain_db),
+                2 => Some(&mut fx.studio_nodes[2].q),
+                _ => None,
+            },
             "comp" => fx.compressor.get_mut(index),
             "spat" => fx.spatializer.get_mut(index),
             "widen" => fx.widen.get_mut(index),
@@ -1301,17 +1743,66 @@ impl App {
             return;
         }
         *slot = value;
-        // A curve shaped by hand is the user's own: remember it apart from the presets.
-        if group == "eq" || group == "preamp" {
-            self.settings.eq_custom = Some(EqCurve { preamp: self.draft.eq_preamp, bands: self.draft.eq_bands });
+        // Auto-enable the corresponding section switch when the user actively moves a parameter slider.
+        let mut switched: Option<(&str, bool)> = None;
+        match group {
+            "eq" | "preamp" if !self.draft.eq_enabled => {
+                self.draft.eq_enabled = true;
+                switched = Some(("eq", true));
+            }
+            "comp" if !self.draft.compressor_enabled => {
+                self.draft.compressor_enabled = true;
+                switched = Some(("comp", true));
+            }
+            "spat" if !self.draft.spatializer_enabled => {
+                self.draft.spatializer_enabled = true;
+                switched = Some(("spat", true));
+            }
+            "widen" if !self.draft.widen_enabled => {
+                self.draft.widen_enabled = true;
+                switched = Some(("widen", true));
+            }
+            "pitch" if value.abs() >= 0.05 && !self.draft.pitch_enabled => {
+                self.draft.pitch_enabled = true;
+                switched = Some(("pitch", true));
+            }
+            "bass" if value > 0.0 && !self.draft.bass_enabled => {
+                self.draft.bass_enabled = true;
+                switched = Some(("bass", true));
+            }
+            "agc" if value > 0.0 && !self.draft.agc_enabled => {
+                self.draft.agc_enabled = true;
+                switched = Some(("agc", true));
+            }
+            _ => {}
         }
-        // The panel is rebuilt from these models each time it opens: keep the moved row in step
-        // (in place, so a slider being dragged isn't recreated), or a reopened panel showed the
-        // value from before (semitones back at 0 while the music played at -4).
+        if group == "eq" || group == "preamp" {
+            let curve = Some(EqCurve { preamp: self.draft.eq_preamp, bands: self.draft.eq_bands });
+            if self.connect_remote_active {
+                self.remote_eq_custom = curve;
+            } else {
+                self.settings.eq_custom = curve;
+            }
+        }
         if let Some(ui) = self.ui() {
+            if let Some((sw, on)) = switched {
+                match sw {
+                    "eq" => ui.set_eq_enabled(on),
+                    "comp" => ui.set_comp_enabled(on),
+                    "spat" => ui.set_spat_enabled(on),
+                    "widen" => ui.set_widen_enabled(on),
+                    "pitch" => ui.set_pitch_enabled(on),
+                    "bass" => ui.set_bass_enabled(on),
+                    "agc" => ui.set_agc_enabled(on),
+                    _ => {}
+                }
+            }
             let model = match group {
                 "eq" => Some(ui.get_eq_bands()),
                 "preamp" => Some(ui.get_eq_preamp()),
+                "studio1" => Some(ui.get_studio_node1()),
+                "studio2" => Some(ui.get_studio_node2()),
+                "studio3" => Some(ui.get_studio_node3()),
                 "comp" => Some(ui.get_comp_params()),
                 "spat" => Some(ui.get_spat_params()),
                 "widen" => Some(ui.get_widen_params()),
@@ -1322,7 +1813,11 @@ impl App {
                 _ => None,
             };
             if let Some(model) = model {
-                let row = if matches!(group, "eq" | "comp" | "spat" | "widen") { index } else { 0 };
+                let row = if matches!(group, "eq" | "comp" | "spat" | "widen" | "studio1" | "studio2" | "studio3") {
+                    index
+                } else {
+                    0
+                };
                 if let Some(mut param) = model.row_data(row) {
                     if param.value != value {
                         param.value = value;
@@ -1336,8 +1831,13 @@ impl App {
 
     /// 0 is "Personalizado" (the user's own curve), then VLC's presets.
     fn apply_preset(&mut self, index: usize) {
+        let custom_ref = if self.connect_remote_active {
+            &self.remote_eq_custom
+        } else {
+            &self.settings.eq_custom
+        };
         let curve = match index {
-            0 => match &self.settings.eq_custom {
+            0 => match custom_ref {
                 Some(custom) => custom.clone(),
                 None => return self.push_effect_choices(),
             },
@@ -1347,8 +1847,15 @@ impl App {
             },
         };
         // The first preset tried keeps the curve that was there (if it was a hand-made one).
-        if self.settings.eq_custom.is_none() && index != 0 && !self.is_preset_curve() {
-            self.settings.eq_custom = Some(EqCurve { preamp: self.draft.eq_preamp, bands: self.draft.eq_bands });
+        if index != 0 && !self.is_preset_curve() {
+            let saved = Some(EqCurve { preamp: self.draft.eq_preamp, bands: self.draft.eq_bands });
+            if self.connect_remote_active {
+                if self.remote_eq_custom.is_none() {
+                    self.remote_eq_custom = saved;
+                }
+            } else if self.settings.eq_custom.is_none() {
+                self.settings.eq_custom = saved;
+            }
         }
         self.draft.eq_bands = curve.bands;
         self.draft.eq_preamp = curve.preamp;
@@ -1361,6 +1868,23 @@ impl App {
         let fx = &self.draft;
         let flat = fx.eq_bands.iter().all(|b| b.abs() < 0.05);
         flat || self.presets.iter().any(|p| p.bands.iter().zip(fx.eq_bands).all(|(a, b)| (a - b).abs() < 0.05))
+    }
+
+    /// «Ambiente»: 0 is "Personalizado" (keeps the user's own values), then the ready-made rooms.
+    /// Picking a room turns the effect on; an intensity already chosen is kept, as on a hi-fi
+    /// where the room selector and the level knob are separate.
+    fn apply_room_preset(&mut self, index: usize) {
+        let Some((_, room)) = index.checked_sub(1).and_then(|i| dsp::spatial::ROOM_PRESETS.get(i)) else {
+            return self.push_effect_choices();
+        };
+        let mut values = *room;
+        if self.draft.spatializer_enabled {
+            values[2] = self.draft.spatializer[2];
+        }
+        self.draft.spatializer = values;
+        self.draft.spatializer_enabled = true;
+        self.commit_effects();
+        self.push_effect_models();
     }
 
     /// 0 is "Sin perfil" (nothing to load), then the saved profiles.
@@ -1462,6 +1986,16 @@ impl App {
         ui.set_set_visualizer_soft(s.visualizer_soft);
         ui.set_set_island_spectrum(s.island_spectrum);
         ui.set_set_update_auto(s.update_auto);
+        ui.set_set_bit_perfect(s.bit_perfect);
+        let dev_idx = if s.output_device.is_empty() {
+            0
+        } else {
+            self.output_device_ids
+                .iter()
+                .position(|id| id == &s.output_device)
+                .map_or(0, |i| i as i32 + 1)
+        };
+        ui.set_set_output_device(dev_idx);
         #[cfg(feature = "desktop")]
         {
             self.island.set_movable(s.island_movable);
@@ -1607,6 +2141,15 @@ impl App {
                 self.settings.connect_enabled = value;
                 self.sync_connect_server();
             }
+            "bit-perfect" => {
+                self.settings.bit_perfect = value;
+                self.engine.send(Command::BitPerfect(value));
+                self.notify(if value {
+                    "Modo Bit-Perfect activado (bypass directo cuando los efectos están apagados)".into()
+                } else {
+                    "Modo Bit-Perfect desactivado".into()
+                });
+            }
             "opus" => {
                 self.settings.prefer_opus = value;
                 // Queued YouTube tracks switch format too, starting with the next one.
@@ -1687,6 +2230,20 @@ impl App {
             #[cfg(feature = "desktop")]
             island::place(&self.island, self.island_placement());
             self.persist_soon();
+            return;
+        }
+        if key == "output-device" {
+            let chosen = if value <= 0 {
+                None
+            } else {
+                self.output_device_ids.get((value - 1) as usize).cloned()
+            };
+            self.settings.output_device = chosen.clone().unwrap_or_default();
+            self.engine.send(Command::Device(chosen.clone()));
+            self.persist_soon();
+            self.push_settings();
+            let label = chosen.unwrap_or_else(|| "Predeterminado del sistema".into());
+            self.notify(format!("Salida de audio: {label}"));
         }
     }
 
@@ -1956,6 +2513,64 @@ impl App {
             let _ = ui.show();
             ui.window().set_minimized(false);
         }
+        self.update_spectrum();
+        self.render();
+        self.render_queue();
+    }
+
+    /// Releases decoded UI cover textures and sleeps FFT/shader timers when Koda moves to
+    /// background (Android `onStop` / `onTrimMemory(level >= 20)` or Windows close-to-tray),
+    /// shrinking background RAM by tens of megabytes while keeping audio playback uninterrupted.
+    fn trim_memory(&mut self, level: i32) {
+        // Ignore Android `TRIM_MEMORY_RUNNING_*` (5, 10, 15) hints fired while UI is actively visible.
+        if level < 20 {
+            return;
+        }
+        let keep_local = self
+            .index
+            .and_then(|i| self.queue.get(i))
+            .map(|t| t.art_key.clone());
+        let keep_remote = self.connect_cover_url.as_ref().map(|u| format!("remote:{u}"));
+        let mut preserved = Vec::new();
+        for key in [keep_local, keep_remote].into_iter().flatten() {
+            if let Some(val) = self.art.remove(&key) {
+                preserved.push((key, val));
+            }
+        }
+        self.art.clear();
+        self.art_lru.clear();
+        self.art_requested.clear();
+        for (k, v) in preserved {
+            if v.is_some() {
+                self.art_lru.push_back(k.clone());
+            }
+            self.art_requested.insert(k.clone());
+            self.art.insert(k, v);
+        }
+        self.large_art_for = None;
+        #[cfg(target_os = "android")]
+        {
+            self.analyser = None;
+            self.spectrum_timer.stop();
+        }
+        #[cfg(not(target_os = "android"))]
+        if !self.big_picture {
+            self.update_spectrum();
+        }
+    }
+
+    #[allow(dead_code)]
+    fn on_foreground(&mut self) {
+        self.update_spectrum();
+        if self.big_picture && self.large_art_for.is_none() {
+            self.load_large_art();
+        }
+        if self.art_lru.len() <= 2 {
+            self.render();
+            if !self.connect_remote_active {
+                self.render_queue();
+            }
+        }
     }
 
     fn system_back(&mut self) -> bool {
@@ -2000,7 +2615,12 @@ impl App {
 
     fn set_big_picture(&mut self, on: bool) {
         let Some(ui) = self.ui() else { return };
-        if on && self.index.is_none() {
+        let has_remote_track = self.connect_remote_active
+            && self
+                .last_remote_state
+                .as_ref()
+                .is_some_and(|st| !st.title.is_empty() || !st.queue.is_empty());
+        if on && self.index.is_none() && !has_remote_track {
             return self.notify("Reproduce algo para verlo en pantalla completa".into());
         }
         self.big_picture = on;
@@ -2016,7 +2636,9 @@ impl App {
         if on {
             self.load_large_art();
             self.push_up_next();
-            self.ensure_lyrics();
+            if !self.connect_remote_active {
+                self.ensure_lyrics();
+            }
         }
         #[cfg(feature = "desktop")]
         self.update_island();
@@ -2025,8 +2647,20 @@ impl App {
 
     /// Full-size cover and backdrop of the current track, decoded on a worker thread.
     fn load_large_art(&mut self) {
-        let Some(track) = self.index.and_then(|i| self.queue.get(i)).cloned() else { return };
-        if self.large_art_for.as_deref() == Some(track.art_key.as_str()) {
+        let (art_key, art_source) = if self.connect_remote_active {
+            let Some(url) = self.connect_cover_url.clone().filter(|u| u.starts_with("https://")) else {
+                if let Some(ui) = self.ui() {
+                    ui.set_has_big_cover(false);
+                    ui.set_has_backdrop(false);
+                }
+                return;
+            };
+            (format!("remote:{url}"), ArtSource::Url(url))
+        } else {
+            let Some(track) = self.index.and_then(|i| self.queue.get(i)).cloned() else { return };
+            (track.art_key, track.art)
+        };
+        if self.large_art_for.as_deref() == Some(art_key.as_str()) {
             // Already loaded (or on its way, and then it reaches the mini player by itself).
             #[cfg(feature = "desktop")]
             if let Some(ui) = self.ui().filter(|ui| ui.get_has_big_cover()) {
@@ -2034,8 +2668,8 @@ impl App {
             }
             return;
         }
-        self.large_art_for = Some(track.art_key.clone());
-        let (key, source) = (track.art_key, track.art);
+        self.large_art_for = Some(art_key.clone());
+        let (key, source) = (art_key, art_source);
         std::thread::spawn(move || {
             let large = art::load_large(&source);
             let _ = slint::invoke_from_event_loop(move || {
@@ -2240,6 +2874,18 @@ impl App {
     /// The next tracks in play order (up to 30, scrollable), for Big Picture.
     fn push_up_next(&self) {
         let Some(ui) = self.ui() else { return };
+        if self.connect_remote_active {
+            let cur = self
+                .last_remote_state
+                .as_ref()
+                .and_then(|st| st.queue.iter().position(|e| e.playing));
+            let total = self.queue_entries.row_count();
+            let rows: Vec<Entry> = cur
+                .map(|p| (p + 1..(p + 31).min(total)).filter_map(|row| self.queue_entries.row_data(row)).collect())
+                .unwrap_or_default();
+            ui.set_up_next(ModelRc::new(VecModel::from(rows)));
+            return;
+        }
         let position = self.index.and_then(|current| self.order.iter().position(|&i| i == current));
         let rows: Vec<Entry> = position
             .map(|p| (p + 1..(p + 31).min(self.order.len())).filter_map(|row| self.queue_entries.row_data(row)).collect())
@@ -2248,6 +2894,16 @@ impl App {
     }
 
     fn play_up_next(&mut self, offset: usize) {
+        if self.connect_remote_active {
+            if let Some(cur) = self
+                .last_remote_state
+                .as_ref()
+                .and_then(|st| st.queue.iter().position(|e| e.playing))
+            {
+                self.send_remote_cmd(connect::RemoteCmd::QueueActivate(cur + 1 + offset));
+            }
+            return;
+        }
         let position = self.index.and_then(|current| self.order.iter().position(|&i| i == current));
         if let Some(&next) = position.and_then(|p| self.order.get(p + 1 + offset)) {
             self.play_index(next);
@@ -4251,19 +4907,24 @@ impl App {
 
     fn set_volume(&mut self, volume: f32) {
         if self.connect_remote_active {
-            let v = volume.clamp(0.0, 150.0).round();
+            let v = volume.clamp(0.0, 200.0).round();
+            self.remote_volume = v;
+            self.remote_volume_edited_at = Some(Instant::now());
             if let Some(ui) = self.ui() {
                 ui.set_volume(v);
             }
+            #[cfg(target_os = "android")]
+            android::set_remote_volume_state(true, v as i32);
             self.send_remote_cmd(connect::RemoteCmd::Volume(v));
             return;
         }
-        let volume = volume.clamp(0.0, 100.0).round();
+        let volume = volume.clamp(0.0, 200.0).round();
         self.settings.volume = volume;
         self.engine.send(Command::Volume(self.output_volume(volume) * self.duck_level));
         if let Some(ui) = self.ui() {
             ui.set_volume(volume);
         }
+        self.refresh_limiter_status();
         self.persist_soon();
     }
 
@@ -4751,9 +5412,63 @@ impl App {
 
     // ---- the queue panel ---------------------------------------------------------------------
 
+    fn remote_queue_track(&mut self, row: usize) -> Option<Track> {
+        let entry = self.last_remote_state.as_ref()?.queue.get(row)?.clone();
+        if let Some(id) = &entry.yt_id {
+            let yt = YtTrack {
+                id: id.clone(),
+                title: entry.title.clone(),
+                artist: entry.artist.clone(),
+                album: entry.album.clone(),
+                duration: entry.duration,
+                thumbnail: entry.cover_url.clone(),
+                artist_id: None,
+            };
+            return Some(self.yt_track(&yt));
+        }
+        if let Some(path) = self.match_fingerprint_path(&entry.artist, &entry.title, entry.duration) {
+            let known = self.library_map();
+            return Some(Track::from_path(&path, &known));
+        }
+        None
+    }
+
     /// A queue row's menu: "a continuación" and "quitar" move or drop it in the queue itself;
     /// everything else is the song's own menu.
     fn queue_action(&mut self, row: usize, action: &str) {
+        if self.connect_remote_active {
+            match action {
+                "play-next" => {
+                    self.send_remote_cmd(connect::RemoteCmd::QueuePlayNext(row));
+                    self.notify("Movida a continuación en tu PC".into());
+                }
+                "remove-queue" => {
+                    self.send_remote_cmd(connect::RemoteCmd::QueueRemove(row));
+                }
+                other => {
+                    if let Some(track) = self.remote_queue_track(row) {
+                        self.track_action(track, other);
+                    } else if other == "copy" {
+                        if let Some(e) = self.last_remote_state.as_ref().and_then(|st| st.queue.get(row)) {
+                            let label = format!("{} - {}", e.artist, e.title);
+                            #[cfg(feature = "desktop")]
+                            if arboard::Clipboard::new().and_then(|mut c| c.set_text(label)).is_ok() {
+                                self.notify("Copiado al portapapeles".into());
+                            }
+                            #[cfg(target_os = "android")]
+                            if android::copy_to_clipboard(&label).is_ok() {
+                                self.notify("Copiado al portapapeles".into());
+                            }
+                            #[cfg(all(not(feature = "desktop"), not(target_os = "android")))]
+                            let _ = label;
+                        }
+                    } else {
+                        self.notify("Sincroniza o descarga esta pista local de tu PC para usar esta opción en el móvil".into());
+                    }
+                }
+            }
+            return;
+        }
         let Some(&index) = self.order.get(row) else { return };
         match action {
             "play-next" => {
@@ -4785,12 +5500,35 @@ impl App {
 
     /// A row dragged to a new place in the queue.
     fn queue_move(&mut self, from: usize, to: usize) {
+        if self.connect_remote_active {
+            if from != to {
+                self.send_remote_cmd(connect::RemoteCmd::QueueMove { from, to });
+            }
+            return;
+        }
         if from >= self.order.len() || to >= self.order.len() || from == to {
             return;
         }
         let item = self.order.remove(from);
         self.order.insert(to, item);
         self.queue_changed();
+    }
+
+    fn queue_clear(&mut self) {
+        if self.connect_remote_active {
+            self.send_remote_cmd(connect::RemoteCmd::QueueClear);
+            self.notify("Cola vaciada en tu PC".into());
+            return;
+        }
+        if let Some(current) = self.index {
+            self.order.retain(|&i| i == current);
+            self.queue_changed();
+            self.notify("Cola vaciada (queda la canción actual)".into());
+        } else {
+            self.queue.clear();
+            self.order.clear();
+            self.render_queue();
+        }
     }
 
     fn queue_changed(&mut self) {
@@ -4801,6 +5539,14 @@ impl App {
     }
 
     fn queue_to_playlist(&mut self, row: usize, playlist: i32) {
+        if self.connect_remote_active {
+            if let Some(track) = self.remote_queue_track(row) {
+                self.add_to_playlist(vec![track], playlist);
+            } else {
+                self.notify("Usa «Sincronizar ahora» para traer listas locales de tu PC".into());
+            }
+            return;
+        }
         if let Some(track) = self.order.get(row).and_then(|&i| self.queue.get(i)).cloned() {
             self.add_to_playlist(vec![track], playlist);
         }
@@ -5327,30 +6073,50 @@ impl App {
     }
 
     fn rebuild_fingerprints(&mut self) {
-        self.fingerprints = self
-            .songs
-            .iter()
-            .filter(|s| !s.title.is_empty())
-            .map(|s| (fingerprint(&s.artist, &s.title), s.path.clone()))
-            .collect();
+        let mut map: HashMap<String, Vec<(PathBuf, f64)>> = HashMap::new();
+        for s in self.songs.iter().filter(|s| !s.title.is_empty()) {
+            map.entry(fingerprint(&s.artist, &s.title))
+                .or_default()
+                .push((s.path.clone(), s.duration));
+        }
+        self.fingerprints = map;
         self.downloads.retain(|_, path| path.is_file());
     }
 
+    fn match_fingerprint_path(&self, artist: &str, title: &str, expected_duration: f64) -> Option<PathBuf> {
+        let candidates = self.fingerprints.get(&fingerprint(artist, title))?;
+        if expected_duration > 0.0 {
+            // Prefer the closest duration within a 10 s tolerance so extended/short edits with
+            // identical bare tags never collide with a different-length version.
+            candidates
+                .iter()
+                .filter(|(p, dur)| p.is_file() && (*dur <= 0.0 || (*dur - expected_duration).abs() <= 10.0))
+                .min_by(|(_, a), (_, b)| {
+                    let da = if *a > 0.0 { (*a - expected_duration).abs() } else { 5.0 };
+                    let db = if *b > 0.0 { (*b - expected_duration).abs() } else { 5.0 };
+                    da.total_cmp(&db)
+                })
+                .map(|(p, _)| p.clone())
+        } else {
+            candidates.iter().find(|(p, _)| p.is_file()).map(|(p, _)| p.clone())
+        }
+    }
+
     /// The user's own copy of a YouTube track, if there is one: what Koda saved (exact), or a
-    /// library file with the same artist and title.
-    fn local_copy(&self, id: &str, artist: &str, title: &str) -> Option<PathBuf> {
+    /// library file with the same artist, version-aware title, and compatible duration.
+    fn local_copy(&self, id: &str, artist: &str, title: &str, expected_duration: f64) -> Option<PathBuf> {
         self.downloads
             .get(id)
             .filter(|p| p.is_file())
             .cloned()
-            .or_else(|| self.fingerprints.get(&fingerprint(artist, title)).cloned())
+            .or_else(|| self.match_fingerprint_path(artist, title, expected_duration))
     }
 
     /// A YouTube result as a track: played from disk (instantly, offline) when already saved.
     fn yt_track(&mut self, result: &YtTrack) -> Track {
         let mut track = Track::from_yt(result, self.settings.prefer_opus);
-        if let Some(path) = self.local_copy(&result.id, &result.artist, &result.title) {
-            self.yt_ids.insert(path.clone(), result.id.clone());
+        if let Some(path) = self.local_copy(&result.id, &result.artist, &result.title, result.duration) {
+            self.yt_ids.entry(path.clone()).or_insert_with(|| result.id.clone());
             track.source = Source::File(path);
             track.downloaded = true;
         }
@@ -5391,7 +6157,7 @@ impl App {
             }
             return;
         };
-        if let Some(path) = self.local_copy(&id, &track.artist, &track.title) {
+        if let Some(path) = self.local_copy(&id, &track.artist, &track.title, track.duration) {
             if explicit {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.notify(format!("Ya está en tu música: {name}"));
@@ -5454,7 +6220,7 @@ impl App {
         let prefer_opus = self.settings.prefer_opus;
         let mut jobs = Vec::new();
         for yt in &list.tracks {
-            if self.local_copy(&yt.id, &yt.artist, &yt.title).is_none() {
+            if self.local_copy(&yt.id, &yt.artist, &yt.title, yt.duration).is_none() {
                 let meta = youtube::SaveMeta {
                     title: yt.title.clone(),
                     artist: yt.artist.clone(),
@@ -5569,35 +6335,79 @@ impl App {
         }
     }
 
+    fn track_to_remote_spec(&self, track: &Track) -> connect::RemoteTrackSpec {
+        let yt_id = match &track.source {
+            Source::YouTube { id, .. } => Some(id.clone()),
+            Source::File(path) => self.yt_ids.get(path).cloned().or_else(|| {
+                self.downloads.iter().find(|(_, p)| *p == path).map(|(id, _)| id.clone())
+            }),
+        };
+        let thumbnail = match &track.art {
+            ArtSource::Url(u) if !u.is_empty() => Some(u.clone()),
+            _ => None,
+        };
+        connect::RemoteTrackSpec {
+            yt_id,
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            duration: track.duration,
+            thumbnail,
+        }
+    }
+
+    fn resolve_remote_spec(&mut self, spec: connect::RemoteTrackSpec) -> Option<Track> {
+        let spec = spec.sanitized()?;
+        if let Some(id) = spec.yt_id {
+            let yt = YtTrack {
+                id,
+                title: spec.title,
+                artist: spec.artist,
+                album: spec.album,
+                duration: spec.duration,
+                thumbnail: spec.thumbnail,
+                artist_id: None,
+            };
+            Some(self.yt_track(&yt))
+        } else if let Some(local_path) = self.match_fingerprint_path(&spec.artist, &spec.title, spec.duration) {
+            let library = self.library_map();
+            let item = Item::Local {
+                path: local_path,
+                title: spec.title,
+                artist: spec.artist,
+                album: spec.album,
+                duration: spec.duration,
+                art_key: String::new(),
+            };
+            let t = Track::from_item(&item, self.settings.prefer_opus, &library);
+            drop(library);
+            Some(t)
+        } else {
+            None
+        }
+    }
+
     fn play_list(&mut self, tracks: Vec<Track>, start: usize, shuffled: bool) {
         if tracks.is_empty() {
             return;
         }
         if self.connect_remote_active {
-            let pick = if shuffled {
-                (random_seed() % tracks.len() as u64) as usize
-            } else {
-                start.min(tracks.len() - 1)
-            };
-            let track = &tracks[pick];
-            let yt_id = match &track.source {
-                Source::YouTube { id, .. } => Some(id.clone()),
-                Source::File(path) => self.yt_ids.get(path).cloned().or_else(|| {
-                    self.downloads.iter().find(|(_, p)| *p == path).map(|(id, _)| id.clone())
-                }),
-            };
-            let thumbnail = match &track.art {
-                ArtSource::Url(u) if !u.is_empty() => Some(u.clone()),
-                _ => None,
-            };
-            self.notify(format!("Enviando a PC: «{}»", track.title));
-            self.send_remote_cmd(connect::RemoteCmd::PlayTrack {
-                yt_id,
-                title: track.title.clone(),
-                artist: track.artist.clone(),
-                album: track.album.clone(),
-                duration: track.duration,
-                thumbnail,
+            let bounded_start = start.min(tracks.len() - 1);
+            // Send a window of up to 250 tracks centered around `start` so tapping a track in an
+            // album or playlist transfers the whole listening queue to the PC cleanly.
+            let win_from = bounded_start.saturating_sub(40);
+            let win_to = (win_from + 250).min(tracks.len());
+            let rel_start = bounded_start - win_from;
+            let specs: Vec<connect::RemoteTrackSpec> = tracks[win_from..win_to]
+                .iter()
+                .map(|t| self.track_to_remote_spec(t))
+                .collect();
+            let chosen_title = tracks[bounded_start].title.clone();
+            self.notify(format!("Reproduciendo en PC: «{chosen_title}»"));
+            self.send_remote_cmd(connect::RemoteCmd::PlayTracks {
+                tracks: specs,
+                start: rel_start,
+                shuffled,
             });
             return;
         }
@@ -5620,6 +6430,20 @@ impl App {
         if tracks.is_empty() {
             return;
         }
+        if self.connect_remote_active {
+            let n = tracks.len().min(150);
+            let specs: Vec<connect::RemoteTrackSpec> = tracks
+                .iter()
+                .take(150)
+                .map(|t| self.track_to_remote_spec(t))
+                .collect();
+            self.send_remote_cmd(connect::RemoteCmd::EnqueueTracks {
+                mode: connect::EnqueueMode::PlayNext,
+                tracks: specs,
+            });
+            self.notify(format!("{} a continuación en tu PC", count(n, "canción", "canciones")));
+            return;
+        }
         let Some(current) = self.index else {
             return self.play_list(tracks, 0, false);
         };
@@ -5636,6 +6460,20 @@ impl App {
 
     fn append(&mut self, tracks: Vec<Track>) {
         if tracks.is_empty() {
+            return;
+        }
+        if self.connect_remote_active {
+            let n = tracks.len().min(150);
+            let specs: Vec<connect::RemoteTrackSpec> = tracks
+                .iter()
+                .take(150)
+                .map(|t| self.track_to_remote_spec(t))
+                .collect();
+            self.send_remote_cmd(connect::RemoteCmd::EnqueueTracks {
+                mode: connect::EnqueueMode::AddToQueue,
+                tracks: specs,
+            });
+            self.notify(format!("{} en la cola de tu PC", count(n, "canción añadida", "canciones añadidas")));
             return;
         }
         if self.index.is_none() {
@@ -6033,6 +6871,32 @@ impl App {
             ArtSource::Url(u) if u.starts_with("https://") => Some(u.clone()),
             _ => None,
         });
+        // Cap serialized queue snapshot to 200 items so LAN polls stay tiny (`< 16 KB`).
+        let queue: Vec<connect::RemoteQueueEntry> = self
+            .order
+            .iter()
+            .take(200)
+            .filter_map(|&idx| {
+                let t = self.queue.get(idx)?;
+                let yt_id = match &t.source {
+                    Source::YouTube { id, .. } => Some(id.clone()),
+                    Source::File(p) => self.yt_ids.get(p).cloned(),
+                };
+                let cover = match &t.art {
+                    ArtSource::Url(u) if u.starts_with("https://") => Some(u.clone()),
+                    _ => None,
+                };
+                Some(connect::RemoteQueueEntry {
+                    title: t.title.clone(),
+                    artist: t.artist.clone(),
+                    album: t.album.clone(),
+                    duration: t.duration,
+                    playing: self.index == Some(idx),
+                    yt_id,
+                    cover_url: cover,
+                })
+            })
+            .collect();
         connect::RemoteState {
             host_name: self.connect_store.host_name.clone(),
             title: track.map(|t| t.title.clone()).unwrap_or_else(|| "Nada en reproducción".into()),
@@ -6045,6 +6909,9 @@ impl App {
             volume: self.settings.volume,
             shuffle: self.settings.shuffle,
             repeat_mode: self.settings.repeat,
+            effects: Some(self.settings.effects.clone()),
+            rate: self.settings.rate,
+            queue,
         }
     }
 
@@ -6074,10 +6941,11 @@ impl App {
                     connect::RemoteCmd::Volume(v) => {
                         let v = v.clamp(0.0, 200.0).round();
                         self.settings.volume = v;
-                        self.engine.send(Command::Volume(v / 100.0));
+                        self.engine.send(Command::Volume(self.output_volume(v) * self.duck_level));
                         if let Some(ui) = self.ui() {
                             ui.set_volume(v);
                         }
+                        self.refresh_limiter_status();
                         self.persist_soon();
                     }
                     connect::RemoteCmd::ToggleShuffle => self.toggle_shuffle(),
@@ -6095,7 +6963,7 @@ impl App {
                             };
                             let t = self.yt_track(&yt);
                             self.play_list(vec![t], 0, false);
-                        } else if let Some(local_path) = self.fingerprints.get(&fingerprint(&artist, &title)).cloned() {
+                        } else if let Some(local_path) = self.match_fingerprint_path(&artist, &title, duration) {
                             let library = self.library_map();
                             let item = Item::Local {
                                 path: local_path,
@@ -6126,6 +6994,67 @@ impl App {
                             }
                         }
                     }
+                    connect::RemoteCmd::PlayTracks { tracks, start, shuffled } => {
+                        let mut resolved = Vec::new();
+                        let mut picked_local = 0usize;
+                        for (i, raw) in tracks.into_iter().take(250).enumerate() {
+                            if let Some(t) = self.resolve_remote_spec(raw) {
+                                if i < start {
+                                    picked_local += 1;
+                                }
+                                resolved.push(t);
+                            }
+                        }
+                        if !resolved.is_empty() {
+                            self.play_list(resolved, picked_local, shuffled);
+                        }
+                    }
+                    connect::RemoteCmd::EnqueueTracks { mode, tracks } => {
+                        let mut resolved = Vec::new();
+                        for raw in tracks.into_iter().take(150) {
+                            if let Some(t) = self.resolve_remote_spec(raw) {
+                                resolved.push(t);
+                            }
+                        }
+                        if !resolved.is_empty() {
+                            match mode {
+                                connect::EnqueueMode::PlayNext => self.insert_next(resolved),
+                                connect::EnqueueMode::AddToQueue => self.append(resolved),
+                            }
+                        }
+                    }
+                    connect::RemoteCmd::QueueActivate(row) => {
+                        if let Some(&idx) = self.order.get(row) {
+                            self.play_index(idx);
+                        }
+                    }
+                    connect::RemoteCmd::QueueRemove(row) => {
+                        self.queue_action(row, "remove-queue");
+                    }
+                    connect::RemoteCmd::QueuePlayNext(row) => {
+                        self.queue_action(row, "play-next");
+                    }
+                    connect::RemoteCmd::QueueMove { from, to } => {
+                        self.queue_move(from, to);
+                    }
+                    connect::RemoteCmd::QueueClear => {
+                        self.queue_clear();
+                    }
+                    connect::RemoteCmd::SetEffects { effects, rate } => {
+                        let fx = effects.clamped();
+                        let r = (rate.clamp(0.25, 4.0) * 100.0).round() / 100.0;
+                        self.draft = fx.clone();
+                        self.draft_rate = r;
+                        if !self.is_preset_curve() {
+                            self.settings.eq_custom = Some(EqCurve { preamp: fx.eq_preamp, bands: fx.eq_bands });
+                        }
+                        self.settings.effects = fx.clone();
+                        self.settings.rate = r;
+                        self.engine.send(Command::Effects(fx));
+                        self.engine.send(Command::Rate(r));
+                        self.push_effect_models();
+                        self.persist_soon();
+                    }
                 }
                 connect::RpcResponse::Ack(self.remote_state_snapshot())
             }
@@ -6149,9 +7078,7 @@ impl App {
         match item {
             Item::Local { title, artist, album, duration, art_key, .. } => {
                 let resolved_path = self
-                    .fingerprints
-                    .get(&fingerprint(&artist, &title))
-                    .cloned()
+                    .match_fingerprint_path(&artist, &title, duration)
                     .unwrap_or_default();
                 let resolved_art = if art_key.is_empty() && !album.is_empty() {
                     format!("{}\u{1f}{}", normalize(&artist), normalize(&album))
@@ -6384,11 +7311,19 @@ impl App {
         }
         self.connect_remote_active = active;
         self.connect_poll_failures = 0;
+        self.remote_effects_edited_at = None;
+        self.remote_volume_edited_at = None;
+        self.remote_state_synced = false;
+        self.remote_media_sig.clear();
         if active {
+            self.remote_volume = self.settings.volume;
+            self.remote_eq_custom = None;
             // Pause local audio on the phone while controlling the PC.
             if self.playing {
                 self.engine.send(Command::Pause);
             }
+            #[cfg(target_os = "android")]
+            android::set_remote_volume_state(true, self.remote_volume.round() as i32);
             self.poll_remote_state();
             self.connect_poll_timer.start(TimerMode::Repeated, Duration::from_millis(800), || {
                 with_app(App::poll_remote_state);
@@ -6396,8 +7331,77 @@ impl App {
         } else {
             self.connect_poll_timer.stop();
             self.connect_cover_url = None;
+            self.last_remote_state = None;
+            self.remote_eq_custom = None;
+            self.remote_queue_art_keys.clear();
+            #[cfg(target_os = "android")]
+            android::set_remote_volume_state(false, self.settings.volume.round() as i32);
+            // Restore phone's own local EQ/Effects, transport state, volume, and active track immediately.
+            self.draft = self.settings.effects.clone();
+            self.draft_rate = self.settings.rate;
+            self.push_effect_models();
+            self.push_settings();
+            if let Some(ui) = self.ui() {
+                ui.set_volume(self.settings.volume);
+                ui.set_playing(self.playing);
+                ui.global::<Spin>().set_playing(self.playing);
+                ui.set_shuffle(self.settings.shuffle);
+                ui.set_repeat_mode(self.settings.repeat);
+            }
+            if let Some(local_idx) = self.index {
+                self.set_current(local_idx);
+                if let Some(ui) = self.ui() {
+                    ui.set_position(self.position as f32);
+                    ui.set_duration(self.duration.max(1.0) as f32);
+                    ui.set_position_text(library::format_time(self.position).into());
+                    ui.set_duration_text(library::format_time(self.duration).into());
+                }
+            } else {
+                if self.big_picture {
+                    self.set_big_picture(false);
+                }
+                if let Some(ui) = self.ui() {
+                    ui.set_has_now(false);
+                    ui.set_has_now_cover(false);
+                    ui.set_now_title("Nada en reproducción".into());
+                    ui.set_now_artist("Elige una canción para empezar".into());
+                    ui.set_position(0.0);
+                    ui.set_duration(1.0);
+                    ui.set_position_text("0:00".into());
+                    ui.set_duration_text("0:00".into());
+                }
+            }
+            self.render_queue();
+            #[cfg(any(feature = "desktop", target_os = "android"))]
+            self.update_system_media();
         }
         self.push_connect();
+    }
+
+    #[allow(dead_code)]
+    fn remote_volume_step(&mut self, delta: f32) {
+        if !self.connect_remote_active {
+            return;
+        }
+        let next = (self.remote_volume + delta).clamp(0.0, 200.0).round();
+        self.remote_volume_set(next);
+    }
+
+    #[allow(dead_code)]
+    fn remote_volume_set(&mut self, volume: f32) {
+        if !self.connect_remote_active {
+            return;
+        }
+        let v = volume.clamp(0.0, 200.0).round();
+        self.remote_volume = v;
+        self.remote_volume_edited_at = Some(Instant::now());
+        if let Some(ui) = self.ui() {
+            ui.set_volume(v);
+        }
+        #[cfg(target_os = "android")]
+        android::set_remote_volume_state(true, v as i32);
+        self.notify(format!("Volumen PC: {v:.0} %"));
+        self.send_remote_cmd(connect::RemoteCmd::Volume(v));
     }
 
     fn send_remote_cmd(&mut self, cmd: connect::RemoteCmd) {
@@ -6405,19 +7409,28 @@ impl App {
             self.connect_set_remote(false);
             return;
         };
-        std::thread::spawn(move || {
-            let res = connect::send_rpc(&target, connect::RpcRequest::Command(cmd), Duration::from_secs(5));
-            let _ = slint::invoke_from_event_loop(move || {
-                with_app(|app| match res {
-                    Ok(connect::RpcResponse::Ack(st)) | Ok(connect::RpcResponse::State(st)) => {
-                        app.connect_poll_failures = 0;
-                        app.apply_remote_state(st);
-                    }
-                    Ok(_) => {}
-                    Err(err) => app.notify(format!("Control remoto: {err}")),
+        connect::enqueue_rpc(
+            target,
+            connect::RpcRequest::Command(cmd),
+            Duration::from_secs(5),
+            move |res| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(|app| {
+                        if !app.connect_remote_active {
+                            return;
+                        }
+                        match res {
+                            Ok(connect::RpcResponse::Ack(st)) | Ok(connect::RpcResponse::State(st)) => {
+                                app.connect_poll_failures = 0;
+                                app.apply_remote_state(st);
+                            }
+                            Ok(_) => {}
+                            Err(err) => app.notify(format!("Control remoto: {err}")),
+                        }
+                    });
                 });
-            });
-        });
+            },
+        );
     }
 
     fn poll_remote_state(&mut self) {
@@ -6429,66 +7442,326 @@ impl App {
             return;
         };
         self.connect_poll_busy = true;
-        std::thread::spawn(move || {
-            let res = connect::send_rpc(&target, connect::RpcRequest::GetState, Duration::from_millis(2200));
-            let _ = slint::invoke_from_event_loop(move || {
-                with_app(|app| {
-                    app.connect_poll_busy = false;
-                    if !app.connect_remote_active {
-                        return;
-                    }
-                    match res {
-                        Ok(connect::RpcResponse::State(st)) => {
-                            app.connect_poll_failures = 0;
-                            app.apply_remote_state(st);
+        connect::enqueue_rpc(
+            target,
+            connect::RpcRequest::GetState,
+            Duration::from_millis(2200),
+            move |res| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(|app| {
+                        app.connect_poll_busy = false;
+                        if !app.connect_remote_active {
+                            return;
                         }
-                        Ok(_) => {}
-                        Err(_) => {
-                            app.connect_poll_failures += 1;
-                            if app.connect_poll_failures >= 5 {
-                                app.connect_set_remote(false);
-                                app.notify("Se perdió la conexión con Koda en tu PC".into());
+                        match res {
+                            Ok(connect::RpcResponse::State(st)) => {
+                                app.connect_poll_failures = 0;
+                                app.apply_remote_state(st);
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                app.connect_poll_failures += 1;
+                                if app.connect_poll_failures >= 5 {
+                                    app.connect_set_remote(false);
+                                    app.notify("Se perdió la conexión con Koda en tu PC".into());
+                                }
                             }
                         }
-                    }
+                    });
                 });
-            });
-        });
+            },
+        );
     }
 
     fn apply_remote_state(&mut self, st: connect::RemoteState) {
         let Some(ui) = self.ui() else { return };
-        ui.set_now_title(st.title.into());
-        ui.set_now_artist(st.artist.into());
+        self.remote_state_synced = true;
+        ui.set_now_title(st.title.clone().into());
+        ui.set_now_artist(st.artist.clone().into());
         ui.set_playing(st.playing);
         ui.global::<Spin>().set_playing(st.playing);
         ui.set_position(st.position as f32);
         ui.set_duration(st.duration.max(1.0) as f32);
         ui.set_position_text(library::format_time(st.position).into());
         ui.set_duration_text(library::format_time(st.duration).into());
-        ui.set_volume(st.volume);
+        let idle_from_vol = self
+            .remote_volume_edited_at
+            .is_none_or(|t| t.elapsed() > Duration::from_millis(1200));
+        if idle_from_vol {
+            let prev_rounded = self.remote_volume.round() as i32;
+            let new_rounded = st.volume.round() as i32;
+            self.remote_volume = st.volume;
+            ui.set_volume(st.volume);
+            #[cfg(target_os = "android")]
+            if prev_rounded != new_rounded {
+                android::set_remote_volume_state(true, new_rounded);
+            }
+            #[cfg(not(target_os = "android"))]
+            let _ = (prev_rounded, new_rounded);
+        }
         ui.set_shuffle(st.shuffle);
         ui.set_repeat_mode(st.repeat_mode);
-        ui.set_has_now(true);
+        ui.set_has_now(!st.title.is_empty() || !st.queue.is_empty());
 
-        if st.cover_url != self.connect_cover_url {
+        #[cfg(target_os = "android")]
+        {
+            let sig = format!(
+                "{}|{}|{}|{}|{}",
+                st.title,
+                st.artist,
+                st.playing,
+                st.cover_url.as_deref().unwrap_or(""),
+                (st.position as i64) / 10
+            );
+            if sig != self.remote_media_sig {
+                self.remote_media_sig = sig;
+                android::update_media_session(
+                    if st.title.is_empty() { "Koda · En tu PC" } else { &st.title },
+                    &st.artist,
+                    &st.album,
+                    (st.duration.max(0.0) * 1000.0) as i64,
+                    (st.position.max(0.0) * 1000.0) as i64,
+                    st.playing,
+                    st.cover_url.as_deref().unwrap_or(""),
+                );
+            }
+        }
+
+        // Sync PC's live EQ/AutoEq/Semitones/Speed into the Effects drawer unless the user just
+        // moved a slider in the last 1.4 seconds.
+        let idle_from_edit = self
+            .remote_effects_edited_at
+            .is_none_or(|t| t.elapsed() > Duration::from_millis(1400));
+        if idle_from_edit {
+            if let Some(remote_fx) = st.effects.clone() {
+                let clamped = remote_fx.clamped();
+                let r = (st.rate.clamp(0.25, 4.0) * 100.0).round() / 100.0;
+                if self.draft != clamped || (self.draft_rate - r).abs() > 0.005 {
+                    self.draft = clamped;
+                    self.draft_rate = r;
+                    if !self.is_preset_curve() && self.remote_eq_custom.is_none() {
+                        self.remote_eq_custom = Some(EqCurve {
+                            preamp: self.draft.eq_preamp,
+                            bands: self.draft.eq_bands,
+                        });
+                    }
+                    self.push_effect_models();
+                }
+            }
+        }
+
+        // Sync PC's live Playback Queue into the Cola drawer.
+        let mut q_entries = Vec::with_capacity(st.queue.len());
+        let mut q_keys = Vec::with_capacity(st.queue.len());
+        for item in &st.queue {
+            let (art, key_opt) = match &item.cover_url {
+                Some(url) if url.starts_with("https://") => {
+                    let k = format!("remote:{url}");
+                    let img = self.art_for(&k, &ArtSource::Url(url.clone()));
+                    (img, Some(k))
+                }
+                _ => (None, None),
+            };
+            q_keys.push(key_opt);
+            let subtitle = if item.album.is_empty() {
+                item.artist.clone()
+            } else if item.artist.is_empty() {
+                item.album.clone()
+            } else {
+                format!("{}  ·  {}", item.artist, item.album)
+            };
+            q_entries.push(Entry {
+                name: item.title.clone().into(),
+                detail: subtitle.into(),
+                duration: library::format_time(item.duration).into(),
+                is_dir: false,
+                playing: item.playing,
+                cover: art.clone().unwrap_or_default(),
+                has_cover: art.is_some(),
+                local: item.yt_id.is_none(),
+                online: item.yt_id.is_some(),
+                downloaded: false,
+                favorite: false,
+                stats: SharedString::new(),
+            });
+        }
+        self.remote_queue_art_keys = q_keys;
+        self.queue_entries.set_vec(q_entries);
+
+        let cover_changed = st.cover_url != self.connect_cover_url;
+        if cover_changed {
             self.connect_cover_url = st.cover_url.clone();
-            if let Some(url) = st.cover_url {
+            if let Some(url) = st.cover_url.clone() {
                 let key = format!("remote:{url}");
                 if let Some(img) = self.art_for(&key, &ArtSource::Url(url)) {
                     ui.set_now_cover(img);
                     ui.set_has_now_cover(true);
+                } else {
+                    ui.set_has_now_cover(false);
                 }
             } else {
                 ui.set_has_now_cover(false);
             }
-        } else if let Some(url) = &self.connect_cover_url {
+        } else if let Some(url) = &self.connect_cover_url.clone() {
             let key = format!("remote:{url}");
-            if let Some(Some(img)) = self.art.get(&key) {
-                ui.set_now_cover(img.clone());
+            if let Some(img) = self.art_for(&key, &ArtSource::Url(url.clone())) {
+                ui.set_now_cover(img);
                 ui.set_has_now_cover(true);
             }
         }
+        self.last_remote_state = Some(st);
+        if self.big_picture {
+            if cover_changed {
+                self.load_large_art();
+            }
+            self.push_up_next();
+        }
+    }
+
+    fn export_current_playlist_m3u8(&mut self) {
+        let View::Playlist(id) = self.view else { return };
+        let Some(pl) = self.playlists.iter().find(|p| p.id == id).cloned() else { return };
+        let m3u8 = playlists::export_m3u8(&pl);
+        #[cfg(feature = "desktop")]
+        {
+            let default_name = format!("{}.m3u8", pl.name.trim().replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_"));
+            if let Some(dest) = rfd::FileDialog::new()
+                .set_title("Exportar lista M3U8")
+                .set_file_name(&default_name)
+                .add_filter("Lista M3U8", &["m3u8", "m3u"])
+                .save_file()
+            {
+                match std::fs::write(&dest, m3u8) {
+                    Ok(()) => self.notify(format!("Lista exportada: {}", dest.display())),
+                    Err(e) => self.notify(format!("No se pudo guardar M3U8: {e}")),
+                }
+            }
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            let _ = m3u8;
+        }
+    }
+
+    fn import_playlist_from_file(&mut self) {
+        #[cfg(feature = "desktop")]
+        {
+            let Some(file) = rfd::FileDialog::new()
+                .set_title("Importar lista M3U / M3U8")
+                .add_filter("Listas M3U", &["m3u8", "m3u"])
+                .pick_file()
+            else {
+                return;
+            };
+            let Ok(content) = std::fs::read_to_string(&file) else {
+                self.notify("No se pudo leer el archivo M3U (verifica codificación UTF-8)".into());
+                return;
+            };
+            let base = file.parent();
+            let (title, raw_items) = playlists::import_m3u8(&content, base);
+            if raw_items.is_empty() {
+                self.notify("La lista M3U no contiene pistas válidas".into());
+                return;
+            }
+            let fallback_name = file
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| playlists::next_name(&self.playlists));
+            let name = title.unwrap_or(fallback_name);
+            let id = playlists::next_id(&self.playlists);
+            let count_items = raw_items.len();
+            let resolved: Vec<Item> = raw_items
+                .into_iter()
+                .map(|it| match it {
+                    Item::Local { path, title, artist, album, duration, art_key } => {
+                        if path.is_file() {
+                            let tags = library::read_tags(&path);
+                            Item::Local {
+                                path,
+                                title: tags.title.filter(|s| !s.is_empty()).unwrap_or(title),
+                                artist: tags.artist.filter(|s| !s.is_empty()).unwrap_or(artist),
+                                album: tags.album.filter(|s| !s.is_empty()).unwrap_or(album),
+                                duration: tags.duration.map_or(duration, |d| d.as_secs_f64()),
+                                art_key,
+                            }
+                        } else {
+                            self.resolve_synced_item(Item::Local { path, title, artist, album, duration, art_key })
+                        }
+                    }
+                    yt => yt,
+                })
+                .collect();
+            self.playlists.push(Playlist { id, name: name.clone(), items: resolved });
+            self.save_playlists();
+            let idx = self.playlists.len() - 1;
+            self.open_playlist(idx);
+            self.notify(format!("Lista «{name}» importada ({count_items} canciones)"));
+        }
+    }
+
+    fn import_playlist_from_url(&mut self, raw_url: String) {
+        if self.import_busy {
+            return;
+        }
+        let trimmed = raw_url.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(list_id) = playlists::extract_youtube_playlist_id(&trimmed) else {
+            self.notify("Pega un enlace válido de playlist de YouTube Music (playlist?list=PL…)".into());
+            return;
+        };
+        self.import_busy = true;
+        if let Some(ui) = self.ui() {
+            ui.set_import_busy(true);
+        }
+        self.notify("Importando playlist desde YouTube Music…".into());
+        online::list(Target::Playlist(list_id), move |res| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.import_busy = false;
+                    if let Some(ui) = app.ui() {
+                        ui.set_import_busy(false);
+                    }
+                    match res {
+                        Ok(list) => {
+                            if list.tracks.is_empty() {
+                                app.notify("La playlist está vacía o es privada".into());
+                                return;
+                            }
+                            let name = if list.name.trim().is_empty() {
+                                playlists::next_name(&app.playlists)
+                            } else {
+                                list.name.trim().to_string()
+                            };
+                            let items: Vec<Item> = list
+                                .tracks
+                                .iter()
+                                .map(|yt| Item::YouTube {
+                                    id: yt.id.clone(),
+                                    title: yt.title.clone(),
+                                    artist: yt.artist.clone(),
+                                    album: yt.album.clone(),
+                                    duration: yt.duration,
+                                    thumbnail: yt.thumbnail.clone(),
+                                })
+                                .collect();
+                            let n = items.len();
+                            let id = playlists::next_id(&app.playlists);
+                            app.playlists.push(Playlist { id, name: name.clone(), items });
+                            app.save_playlists();
+                            if let Some(ui) = app.ui() {
+                                ui.set_import_url_input(SharedString::new());
+                            }
+                            let idx = app.playlists.len() - 1;
+                            app.open_playlist(idx);
+                            app.notify(format!("Playlist «{name}» importada ({n} canciones)"));
+                        }
+                        Err(err) => app.notify(format!("No se pudo importar la playlist: {err}")),
+                    }
+                });
+            });
+        });
     }
 
     fn connect_sync(&mut self) {
@@ -6783,7 +8056,9 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     let mini = MiniPlayer::new()?;
     #[cfg(feature = "desktop")]
     let tray = Tray::new()?;
-    let settings = Settings::load();
+    let mut settings = Settings::load();
+    // Same values the engine will use (old saved values are migrated by clamped()).
+    settings.effects = settings.effects.clone().clamped();
 
     let weak = ui.as_weak();
     let engine = engine::spawn(move |event| {
@@ -6794,7 +8069,21 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     engine.send(Command::Volume(volume));
     engine.send(Command::Rate(settings.rate));
     engine.send(Command::Effects(settings.effects.clone()));
+    engine.send(Command::BitPerfect(settings.bit_perfect));
+    if !settings.output_device.is_empty() {
+        engine.send(Command::Device(Some(settings.output_device.clone())));
+    }
     engine.send(Command::Crossfade(Duration::from_secs_f32(settings.crossfade)));
+
+    let detected_devices = audio_out::enumerate_output_devices();
+    let output_device_ids: Vec<String> = detected_devices.iter().map(|(id, _)| id.clone()).collect();
+    ui.set_output_devices(strings(
+        std::iter::once("Predeterminado del sistema".to_string())
+            .chain(detected_devices.into_iter().map(|(_, name)| name)),
+    ));
+    ui.set_autoeq_profiles(strings(
+        dsp::autoeq::AUTOEQ_PROFILES.iter().map(|p| p.name.to_string()),
+    ));
 
     let (presets, band_labels) = match vlc::get() {
         Ok(vlc) => (vlc.equalizer_presets(), vlc.band_frequencies().into_iter().map(band_label).collect()),
@@ -6984,6 +8273,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             entries,
             cards,
             art: HashMap::new(),
+            art_lru: std::collections::VecDeque::new(),
             art_requested: HashSet::new(),
             art_tx: spawn_art_worker(),
             queue: Vec::new(),
@@ -7008,6 +8298,16 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             connect_poll_timer: Timer::default(),
             connect_hosts,
             connect_cover_url: None,
+            remote_effects_edited_at: None,
+            remote_volume: 100.0,
+            remote_volume_edited_at: None,
+            remote_state_synced: false,
+            remote_eq_custom: None,
+            last_remote_state: None,
+            remote_media_sig: String::new(),
+            remote_queue_art_keys: Vec::new(),
+            import_busy: false,
+            output_device_ids,
         })
     });
 
@@ -7053,20 +8353,14 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
         }
     }));
     ui.on_volume_changed(|volume| with_app(|app| {
-        if app.connect_remote_active {
-            app.set_volume(volume);
-            return;
-        }
-        let volume = volume.round();
-        if volume != app.settings.volume {
-            app.settings.volume = volume;
-            app.engine.send(Command::Volume(volume / 100.0));
-            app.persist_soon();
-        }
+        app.set_volume(volume);
     }));
     ui.on_effect_toggled(|group, on| with_app(|app| app.effect_toggled(&group, on)));
     ui.on_effect_changed(|group, index, value| with_app(|app| app.effect_changed(&group, index as usize, value)));
     ui.on_eq_preset(|index| with_app(|app| app.apply_preset(index.max(0) as usize)));
+    ui.on_room_preset(|index| with_app(|app| app.apply_room_preset(index.max(0) as usize)));
+    ui.on_autoeq_selected(|index| with_app(|app| app.apply_autoeq(index.max(0) as usize)));
+    ui.on_pitch_step(|step| with_app(|app| app.step_pitch(step)));
     ui.on_effects_profile(|index| with_app(|app| app.load_effect_profile(index.max(0) as usize)));
     ui.on_effects_save_profile(|name| with_app(|app| app.save_effect_profile(&name)));
     ui.on_effects_delete_profile(|index| with_app(|app| app.delete_effect_profile(index.max(0) as usize)));
@@ -7075,11 +8369,19 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.on_toggle_shuffle(|| with_app(App::toggle_shuffle));
     ui.on_cycle_repeat(|| with_app(App::cycle_repeat));
     ui.on_queue_activate(|row| with_app(|app| {
+        if app.connect_remote_active {
+            app.send_remote_cmd(connect::RemoteCmd::QueueActivate(row.max(0) as usize));
+            return;
+        }
         if let Some(&index) = app.order.get(row as usize) {
             app.play_index(index);
         }
     }));
     ui.on_queue_action(|row, action| with_app(|app| app.queue_action(row.max(0) as usize, &action)));
+    ui.on_queue_clear(|| with_app(App::queue_clear));
+    ui.on_export_playlist(|| with_app(App::export_current_playlist_m3u8));
+    ui.on_import_playlist_file(|| with_app(App::import_playlist_from_file));
+    ui.on_import_playlist_url(|url| with_app(|app| app.import_playlist_from_url(url.to_string())));
     ui.on_queue_to_playlist(|row, playlist| with_app(|app| app.queue_to_playlist(row.max(0) as usize, playlist)));
     ui.on_queue_move(|from, to| with_app(|app| app.queue_move(from.max(0) as usize, to.max(0) as usize)));
     ui.on_toggle_queue_compact(|| with_app(|app| {
@@ -7132,10 +8434,16 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.on_connect_unpair(|| with_app(App::connect_unpair));
     ui.on_connect_set_remote(|on| with_app(|app| app.connect_set_remote(on)));
     ui.on_connect_sync(|| with_app(App::connect_sync));
-    // Following the Windows accent: pick up a change made in Windows settings within seconds.
+    // Following the Windows accent: pick up a change made in Windows settings within seconds,
+    // and refresh True-Peak Limiter telemetry while Studio PEQ is open.
     let accent_watch = Timer::default();
-    accent_watch.start(TimerMode::Repeated, Duration::from_secs(3), || {
+    accent_watch.start(TimerMode::Repeated, Duration::from_millis(500), || {
         with_app(|app| {
+            if let Some(ui) = app.ui() {
+                if ui.get_effects_open() && ui.get_studio_mode() {
+                    app.refresh_limiter_status();
+                }
+            }
             if app.settings.windows_accent {
                 app.apply_accent();
             }
@@ -7198,7 +8506,12 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     #[cfg(feature = "desktop")]
     ui.window().on_close_requested(|| {
         let mut background = false;
-        with_app(|app| background = app.settings.background);
+        with_app(|app| {
+            background = app.settings.background;
+            if background {
+                app.trim_memory(20);
+            }
+        });
         if !background {
             let _ = slint::quit_event_loop();
         }
@@ -7255,6 +8568,18 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     #[cfg(feature = "desktop")]
     ui.on_mini_player(|| with_app(App::open_mini));
     ui.on_toggle_now_favorite(|| with_app(|app| {
+        if app.connect_remote_active {
+            if let Some(cur_row) = app
+                .last_remote_state
+                .as_ref()
+                .and_then(|st| st.queue.iter().position(|e| e.playing))
+            {
+                if let Some(track) = app.remote_queue_track(cur_row) {
+                    app.toggle_favorite(&track);
+                }
+            }
+            return;
+        }
         if let Some(track) = app.index.and_then(|i| app.queue.get(i)).cloned() {
             app.toggle_favorite(&track);
         }
@@ -7491,7 +8816,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     #[cfg(feature = "desktop")]
     {
         use slint::winit_030::winit::event::WindowEvent;
-        use slint::winit_030::{WinitWindowAccessor, WinitWindowEventResult};
+        use slint::winit_030::{EventResult, WinitWindowAccessor};
         ui.window().on_winit_window_event(|_, event| {
             match event {
                 WindowEvent::HoveredFile(_) => {
@@ -7513,7 +8838,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
                 }
                 _ => {}
             }
-            WinitWindowEventResult::Propagate
+            EventResult::Propagate
         });
     }
     ui.on_make_default(|| with_app(|app| {
@@ -7582,7 +8907,82 @@ mod tests {
     #[test]
     fn fingerprints_ignore_features_and_decoration() {
         assert_eq!(fingerprint("Foster The People", "Sit Next to Me"), fingerprint("Foster the People", "Sit Next To Me (Official Audio)"));
+        assert_eq!(fingerprint("Foster The People", "Sit Next to Me"), fingerprint("Foster The People", "Sit Next to Me [2017 Remastered]"));
         assert_eq!(fingerprint("Rocky & Tokischa", "FLACKITO JODYE (feat. Tokischa)"), fingerprint("Rocky", "Flackito Jodye"));
         assert_ne!(fingerprint("Coldplay", "Clocks"), fingerprint("Coldplay", "Yellow"));
+    }
+
+    #[test]
+    fn fingerprints_distinguish_remixes_and_versions() {
+        // Exact user-reported case: Amaarae - "Disguise" vs "Disguise (Remix) (feat. 6LACK)"
+        let orig = fingerprint("Amaarae", "Disguise");
+        let remix_feat = fingerprint("Amaarae", "Disguise (Remix) (feat. 6LACK)");
+        let remix_dash = fingerprint("Amaarae, 6LACK", "Disguise - Remix");
+        let named_remix = fingerprint("Amaarae", "Disguise (6LACK Remix)");
+        assert_ne!(orig, remix_feat, "original must never collide with Remix");
+        assert_eq!(remix_feat, remix_dash, "parenthesized and hyphenated Remix match each other");
+        assert_ne!(orig, named_remix);
+        assert_ne!(remix_feat, named_remix, "distinct named remixes stay distinct");
+
+        // Other common versions must stay distinct from the studio original:
+        let base = fingerprint("Dua Lipa", "Levitating");
+        for variant in [
+            "Levitating (Acoustic)",
+            "Levitating (Live at the Grammys)",
+            "Levitating (Instrumental)",
+            "Levitating (Sped Up)",
+            "Levitating (Slowed + Reverb)",
+            "Levitating (Club Mix)",
+            "Levitating (Radio Edit)",
+            "Levitating (Demo)",
+        ] {
+            assert_ne!(base, fingerprint("Dua Lipa", variant), "{variant} collided with studio original");
+        }
+        // While Original Mix / Album Version / Official Video still match the studio original:
+        assert_eq!(base, fingerprint("Dua Lipa", "Levitating (Original Mix)"));
+        assert_eq!(base, fingerprint("Dua Lipa", "Levitating (Official Music Video)"));
+
+        // Adversarial Unicode UTF-8 byte-length expansions/contractions (`'İ'`, `'ẞ'`):
+        assert_eq!(
+            fingerprint("Sezen Aksu", "İSTANBUL HATIRASI (feat. Tarkan)"),
+            fingerprint("Sezen Aksu", "İstanbul Hatırası")
+        );
+        assert_ne!(
+            fingerprint("Rammstein", "GROẞE CAFÉ"),
+            fingerprint("Rammstein", "GROẞE CAFÉ (Remix)")
+        );
+
+        // Adversarial hyphenated titles ("Artist - Song", "Part II", "Pts. 1-5") must NEVER truncate:
+        assert_ne!(
+            fingerprint("Amaarae", "Amaarae - Disguise"),
+            fingerprint("Amaarae", "Amaarae - Co-Star")
+        );
+        assert_ne!(
+            fingerprint("JAY-Z", "Empire State of Mind"),
+            fingerprint("JAY-Z", "Empire State of Mind - Part II")
+        );
+        assert_ne!(
+            fingerprint("Pink Floyd", "Shine On You Crazy Diamond - Pts. 1-5"),
+            fingerprint("Pink Floyd", "Shine On You Crazy Diamond - Pts. 6-9")
+        );
+
+        // Adversarial multi-language & `(feat. X Remix)` version qualifiers:
+        assert_ne!(
+            fingerprint("Juanes", "La Camisa Negra"),
+            fingerprint("Juanes", "La Camisa Negra (Versión Acústica)")
+        );
+        assert_ne!(
+            fingerprint("Juanes", "La Camisa Negra"),
+            fingerprint("Juanes", "La Camisa Negra (Remezcla)")
+        );
+        assert_ne!(
+            fingerprint("Juanes", "La Camisa Negra"),
+            fingerprint("Juanes", "La Camisa Negra (En Directo)")
+        );
+        assert_ne!(
+            orig,
+            fingerprint("Amaarae", "Disguise (feat. 6LACK Remix)"),
+            "`(feat. 6LACK Remix)` must preserve trailing Remix tag"
+        );
     }
 }

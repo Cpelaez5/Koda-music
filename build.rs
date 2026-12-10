@@ -7,6 +7,23 @@ fn main() {
     };
     slint_build::compile_with_config(entry, config).expect("Slint UI failed to compile");
 
+    // Signalsmith Stretch (MIT, header-only C++): the pitch shifter behind «Semitonos».
+    // Always optimised, even in debug builds: unoptimised FFTs would not keep up with playback.
+    println!("cargo::rerun-if-changed=third_party/signalsmith");
+    let mut stretch = cc::Build::new();
+    stretch
+        .cpp(true)
+        .std("c++14")
+        .opt_level(3)
+        .include("third_party/signalsmith")
+        .file("third_party/signalsmith/koda_stretch.cpp")
+        .warnings(false);
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
+        // Link libc++ into libzuno_vlc.so instead of requiring libc++_shared.so in the APK.
+        stretch.cpp_link_stdlib(Some("c++_static"));
+    }
+    stretch.compile("koda_stretch");
+
     // Koda's icon in Explorer, the taskbar and Alt+Tab, plus the file details.
     // `winresource` is a build dependency only on Windows hosts (Cargo.toml), so the code that
     // names it must only be compiled there: the Android build runs on Linux in CI.

@@ -54,7 +54,7 @@ Panels pad `xl` on desktop and `md` on phones. Rows in a list are separated by s
 size) · `lg 16` · `xl 24` (sheets). Anything one line high (buttons, pills, switches, the island
 at rest) is a full pill: `height / 2`.
 
-### Type (`Font`), Segoe UI
+### Type (`Font`), Geist & Geist Mono (`Font.mono`)
 
 | Token | Size | Use |
 | --- | --- | --- |
@@ -92,13 +92,13 @@ entrances; pressable things scale to 0.9-0.97; nothing starts from scale 0. Cont
 
 | Width | Layout |
 | --- | --- |
-| < 600 (`phone`) | Bottom tab bar (Canciones, Álbumes, Artistas, YouTube, Más), mini player with a seekable progress line, "Más" sheet for the rest, queue and effects as full screens |
+| < 600 (`phone`) | Bottom tab bar (Inicio, Canciones, Artistas, Más), mini player with a seekable progress line, "Más" sheet for the rest, queue and effects as full screens |
 | 600-900 (`tablet`) | Icon sidebar, full player bar, icon-only action button |
 | ≥ 900 | Labelled sidebar, side panels for queue and effects |
 
 ## Components
 
-- **IconButton / Button / Pill / Switch / KSlider**: one height per kind (36 / 36 / 30 / 22 / 22),
+- **IconButton / Button / Pill / Switch / KSlider**: one height per kind (36 / 36 / 32 / 22 / 22 desktop · 32 touch),
   pill-shaped, accent only when active or primary.
 - **Cover**: rounded square; a disc (with optional spindle hole) when "Carátula giratoria" is on.
 - **Marquee**: one line that pauses, scrolls to the end, pauses, and returns. Never wraps.

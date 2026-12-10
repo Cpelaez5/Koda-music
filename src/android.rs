@@ -260,6 +260,24 @@ pub fn update_media_session(
     });
 }
 
+/// Routes hardware Volume Up / Volume Down keys (foreground & lock-screen MediaSession) to
+/// Koda Connect PC volume whenever Remote Control mode is active.
+pub fn set_remote_volume_state(active: bool, volume_pct: i32) {
+    let _ = with_bridge(|env, bridge, _| {
+        env.call_static_method(
+            bridge,
+            jni_str!("setRemoteVolumeState"),
+            jni_sig!("(ZI)V"),
+            &[
+                JValue::Bool(if active { JNI_TRUE } else { JNI_FALSE }),
+                JValue::Int(volume_pct.clamp(0, 150)),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
 /// Discovers readable music directories via `MediaStore` / public Music & Download folders.
 pub fn music_dirs() -> Vec<PathBuf> {
     with_bridge(|env, bridge, _| {
@@ -469,18 +487,28 @@ pub extern "system" fn Java_com_koda_player_KodaBridge_nativeMediaAction<'caller
             with_app(|app| match code {
                 0 => app.toggle_play(),
                 1 => {
-                    if !app.playing {
+                    if app.connect_remote_active {
+                        app.send_remote_cmd(crate::connect::RemoteCmd::Play);
+                    } else if !app.playing {
                         app.toggle_play();
                     }
                 }
                 2 => {
-                    if app.playing {
+                    if app.connect_remote_active {
+                        app.send_remote_cmd(crate::connect::RemoteCmd::Pause);
+                    } else if app.playing {
                         app.engine.send(Command::Pause);
                     }
                 }
                 3 => app.next(),
                 4 => app.previous(),
-                5 => app.engine.send(Command::Stop),
+                5 => {
+                    if app.connect_remote_active {
+                        app.send_remote_cmd(crate::connect::RemoteCmd::Pause);
+                    } else {
+                        app.engine.send(Command::Stop);
+                    }
+                }
                 _ => {}
             });
         });
@@ -497,7 +525,13 @@ pub extern "system" fn Java_com_koda_player_KodaBridge_nativeMediaSeek<'caller>(
     let _ = unowned_env.with_env(|_| -> Result<(), jni::errors::Error> {
         let seconds = (position_ms.max(0) as f64) / 1000.0;
         let _ = slint::invoke_from_event_loop(move || {
-            with_app(|app| app.engine.send(Command::Seek(seconds)));
+            with_app(|app| {
+                if app.connect_remote_active {
+                    app.send_remote_cmd(crate::connect::RemoteCmd::Seek(seconds));
+                } else {
+                    app.engine.send(Command::Seek(seconds));
+                }
+            });
         });
         Ok(())
     });
@@ -564,6 +598,64 @@ pub extern "system" fn Java_com_koda_player_KodaBridge_nativeOnLibraryPermission
                 }
                 app.rescan();
             });
+        });
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_koda_player_KodaBridge_nativeOnRemoteVolumeStep<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    delta_pct: jint,
+) {
+    let _ = unowned_env.with_env(|_| -> Result<(), jni::errors::Error> {
+        let delta = delta_pct as f32;
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(|app| app.remote_volume_step(delta));
+        });
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_koda_player_KodaBridge_nativeOnRemoteVolumeSet<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    volume_pct: jint,
+) {
+    let _ = unowned_env.with_env(|_| -> Result<(), jni::errors::Error> {
+        let vol = volume_pct as f32;
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(|app| app.remote_volume_set(vol));
+        });
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_koda_player_KodaBridge_nativeOnTrimMemory<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    level: jint,
+) {
+    let _ = unowned_env.with_env(|_| -> Result<(), jni::errors::Error> {
+        let lvl = level as i32;
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(|app| app.trim_memory(lvl));
+        });
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_koda_player_KodaBridge_nativeOnResume<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) {
+    let _ = unowned_env.with_env(|_| -> Result<(), jni::errors::Error> {
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(|app| app.on_foreground());
         });
         Ok(())
     });

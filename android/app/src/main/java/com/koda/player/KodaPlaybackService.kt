@@ -21,6 +21,7 @@ import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.media.VolumeProviderCompat
 import androidx.media.app.NotificationCompat.MediaStyle
 import androidx.media.session.MediaButtonReceiver
 import java.io.File
@@ -43,6 +44,9 @@ class KodaPlaybackService : Service() {
         private const val ACTION_PREV = "com.koda.player.ACTION_PREV"
         private const val ACTION_TOGGLE = "com.koda.player.ACTION_TOGGLE"
         private const val ACTION_NEXT = "com.koda.player.ACTION_NEXT"
+        private const val ACTION_REMOTE_VOL = "com.koda.player.ACTION_REMOTE_VOL"
+        private const val EXTRA_REMOTE_ACTIVE = "remote_active"
+        private const val EXTRA_REMOTE_VOL = "remote_vol"
 
         fun update(
             ctx: Context,
@@ -63,13 +67,29 @@ class KodaPlaybackService : Service() {
                 putExtra(EXTRA_PLAYING, playing)
                 putExtra(EXTRA_ART, art)
             }
-            if (playing) {
+            if (playing || KodaBridge.isRemoteControlActive()) {
                 ContextCompat.startForegroundService(ctx, intent)
             } else {
                 runCatching { ctx.startService(intent) }
             }
         }
+
+        fun updateRemoteVolume(ctx: Context, active: Boolean, volumePct: Int) {
+            val clamped = volumePct.coerceIn(0, 200)
+            val intent = Intent(ctx, KodaPlaybackService::class.java).apply {
+                action = ACTION_REMOTE_VOL
+                putExtra(EXTRA_REMOTE_ACTIVE, active)
+                putExtra(EXTRA_REMOTE_VOL, clamped)
+            }
+            if (active) {
+                runCatching { ContextCompat.startForegroundService(ctx, intent) }
+            } else {
+                runCatching { ctx.startService(intent) }
+            }
+        }
     }
+
+    private var remoteVolumeProvider: VolumeProviderCompat? = null
 
     private lateinit var session: MediaSessionCompat
     private lateinit var audioManager: AudioManager
@@ -85,7 +105,9 @@ class KodaPlaybackService : Service() {
             AudioManager.AUDIOFOCUS_LOSS,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 hasAudioFocus = false
-                KodaBridge.safeMediaAction(2) // pause when another app takes audio focus
+                if (!KodaBridge.isRemoteControlActive()) {
+                    KodaBridge.safeMediaAction(2) // pause local audio when another phone app takes focus
+                }
             }
         }
     }
@@ -101,8 +123,8 @@ class KodaPlaybackService : Service() {
 
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
-                KodaBridge.safeMediaAction(2) // pause
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && !KodaBridge.isRemoteControlActive()) {
+                KodaBridge.safeMediaAction(2) // pause local playback on headphone unplug
             }
         }
     }
@@ -147,6 +169,14 @@ class KodaPlaybackService : Service() {
             ACTION_PREV -> KodaBridge.safeMediaAction(4)
             ACTION_TOGGLE -> KodaBridge.safeMediaAction(0)
             ACTION_NEXT -> KodaBridge.safeMediaAction(3)
+            ACTION_REMOTE_VOL -> {
+                val active = intent.getBooleanExtra(EXTRA_REMOTE_ACTIVE, false)
+                val vol = intent.getIntExtra(EXTRA_REMOTE_VOL, 100).coerceIn(0, 200)
+                applyRemoteVolumeRouting(active, vol)
+                if (active) {
+                    updateSessionAndNotification()
+                }
+            }
             else -> if (intent != null && intent.hasExtra(EXTRA_TITLE)) {
                 currentTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "Koda" }
                 currentArtist = intent.getStringExtra(EXTRA_ARTIST).orEmpty()
@@ -156,7 +186,7 @@ class KodaPlaybackService : Service() {
                 currentPlaying = intent.getBooleanExtra(EXTRA_PLAYING, false)
                 val art = intent.getStringExtra(EXTRA_ART).orEmpty()
 
-                if (currentPlaying) requestAudioFocus()
+                if (currentPlaying && !KodaBridge.isRemoteControlActive()) requestAudioFocus()
                 updateSessionAndNotification()
 
                 if (art != currentArtKey) {
@@ -187,6 +217,38 @@ class KodaPlaybackService : Service() {
         val req = focusRequest ?: return
         val res = audioManager.requestAudioFocus(req)
         hasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+    }
+
+    private fun applyRemoteVolumeRouting(active: Boolean, volumePct: Int) {
+        if (!::session.isInitialized) return
+        if (active) {
+            val existing = remoteVolumeProvider
+            if (existing != null) {
+                existing.currentVolume = volumePct
+            } else {
+                val provider = object : VolumeProviderCompat(VOLUME_CONTROL_ABSOLUTE, 200, volumePct) {
+                    override fun onAdjustVolume(direction: Int) {
+                        if (direction != 0) {
+                            val next = (currentVolume + direction * 5).coerceIn(0, 200)
+                            currentVolume = next
+                            KodaBridge.safeOnRemoteVolumeStep(direction * 5)
+                        }
+                    }
+
+                    override fun onSetVolumeTo(volume: Int) {
+                        val clamped = volume.coerceIn(0, 200)
+                        currentVolume = clamped
+                        KodaBridge.safeOnRemoteVolumeSet(clamped)
+                    }
+                }
+                remoteVolumeProvider = provider
+                session.setPlaybackToRemote(provider)
+            }
+            session.isActive = true
+        } else if (remoteVolumeProvider != null) {
+            remoteVolumeProvider = null
+            session.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
+        }
     }
 
     private fun abandonAudioFocus() {
@@ -257,7 +319,7 @@ class KodaPlaybackService : Service() {
             .setContentIntent(openIntent)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOnlyAlertOnce(true)
-            .setOngoing(currentPlaying)
+            .setOngoing(currentPlaying || KodaBridge.isRemoteControlActive())
             .addAction(android.R.drawable.ic_media_previous, "Anterior", prevPi)
             .addAction(
                 if (currentPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,

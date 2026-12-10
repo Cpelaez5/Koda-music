@@ -1,6 +1,6 @@
 import { Theme, Space, Radius, Font, Motion, Perf } from "design.slint";
 import {
-    AppWindow, Device, Spin, Entry, Card, StatRow, MoodChip, HomeShelf, LyricLine, Param, ConnectHost,
+    AppWindow, Device, Spin, Ticker, Entry, Card, StatRow, MoodChip, HomeShelf, LyricLine, Param, ConnectHost,
     Icon, Cover, Marquee, EqualizerBars, VoiceCapsule, SpectrumBars
 } from "app.slint";
 
@@ -103,10 +103,17 @@ export component Island inherits Window {
         triggered => { root.open = false; }
     }
 
+    // Advances `Ticker` while music plays (see `Ticker`) and turns the spinning cover on the
+    // same beat, so both share each redraw.
+    changed playing => { Ticker.active = self.playing; }
+    init => { Ticker.active = self.playing; }
     Timer {
-        interval: 16ms;
-        running: Spin.enabled && Spin.playing && !Perf.low;
-        triggered => { Spin.angle += 1.2deg; }
+        interval: 33ms;
+        running: (Ticker.active || (Spin.enabled && Spin.playing)) && !Perf.low;
+        triggered => {
+            Ticker.now += 33ms;
+            if (Spin.enabled && Spin.playing) { Spin.angle += 2.4deg; }
+        }
     }
 
     hover := TouchArea {
@@ -128,7 +135,7 @@ export component Island inherits Window {
             }
         }
         pointer-event(event) => {
-            if (event.kind == PointerEventKind.up && root.dragging) {
+            if ((event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) && root.dragging) {
                 root.dragging = false;
                 root.drag-ended();
             }
@@ -326,6 +333,15 @@ export component MiniPlayer inherits Window {
     property <bool> small: root.side < 240px;
     property <bool> shown-controls: (surface.has-hover || grip.has-hover || root.resizing) && !root.dragging;
 
+    // Advances `Ticker` while music plays (see `Ticker`).
+    changed playing => { Ticker.active = self.playing; }
+    init => { Ticker.active = self.playing; }
+    Timer {
+        interval: 33ms;
+        running: Ticker.active && !Perf.low;
+        triggered => { Ticker.now += 33ms; }
+    }
+
     forward-focus: keys;
     keys := FocusScope {
         key-pressed(event) => {
@@ -426,7 +442,7 @@ export component MiniPlayer inherits Window {
                 }
             }
             pointer-event(event) => {
-                if (event.kind == PointerEventKind.up && root.resizing) {
+                if ((event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) && root.resizing) {
                     root.resizing = false;
                     root.resized();
                 }
