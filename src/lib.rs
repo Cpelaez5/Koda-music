@@ -5723,12 +5723,13 @@ impl App {
     fn remember_scroll(&mut self) {
         let Some(ui) = self.ui() else { return };
         let key = self.view_key(&self.view);
-        self.scroll_memory.insert(key, ui.get_list_scroll());
+        // Never a positive offset (caught mid-bounce): restored, it would leave a gap above the list.
+        self.scroll_memory.insert(key, ui.get_list_scroll().min(0.0));
     }
 
     fn restore_scroll(&self) {
         let Some(ui) = self.ui() else { return };
-        let saved = self.scroll_memory.get(&self.view_key(&self.view)).copied().unwrap_or(0.0);
+        let saved = self.scroll_memory.get(&self.view_key(&self.view)).copied().unwrap_or(0.0).min(0.0);
         ui.set_list_scroll(saved);
         // Once the new list has laid out (a new list starts at the top), put it back again.
         if saved != 0.0 {
@@ -8017,6 +8018,12 @@ fn format_size(bytes: u64) -> String {
 }
 
 pub fn main_desktop() -> Result<(), slint::PlatformError> {
+    // Context menus drawn by Slint instead of Windows' native ones: a native menu runs its own
+    // modal loop, which froze Koda's window (progress, spinning cover) while it was open and ate
+    // the mouse release. Must be set before the backend starts (read by the vendored winit
+    // backend, `muda::is_disabled`); only context menus are affected, not the tray menu.
+    #[cfg(windows)]
+    std::env::set_var("SLINT_NO_MUDA", "1");
     // Files from Explorer ("Koda.exe file.mp3", or "--enqueue" for "Añadir a la cola de Koda").
     let args: Vec<String> = std::env::args().skip(1).collect();
     let enqueue = args.iter().any(|a| a == "--enqueue");

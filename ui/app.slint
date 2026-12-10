@@ -798,16 +798,25 @@ component SheetRow inherits Rectangle {
     in property <string> label;
     in property <image> icon;
     in property <bool> chevron;
+    /// Desktop menu row (pointer): shorter, smaller icon, hover highlight.
+    in property <bool> compact: !Device.touch;
     callback clicked();
-    height: 52px;
-    background: touch.pressed ? Theme.hover : transparent;
+    height: root.compact ? 34px : 52px;
+    border-radius: root.compact ? 6px : 0px;
+    background: touch.pressed || (root.compact && touch.has-hover) ? Theme.hover : transparent;
     HorizontalLayout {
-        padding-left: Space.lg;
-        padding-right: Space.lg;
-        spacing: Space.md;
-        Image { source: root.icon; width: 22px; colorize: Theme.text; y: (parent.height - self.height) / 2; }
+        padding-left: root.compact ? Space.sm : Space.lg;
+        padding-right: root.compact ? Space.sm : Space.lg;
+        spacing: root.compact ? 10px : Space.md;
+        VerticalLayout {
+            alignment: center;
+            Image { source: root.icon; width: root.compact ? 16px : 22px; height: self.width; colorize: Theme.text; }
+        }
         Text { text: root.label; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-        if root.chevron: Image { source: @image-url("icons/caret-right.svg"); width: 16px; colorize: Theme.muted; y: (parent.height - self.height) / 2; }
+        if root.chevron: VerticalLayout {
+            alignment: center;
+            Image { source: @image-url("icons/caret-right.svg"); width: root.compact ? 12px : 16px; height: self.width; colorize: Theme.muted; }
+        }
     }
     touch := TouchArea { clicked => { root.clicked(); } }
 }
@@ -830,7 +839,18 @@ component ActionSheet {
     width: 0px;
     height: 0px;
 
+    /// Where the desktop menu opens (window coordinates).
+    property <length> at-x;
+    property <length> at-y;
+    /// Desktop: a menu floating at the pointer; touch: a sheet from the bottom.
+    property <bool> float: !Device.touch;
     public function show() { popup.show(); }
+    /// Desktop: open at the pointer, in window coordinates.
+    public function show-at-window(x: length, y: length) {
+        root.at-x = x;
+        root.at-y = y;
+        popup.show();
+    }
     /// Starts the closing animation; `close-later` closes the popup when it has played.
     function done() { root.closing = true; }
     property <bool> closing: false;
@@ -858,40 +878,68 @@ component ActionSheet {
         triggered => { popup.up = true; }
     }
     Timer {
-        interval: 190ms;
+        interval: root.float ? 100ms : 190ms;
         running: root.closing;
         triggered => { root.finish(); }
     }
     Rectangle {
-        background: #0000008c;
+        // Touch: a dimmed backdrop. Desktop: invisible, it only catches the click that closes.
+        background: root.float ? transparent : #0000008c;
         opacity: popup.up && !root.closing ? 1 : 0;
         animate opacity { duration: root.closing ? 170ms : 220ms; easing: ease-out; }
-        TouchArea { clicked => { root.done(); } }
+        TouchArea {
+            clicked => { root.done(); }
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) { root.done(); }
+            }
+        }
     }
-    Rectangle {
-        // Slides up from below the screen (iOS / Android sheet curve), and back down.
-        y: popup.up && !root.closing ? parent.height - self.height : parent.height;
-        animate y { duration: root.closing ? 180ms : 280ms; easing: root.closing ? ease-in : cubic-bezier(0.32, 0.72, 0, 1); }
-        height: min(body.preferred-height, parent.height * 0.86);
-        border-top-left-radius: 18px;
-        border-top-right-radius: 18px;
-        background: Theme.surface;
+    panel := Rectangle {
+        property <bool> shown: popup.up && !root.closing;
+        // Desktop: next to the pointer, kept inside the window (above it when there is no room below).
+        property <length> menu-y: root.at-y + self.height + 8px > parent.height ? max(8px, root.at-y - self.height) : root.at-y + 2px;
+        width: root.float ? 290px : parent.width;
+        x: root.float ? max(8px, min(root.at-x + 2px, parent.width - self.width - 8px)) : 0px;
+        // Touch: slides up from below the screen (iOS / Android sheet curve). Desktop: fades in
+        // with a short drop, as popovers do.
+        y: root.float ? self.menu-y + (self.shown ? 0px : -6px)
+            : self.shown ? parent.height - self.height : parent.height;
+        animate y {
+            duration: root.float ? (root.closing ? 90ms : 120ms) : (root.closing ? 180ms : 280ms);
+            easing: root.closing ? ease-in : cubic-bezier(0.32, 0.72, 0, 1);
+        }
+        opacity: !root.float || self.shown ? 1 : 0;
+        animate opacity { duration: root.closing ? 90ms : 120ms; easing: ease-out; }
+        height: min(body.preferred-height, root.float ? parent.height - 16px : parent.height * 0.86);
+        border-top-left-radius: root.float ? 10px : 18px;
+        border-top-right-radius: root.float ? 10px : 18px;
+        border-bottom-left-radius: root.float ? 10px : 0px;
+        border-bottom-right-radius: root.float ? 10px : 0px;
+        background: root.float ? Theme.raised : Theme.surface;
+        border-width: root.float ? 1px : 0px;
+        border-color: Theme.line;
+        drop-shadow-blur: root.float ? 24px : 0px;
+        drop-shadow-offset-y: root.float ? 8px : 0px;
+        drop-shadow-color: #00000099;
         // Taps on the sheet itself must not reach the backdrop.
         TouchArea { }
         body := VerticalLayout {
-            padding-top: 10px;
-            padding-bottom: Device.inset-bottom + Space.sm;
+            padding-top: root.float ? 6px : 10px;
+            padding-bottom: root.float ? 6px : Device.inset-bottom + Space.sm;
+            padding-left: root.float ? 6px : 0px;
+            padding-right: root.float ? 6px : 0px;
             spacing: 0px;
-            Rectangle {
+            if !root.float: Rectangle {
                 height: 14px;
                 Rectangle { width: 36px; height: 4px; y: 0; border-radius: 2px; background: Theme.line; }
             }
             HorizontalLayout {
-                padding-left: Space.lg;
-                padding-right: Space.lg;
-                padding-bottom: Space.md;
-                spacing: Space.md;
-                if root.has-cover: Cover { width: 48px; height: 48px; source: root.cover; has-image: true; }
+                padding-left: root.float ? Space.sm : Space.lg;
+                padding-right: root.float ? Space.sm : Space.lg;
+                padding-top: root.float ? 4px : 0px;
+                padding-bottom: root.float ? Space.sm : Space.md;
+                spacing: root.float ? 10px : Space.md;
+                if root.has-cover: Cover { width: root.float ? 36px : 48px; height: self.width; source: root.cover; has-image: true; }
                 VerticalLayout {
                     alignment: center;
                     spacing: 2px;
@@ -902,7 +950,7 @@ component ActionSheet {
             }
             Rectangle { height: 1px; background: Theme.line; }
             Flickable {
-                height: min(options.preferred-height, Device.win-height * 0.62);
+                height: min(options.preferred-height, root.float ? Device.win-height - 150px : Device.win-height * 0.62);
                 options := VerticalLayout {
                     padding-top: Space.xs;
                     if root.lists: SheetRow { label: "Volver"; icon: @image-url("icons/arrow-left.svg"); clicked => { root.lists = false; } }
@@ -1064,6 +1112,9 @@ component TrackList inherits ListView {
 
     cell := Rectangle {
         property <bool> held: false;
+        /// Only a left-button press may drag (a right-click opens the menu; Windows' menu eats the
+        /// release, so the row would think it is still pressed and start a drag on the next move).
+        property <bool> left-press: false;
         // Rows between the dragged one and its landing place step aside to open the gap.
         property <length> shift: root.drag-from < 0 || root.drag-from == i ? 0px
             : root.drag-from < i && i <= root.drop-index ? -root.row-h
@@ -1105,7 +1156,7 @@ component TrackList inherits ListView {
             // Dragging a queue row on desktop: the row follows the pointer and the others make room.
             // On touch, vertical swipes scroll the list; the grip (≡) on the right drags instead.
             moved => {
-                if (!root.touch && root.in-queue && self.pressed && (root.drag-from == i || abs(self.mouse-y - self.pressed-y) > 8px)) {
+                if (!root.touch && root.in-queue && self.pressed && parent.left-press && (root.drag-from == i || abs(self.mouse-y - self.pressed-y) > 8px)) {
                     if (root.drag-from != i) { root.grab-offset = self.pressed-y; }
                     // The row moves with the pointer, so the pointer's position relative to it
                     // only holds the part not yet applied: add what the row has already moved.
@@ -1113,7 +1164,7 @@ component TrackList inherits ListView {
                     root.drag-from = i;
                 }
                 // A library song dragged out of its row: it can be dropped on the queue.
-                if (!root.touch && !root.in-queue && root.menu && !entry.is-dir && self.pressed
+                if (!root.touch && !root.in-queue && root.menu && !entry.is-dir && self.pressed && parent.left-press
                     && (root.lib-drag == i || abs(self.mouse-x - self.pressed-x) > 10px || abs(self.mouse-y - self.pressed-y) > 10px)) {
                     if (root.lib-drag != i) {
                         root.lib-drag = i;
@@ -1137,7 +1188,15 @@ component TrackList inherits ListView {
                 reject
             }
             pointer-event(event) => {
-                if (event.kind == PointerEventKind.down) { parent.held = false; }
+                if (event.kind == PointerEventKind.down) {
+                    parent.held = false;
+                    parent.left-press = event.button == PointerEventButton.left;
+                    // Desktop: the song's menu at the pointer.
+                    if (event.button == PointerEventButton.right && !root.touch && root.menu && !entry.is-dir) {
+                        sheet.show-at-window(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                    }
+                }
+                if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) { parent.left-press = false; }
                 if (event.kind == PointerEventKind.cancel && root.drag-from == i) { root.drag-end(i, false); }
                 if (event.kind == PointerEventKind.up && root.drag-from == i) { root.drag-end(i, true); }
                 if ((event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) && root.lib-drag == i) {
@@ -1269,56 +1328,15 @@ component TrackList inherits ListView {
                 { id: "go-album", label: "Ir al álbum", icon: @image-url("icons/menu/vinyl-record.svg"), shown: entry.local && root.page != "albums" },
                 { id: "go-artist", label: "Ir al artista", icon: @image-url("icons/menu/microphone-stage.svg"), shown: root.page != "artists" && root.page != "online-artist" },
                 { id: "copy", label: entry.online ? "Copiar enlace" : "Copiar ruta", icon: @image-url("icons/menu/link.svg"), shown: entry.online || root.page == "folders" },
+                { id: "open-folder", label: "Abrir ubicación del archivo", icon: @image-url("icons/menu/folder-open.svg"), shown: !root.touch && entry.local && root.page == "folders" },
+                { id: "trash", label: "Enviar a la papelera", icon: @image-url("icons/menu/trash.svg"), shown: entry.local && root.page == "folders" },
+                { id: "delete", label: "Eliminar del disco…", icon: @image-url("icons/menu/x.svg"), shown: entry.local && root.page == "folders" },
                 { id: "remove", label: "Quitar de esta lista", icon: @image-url("icons/menu/x.svg"), shown: root.in-playlist },
             ];
             pick(id) => {
                 if (id == "play") { root.activate(i); } else { root.action(i, id); }
             }
             pick-playlist(p) => { root.add-to-playlist(i, p); }
-        }
-        // Desktop: covers the row so right-click reaches it first while left-click passes through.
-        // Touch: collapsed to 0×0 (the sheet above replaces it).
-        ctx := ContextMenuArea {
-            x: 0;
-            y: 0;
-            width: root.touch ? 0px : parent.width;
-            height: root.touch ? 0px : parent.height;
-            enabled: root.menu && !entry.is-dir && !root.touch;
-            Menu {
-            if entry.stats != "": MenuItem { title: "Escuchada " + entry.stats; enabled: false; }
-            if entry.stats != "": MenuSeparator { }
-            MenuItem { title: "Reproducir"; icon: @image-url("icons/menu/play.svg"); activated => { root.activate(i); } }
-            MenuItem { title: "Comenzar mix"; icon: @image-url("icons/menu/radio.svg"); activated => { root.action(i, "mix"); } }
-            MenuItem { title: "Reproducir a continuación"; icon: @image-url("icons/menu/play-next.svg"); activated => { root.action(i, "play-next"); } }
-            if !root.in-queue: MenuItem { title: "Añadir a la cola"; icon: @image-url("icons/menu/queue.svg"); activated => { root.action(i, "enqueue"); } }
-            if root.in-queue && !entry.playing: MenuItem { title: "Quitar de la cola"; icon: @image-url("icons/menu/x.svg"); activated => { root.action(i, "remove-queue"); } }
-            if root.in-queue && i > 0: MenuItem { title: "Subir una posición"; icon: @image-url("icons/menu/arrow-up.svg"); activated => { root.action(i, "move-up"); } }
-            if root.in-queue && i < root.entries.length - 1: MenuItem { title: "Bajar una posición"; icon: @image-url("icons/menu/arrow-down.svg"); activated => { root.action(i, "move-down"); } }
-            MenuSeparator { }
-            MenuItem {
-                title: entry.favorite ? "Quitar de Mis favoritos" : "Guardar en Mis favoritos";
-                icon: entry.favorite ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg");
-                activated => { root.action(i, "favorite"); }
-            }
-            Menu {
-                title: "Guardar en una lista";
-                icon: @image-url("icons/menu/playlist.svg");
-                MenuItem { title: "Nueva lista"; icon: @image-url("icons/menu/plus.svg"); activated => { root.add-to-playlist(i, -1); } }
-                MenuSeparator { }
-                for name[p] in root.playlists: MenuItem { title: name; activated => { root.add-to-playlist(i, p); } }
-            }
-            if entry.online && !entry.downloaded: MenuItem { title: "Descargar"; icon: @image-url("icons/menu/download-simple.svg"); activated => { root.action(i, "download"); } }
-            MenuSeparator { }
-            if entry.local && root.page != "albums": MenuItem { title: "Ir al álbum"; icon: @image-url("icons/menu/vinyl-record.svg"); activated => { root.action(i, "go-album"); } }
-            if root.page != "artists" && root.page != "online-artist": MenuItem { title: "Ir al artista"; icon: @image-url("icons/menu/microphone-stage.svg"); activated => { root.action(i, "go-artist"); } }
-            if entry.local && root.page == "folders": MenuItem { title: "Abrir ubicación del archivo"; icon: @image-url("icons/menu/folder-open.svg"); activated => { root.action(i, "open-folder"); } }
-            if entry.online || root.page == "folders": MenuItem { title: entry.online ? "Copiar enlace" : "Copiar ruta"; icon: @image-url("icons/menu/link.svg"); activated => { root.action(i, "copy"); } }
-            if entry.local && root.page == "folders": MenuSeparator { }
-            if entry.local && root.page == "folders": MenuItem { title: "Enviar a la papelera"; icon: @image-url("icons/menu/trash.svg"); activated => { root.action(i, "trash"); } }
-            if entry.local && root.page == "folders": MenuItem { title: "Eliminar del disco…"; icon: @image-url("icons/menu/x.svg"); activated => { root.action(i, "delete"); } }
-            if root.in-playlist: MenuSeparator { }
-            if root.in-playlist: MenuItem { title: "Quitar de esta lista"; icon: @image-url("icons/menu/x.svg"); activated => { root.action(i, "remove"); } }
-        }
         }
     }
 }
@@ -1350,7 +1368,13 @@ component CardTile inherits Rectangle {
                 }
             }
             touch := TouchArea {
-                pointer-event(event) => { if (event.kind == PointerEventKind.down) { root.held = false; } }
+                pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) { root.held = false; }
+                // Desktop: the card's menu at the pointer.
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right && !Device.touch) {
+                    sheet.show-at-window(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
+            }
                 clicked => {
                     if (!root.held) { root.activate(); }
                     root.held = false;
@@ -1391,26 +1415,6 @@ component CardTile inherits Rectangle {
             pick(id) => { if (id == "open") { root.activate(); } else { root.action(id); } }
             pick-playlist(p) => { root.add-to-playlist(p); }
         }
-        ctx := ContextMenuArea {
-            x: 0;
-            y: 0;
-            width: Device.touch ? 0px : parent.width;
-            height: Device.touch ? 0px : parent.height;
-            Menu {
-            MenuItem { title: "Abrir"; activated => { root.activate(); } }
-            MenuItem { title: "Reproducir"; icon: @image-url("icons/menu/play.svg"); activated => { root.action("play"); } }
-            MenuItem { title: "Aleatorio"; icon: @image-url("icons/menu/shuffle.svg"); activated => { root.action("shuffle"); } }
-            MenuItem { title: "Reproducir a continuación"; icon: @image-url("icons/menu/play-next.svg"); activated => { root.action("play-next"); } }
-            MenuItem { title: "Añadir a la cola"; icon: @image-url("icons/menu/queue.svg"); activated => { root.action("enqueue"); } }
-            Menu {
-                title: "Guardar en una lista";
-                icon: @image-url("icons/menu/playlist.svg");
-                MenuItem { title: "Nueva lista"; icon: @image-url("icons/menu/plus.svg"); activated => { root.add-to-playlist(-1); } }
-                MenuSeparator { }
-                for name[p] in root.playlists: MenuItem { title: name; activated => { root.add-to-playlist(p); } }
-            }
-        }
-        }
     }
 }
 
@@ -1434,7 +1438,13 @@ component MediaTile inherits Rectangle {
             }
         }
         touch := TouchArea {
-            pointer-event(event) => { if (event.kind == PointerEventKind.down) { root.held = false; } }
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) { root.held = false; }
+                // Desktop: the card's menu at the pointer.
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right && !Device.touch) {
+                    sheet.show-at-window(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
+            }
             clicked => {
                 if (!root.held) { root.open(); }
                 root.held = false;
@@ -1495,35 +1505,6 @@ component MediaTile inherits Rectangle {
             ];
             pick(id) => { if (id == "open") { root.open(); } else { root.act(id); } }
         }
-        ctx := ContextMenuArea {
-            x: 0;
-            y: 0;
-            width: Device.touch ? 0px : parent.width;
-            height: Device.touch ? 0px : parent.height;
-            Menu {
-            MenuItem { title: "Abrir"; activated => { root.open(); } }
-            if root.card.kind == "artist": MenuItem { title: "Comenzar mix"; icon: @image-url("icons/menu/radio.svg"); activated => { root.act("mix"); } }
-            if root.card.kind == "artist": MenuItem {
-                title: root.card.on ? "Dejar de seguir" : "Seguir";
-                icon: root.card.on ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg");
-                activated => { root.act("follow"); }
-            }
-            if root.card.kind != "artist": MenuItem { title: "Reproducir"; icon: @image-url("icons/menu/play.svg"); activated => { root.act("play"); } }
-            if root.card.kind == "list": MenuItem { title: "Aleatorio"; icon: @image-url("icons/menu/shuffle.svg"); activated => { root.act("shuffle"); } }
-            if root.card.kind == "song": MenuItem { title: "Comenzar mix"; icon: @image-url("icons/menu/radio.svg"); activated => { root.act("mix"); } }
-            if root.card.kind != "artist": MenuItem { title: "Reproducir a continuación"; icon: @image-url("icons/menu/play-next.svg"); activated => { root.act("play-next"); } }
-            if root.card.kind != "artist": MenuItem { title: "Añadir a la cola"; icon: @image-url("icons/menu/queue.svg"); activated => { root.act("enqueue"); } }
-            if root.card.kind == "song": MenuItem {
-                title: root.card.on ? "Quitar de Mis favoritos" : "Guardar en Mis favoritos";
-                icon: root.card.on ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg");
-                activated => { root.act("favorite"); }
-            }
-            if root.card.kind == "song": MenuItem { title: "Descargar"; icon: @image-url("icons/menu/download-simple.svg"); activated => { root.act("download"); } }
-            if root.card.kind == "song": MenuItem { title: "Ir al artista"; icon: @image-url("icons/menu/microphone-stage.svg"); activated => { root.act("go-artist"); } }
-            if root.card.kind == "list": MenuItem { title: "Guardar como lista"; icon: @image-url("icons/menu/playlist.svg"); activated => { root.act("save"); } }
-            if root.card.kind != "song": MenuItem { title: "Copiar enlace"; icon: @image-url("icons/menu/link.svg"); activated => { root.act("copy"); } }
-        }
-        }
     }
 }
 
@@ -1548,7 +1529,13 @@ component SongCell inherits Rectangle {
             }
         }
         touch := TouchArea {
-            pointer-event(event) => { if (event.kind == PointerEventKind.down) { root.held = false; } }
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) { root.held = false; }
+                // Desktop: the card's menu at the pointer.
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right && !Device.touch) {
+                    sheet.show-at-window(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
+            }
             clicked => {
                 if (!root.held) { root.open(); }
                 root.held = false;
@@ -1598,25 +1585,6 @@ component SongCell inherits Rectangle {
                 { id: "go-artist", label: "Ir al artista", icon: @image-url("icons/menu/microphone-stage.svg"), shown: true },
             ];
             pick(id) => { if (id == "open") { root.open(); } else { root.act(id); } }
-        }
-        ctx := ContextMenuArea {
-            x: 0;
-            y: 0;
-            width: Device.touch ? 0px : parent.width;
-            height: Device.touch ? 0px : parent.height;
-            Menu {
-            MenuItem { title: "Reproducir"; icon: @image-url("icons/menu/play.svg"); activated => { root.open(); } }
-            MenuItem { title: "Comenzar mix"; icon: @image-url("icons/menu/radio.svg"); activated => { root.act("mix"); } }
-            MenuItem { title: "Reproducir a continuación"; icon: @image-url("icons/menu/play-next.svg"); activated => { root.act("play-next"); } }
-            MenuItem { title: "Añadir a la cola"; icon: @image-url("icons/menu/queue.svg"); activated => { root.act("enqueue"); } }
-            MenuItem {
-                title: root.card.on ? "Quitar de Mis favoritos" : "Guardar en Mis favoritos";
-                icon: root.card.on ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg");
-                activated => { root.act("favorite"); }
-            }
-            MenuItem { title: "Descargar"; icon: @image-url("icons/menu/download-simple.svg"); activated => { root.act("download"); } }
-            MenuItem { title: "Ir al artista"; icon: @image-url("icons/menu/microphone-stage.svg"); activated => { root.act("go-artist"); } }
-        }
         }
     }
 }

@@ -87,6 +87,10 @@ fn ytdlp_command() -> Result<Command, String> {
     let exe = ytdlp_path().ok_or("Falta yt-dlp.exe (colócalo junto a la app o en %LOCALAPPDATA%\\zuno-vlc\\bin)")?;
     let mut command = Command::new(exe);
     command.args(["--no-warnings", "--quiet", "--no-playlist"]);
+    // UTF-8 output whatever the console code page: Koda reads it as UTF-8, and on Windows yt-dlp
+    // otherwise prints in cp1252, which turned "DeBÍ TiRAR MáS FOToS" into "DeB� TiRAR M�S FOToS"
+    // in the tags of saved songs.
+    command.args(["--encoding", "utf-8"]).env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
     if let Some(runtime) = js_runtime() {
         command.arg("--js-runtimes").arg(runtime);
     }
