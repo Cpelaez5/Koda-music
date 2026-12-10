@@ -3748,6 +3748,18 @@ impl App {
             }
             "play-next" => self.insert_next(vec![track]),
             "enqueue" => self.append(vec![track]),
+            // Dropped on the queue (desktop drag and drop): appended, then moved where it landed.
+            other if other.starts_with("enqueue-at:") => {
+                let at = other["enqueue-at:".len()..].parse::<usize>().unwrap_or(usize::MAX);
+                let had_queue = self.index.is_some();
+                self.append(vec![track]);
+                if had_queue && !self.connect_remote_active {
+                    let last = self.order.len().saturating_sub(1);
+                    if at < last {
+                        self.queue_move(last, at);
+                    }
+                }
+            }
             "go-album" => {
                 if let Some(key) = track.album_view {
                     self.go(View::Album(key));
@@ -5436,6 +5448,14 @@ impl App {
     /// A queue row's menu: "a continuación" and "quitar" move or drop it in the queue itself;
     /// everything else is the song's own menu.
     fn queue_action(&mut self, row: usize, action: &str) {
+        // «Subir» / «Bajar» one place (menu alternative to dragging; also on the remote queue).
+        if matches!(action, "move-up" | "move-down") {
+            let to = if action == "move-up" { row.checked_sub(1) } else { Some(row + 1) };
+            if let Some(to) = to {
+                self.queue_move(row, to);
+            }
+            return;
+        }
         if self.connect_remote_active {
             match action {
                 "play-next" => {

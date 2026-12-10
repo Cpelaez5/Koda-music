@@ -222,6 +222,10 @@ component Button inherits Rectangle {
 
 export global Device {
     in-out property <bool> touch: false;
+    /// The main window's size and its bottom system inset (gesture bar), kept by `AppWindow`.
+    in-out property <length> win-width;
+    in-out property <length> win-height;
+    in-out property <length> inset-bottom;
 }
 
 /// Clock for decorative motion: scrolling titles, the «now playing» bars, spinning covers and the
@@ -232,6 +236,21 @@ export global Ticker {
     in-out property <duration> now;
     /// Music is playing in this window's player (set by each window).
     in-out property <bool> active;
+}
+
+/// A song being dragged from a library list towards the queue (desktop). The source row fills
+/// in what it is and where the pointer is (window coordinates); the queue answers whether the
+/// pointer is over it and where the song would go.
+global Dnd {
+    in-out property <bool> active;
+    in-out property <string> title;
+    in-out property <string> detail;
+    in-out property <image> cover;
+    in-out property <bool> has-cover;
+    in-out property <length> x;
+    in-out property <length> y;
+    in-out property <bool> over-queue;
+    in-out property <int> insert-at: -1;
 }
 
 export global Spin {
@@ -767,6 +786,154 @@ component HeartButton inherits Rectangle {
     }
 }
 
+/// One option of an `ActionSheet`. `id` is what `pick` reports; "playlists" opens the list picker.
+export struct SheetItem {
+    id: string,
+    label: string,
+    icon: image,
+    shown: bool,
+}
+
+component SheetRow inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> chevron;
+    callback clicked();
+    height: 52px;
+    background: touch.pressed ? Theme.hover : transparent;
+    HorizontalLayout {
+        padding-left: Space.lg;
+        padding-right: Space.lg;
+        spacing: Space.md;
+        Image { source: root.icon; width: 22px; colorize: Theme.text; y: (parent.height - self.height) / 2; }
+        Text { text: root.label; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+        if root.chevron: Image { source: @image-url("icons/caret-right.svg"); width: 16px; colorize: Theme.muted; y: (parent.height - self.height) / 2; }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+// Touch menus as a full-width sheet from the bottom of the screen (the Android pattern), instead
+// of a small floating menu. A dimmed backdrop closes it; "Guardar en una lista" opens the lists in
+// place. Place it inside the element it belongs to with `anchor` = that element: it then covers the
+// whole window wherever the element is.
+component ActionSheet {
+    in property <string> heading;
+    in property <string> detail;
+    in property <image> cover;
+    in property <bool> has-cover;
+    in property <string> note;
+    in property <[SheetItem]> items;
+    in property <[string]> playlists;
+    callback pick(string);
+    callback pick-playlist(int); // -1: a new list
+    property <bool> lists: false;
+    width: 0px;
+    height: 0px;
+
+    public function show() { popup.show(); }
+    /// Starts the closing animation; `close-later` closes the popup when it has played.
+    function done() { root.closing = true; }
+    property <bool> closing: false;
+    function finish() {
+        root.closing = false;
+        root.lists = false;
+        popup.close();
+    }
+
+    // Covers the whole window wherever this (zero-size) element sits.
+    popup := PopupWindow {
+    x: -root.absolute-position.x;
+    y: -root.absolute-position.y;
+    width: Device.win-width;
+    height: Device.win-height;
+    close-policy: no-auto-close;
+
+    // `up` turns true one frame after the content exists (each show builds it anew): set during
+    // creation it would just be the starting value, with nothing to animate. `closing` plays the
+    // entrance backwards before the popup goes.
+    property <bool> up: false;
+    Timer {
+        interval: 16ms;
+        running: !popup.up;
+        triggered => { popup.up = true; }
+    }
+    Timer {
+        interval: 190ms;
+        running: root.closing;
+        triggered => { root.finish(); }
+    }
+    Rectangle {
+        background: #0000008c;
+        opacity: popup.up && !root.closing ? 1 : 0;
+        animate opacity { duration: root.closing ? 170ms : 220ms; easing: ease-out; }
+        TouchArea { clicked => { root.done(); } }
+    }
+    Rectangle {
+        // Slides up from below the screen (iOS / Android sheet curve), and back down.
+        y: popup.up && !root.closing ? parent.height - self.height : parent.height;
+        animate y { duration: root.closing ? 180ms : 280ms; easing: root.closing ? ease-in : cubic-bezier(0.32, 0.72, 0, 1); }
+        height: min(body.preferred-height, parent.height * 0.86);
+        border-top-left-radius: 18px;
+        border-top-right-radius: 18px;
+        background: Theme.surface;
+        // Taps on the sheet itself must not reach the backdrop.
+        TouchArea { }
+        body := VerticalLayout {
+            padding-top: 10px;
+            padding-bottom: Device.inset-bottom + Space.sm;
+            spacing: 0px;
+            Rectangle {
+                height: 14px;
+                Rectangle { width: 36px; height: 4px; y: 0; border-radius: 2px; background: Theme.line; }
+            }
+            HorizontalLayout {
+                padding-left: Space.lg;
+                padding-right: Space.lg;
+                padding-bottom: Space.md;
+                spacing: Space.md;
+                if root.has-cover: Cover { width: 48px; height: 48px; source: root.cover; has-image: true; }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    Text { text: root.lists ? "Guardar en una lista" : root.heading; color: Theme.text; font-weight: 600; overflow: elide; }
+                    if !root.lists && root.detail != "": Text { text: root.detail; color: Theme.muted; font-size: Font.small; overflow: elide; }
+                    if !root.lists && root.note != "": Text { text: root.note; color: Theme.faint; font-size: Font.small; overflow: elide; }
+                }
+            }
+            Rectangle { height: 1px; background: Theme.line; }
+            Flickable {
+                height: min(options.preferred-height, Device.win-height * 0.62);
+                options := VerticalLayout {
+                    padding-top: Space.xs;
+                    if root.lists: SheetRow { label: "Volver"; icon: @image-url("icons/arrow-left.svg"); clicked => { root.lists = false; } }
+                    if root.lists: SheetRow { label: "Nueva lista"; icon: @image-url("icons/menu/plus.svg"); clicked => { root.pick-playlist(-1); root.done(); } }
+                    if root.lists: VerticalLayout {
+                        for name[p] in root.playlists: SheetRow { label: name; icon: @image-url("icons/menu/playlist.svg"); clicked => { root.pick-playlist(p); root.done(); } }
+                    }
+                    if !root.lists: VerticalLayout {
+                      for item in root.items: VerticalLayout {
+                        if item.shown: SheetRow {
+                            label: item.label;
+                            icon: item.icon;
+                            chevron: item.id == "playlists";
+                            clicked => {
+                                if (item.id == "playlists") {
+                                    root.lists = true;
+                                } else {
+                                    root.pick(item.id);
+                                    root.done();
+                                }
+                            }
+                        }
+                    }
+                    }
+                }
+            }
+        }
+    }
+    }
+}
+
 component TrackList inherits ListView {
     in property <[Entry]> entries;
     in property <[string]> playlists;
@@ -783,28 +950,150 @@ component TrackList inherits ListView {
     /// The view the list is in: the menu leaves out what would be pointless there ("Ir al
     /// artista" on the artist's own page) and keeps file actions for Carpetas.
     in property <string> page;
+    /// Queue reordering: the row being dragged, where it would land, and how far it has moved.
     property <int> drag-from: -1;
     property <int> drop-index: -1;
+    property <length> drag-dy;
+    property <length> row-h: root.touch ? 62px : 56px;
+    property <int> drop-to;
+    /// The library row being dragged to the queue (desktop), or -1.
+    property <int> lib-drag: -1;
+    /// The queue: whether a dragged song is over it, and the place it would take.
+    property <bool> dnd-over: root.in-queue && Dnd.active
+        && Dnd.x >= self.absolute-position.x && Dnd.x <= self.absolute-position.x + self.width
+        && Dnd.y >= self.absolute-position.y && Dnd.y <= self.absolute-position.y + self.height;
+    property <int> dnd-at: !self.dnd-over ? -1
+        : max(0, min(root.entries.length, round((Dnd.y - self.absolute-position.y - self.content-y) / root.row-h)));
+    changed dnd-over => { if (root.in-queue) { Dnd.over-queue = self.dnd-over; } }
+    changed dnd-at => { if (root.in-queue) { Dnd.insert-at = self.dnd-at; } }
     callback activate(int);
     callback action(int, string);
     callback add-to-playlist(int, int); // -1: a new list
     callback move(int, int);
-    for entry[i] in root.entries: Rectangle {
-        height: root.touch ? 62px : 56px;
 
-    Rectangle {
+    // The queue's drag, as the panel around the list sees it. A ListView only keeps the rows on
+    // screen alive, so anything that must survive scrolling (the floating copy of the dragged song,
+    // the touch grip strip, the auto-scroll timer) lives in that panel, not in a row.
+    out property <bool> dragging: root.drag-from >= 0;
+    out property <int> dragged: root.drag-from;
+    out property <length> row-height: root.row-h;
+    /// Where the dragged song's middle is inside the visible list, and how hard it pushes
+    /// against an edge (-1 … 1): the list scrolls faster the deeper it goes into the edge.
+    out property <length> drag-center: root.drag-from < 0 ? 0px
+        : root.drag-from * root.row-h + root.row-h / 2 + root.drag-dy + root.content-y;
+    property <length> edge: root.row-h * 1.3;
+    out property <float> edge-push: root.drag-from < 0 ? 0
+        : root.drag-center < root.edge ? -min(1, (root.edge - root.drag-center) / root.edge)
+        : root.drag-center > root.visible-height - root.edge ? min(1, (root.drag-center - root.visible-height + root.edge) / root.edge)
+        : 0;
+    /// The drag comes from the panel's grip strip (touch): the finger's travel is measured there,
+    /// so scrolling is added on top of it.
+    property <bool> by-grip: false;
+    property <length> grip-travel;
+    property <length> scroll-acc;
+    property <length> scroll-from;
+
+    /// One auto-scroll step (called ~60 times a second by the panel while `edge-push` != 0).
+    public function scroll-step() {
+        if (root.drag-from < 0) { return; }
+        // Ease in: a light push creeps, a deep one runs (up to ~1100 px/s).
+        root.scroll-from = root.content-y;
+        root.content-y = max(min(0px, root.visible-height - root.content-height), min(0px, root.content-y - root.edge-push * abs(root.edge-push) * 18px));
+        root.scroll-acc += root.scroll-from - root.content-y;
+        root.drag-to(root.drag-from, root.drag-dy + (root.scroll-from - root.content-y));
+    }
+    /// Mouse drags: where in the row the pointer grabbed it, so any pointer position (from the
+    /// row or from the panel's layer) maps to the same drag.
+    property <length> grab-offset;
+    /// The panel's layer took over a mouse drag (the dragged row was scrolled out and recycled):
+    /// pointer `y` in list coordinates.
+    public function pointer-at(y: length) {
+        if (root.drag-from >= 0 && !root.by-grip) {
+            root.drag-to(root.drag-from, y - root.grab-offset - root.drag-from * root.row-h - root.content-y);
+        }
+    }
+    public function pointer-release(commit: bool) {
+        if (root.drag-from >= 0 && !root.by-grip) { root.drag-end(root.drag-from, commit); }
+    }
+    /// The mouse wheel during a drag: scroll, keeping the song under the pointer.
+    public function wheel(delta: length) {
+        if (root.drag-from < 0) { return; }
+        root.scroll-from = root.content-y;
+        root.content-y = max(min(0px, root.visible-height - root.content-height), min(0px, root.content-y + delta));
+        root.scroll-acc += root.scroll-from - root.content-y;
+        root.drag-to(root.drag-from, root.drag-dy + (root.scroll-from - root.content-y));
+    }
+    /// Touch grip strip: pressed at `y` (list coordinates) and moved; then `grip-move` with the
+    /// finger's total travel; `grip-end` when it lifts.
+    public function grip-begin(y: length) {
+        root.lib-drag = -1;
+        if (y < 0px || root.entries.length == 0) { return; }
+        root.grip-travel = 0px;
+        root.scroll-acc = 0px;
+        root.by-grip = true;
+        root.drag-from = max(0, min(root.entries.length - 1, floor((y - root.content-y) / root.row-h)));
+        root.drag-to(root.drag-from, 0px);
+    }
+    public function grip-move(travel: length) {
+        if (root.by-grip && root.drag-from >= 0) { root.drag-to(root.drag-from, travel + root.scroll-acc); }
+    }
+    public function grip-end(commit: bool) {
+        if (root.by-grip && root.drag-from >= 0) {
+            root.by-grip = false;
+            root.drag-end(root.drag-from, commit);
+        }
+    }
+
+    function drag-to(from: int, dy: length) {
+        root.drag-dy = dy;
+        root.drop-index = max(0, min(root.entries.length - 1, from + round(dy / root.row-h)));
+    }
+    function drag-end(from: int, commit: bool) {
+        // Clear the drag first (no settle animation), then reorder.
+        root.drop-to = root.drop-index;
+        root.drag-from = -1;
+        root.drop-index = -1;
+        root.drag-dy = 0px;
+        if (commit && root.drop-to >= 0 && root.drop-to != from) { root.move(from, root.drop-to); }
+    }
+
+    for entry[i] in root.entries: Rectangle {
+        height: root.row-h;
+        // The panel around the queue draws the dragged song (its row may scroll out of existence).
+        opacity: root.in-queue && root.drag-from == i ? 0 : 1;
+
+    cell := Rectangle {
         property <bool> held: false;
+        // Rows between the dragged one and its landing place step aside to open the gap.
+        property <length> shift: root.drag-from < 0 || root.drag-from == i ? 0px
+            : root.drag-from < i && i <= root.drop-index ? -root.row-h
+            : root.drop-index <= i && i < root.drag-from ? root.row-h
+            : 0px;
+        property <length> shift-smooth: self.shift;
+        animate shift-smooth { duration: root.drag-from >= 0 ? Motion.fast : 0ms; easing: Motion.ease-out; }
+        y: self.shift-smooth + (root.drag-from == i ? root.drag-dy : 0px);
         height: parent.height;
         border-radius: Radius.sm;
-        background: entry.playing ? Theme.raised : row.pressed || row.has-hover || root.drag-from == i ? Theme.hover : transparent;
+        // On touch, has-hover sticks to the last row touched: only presses highlight there.
+        background: root.drag-from == i ? Theme.raised : entry.playing ? Theme.raised : row.pressed || (row.has-hover && !root.touch) ? Theme.hover : transparent;
+        drop-shadow-blur: root.drag-from == i ? 18px : 0px;
+        drop-shadow-offset-y: root.drag-from == i ? 6px : 0px;
+        drop-shadow-color: #00000099;
         animate background { duration: Motion.instant; easing: Motion.ease-out; }
+        if root.dnd-over && (root.dnd-at == i || (root.dnd-at == root.entries.length && i == root.entries.length - 1)): Rectangle {
+            y: root.dnd-at == i ? -1.5px : parent.height - 1.5px;
+            height: 3px;
+            border-radius: 1.5px;
+            background: Theme.accent;
+            Rectangle { x: -4px; width: 9px; height: 9px; border-radius: 4.5px; background: Theme.accent; }
+        }
         hold := Timer {
             interval: 480ms;
             running: root.touch && root.menu && !entry.is-dir && row.pressed && !parent.held && root.drag-from < 0
                 && abs(row.mouse-x - row.pressed-x) < 10px && abs(row.mouse-y - row.pressed-y) < 10px;
             triggered => {
                 parent.held = true;
-                ctx.show({ x: row.mouse-x, y: row.mouse-y });
+                sheet.show();
             }
         }
         row := TouchArea {
@@ -813,33 +1102,54 @@ component TrackList inherits ListView {
                 if (!parent.held && (entry.is-dir || root.touch)) { root.activate(i); }
                 parent.held = false;
             }
-            // Dragging a queue row on desktop: where it would land follows the pointer, row by row.
-            // On touch, vertical swipes scroll ListView cleanly (queue reorder uses the row menu).
+            // Dragging a queue row on desktop: the row follows the pointer and the others make room.
+            // On touch, vertical swipes scroll the list; the grip (≡) on the right drags instead.
             moved => {
-                if (!root.touch && root.in-queue && self.pressed && abs(self.mouse-y - self.pressed-y) > 8px) {
+                if (!root.touch && root.in-queue && self.pressed && (root.drag-from == i || abs(self.mouse-y - self.pressed-y) > 8px)) {
+                    if (root.drag-from != i) { root.grab-offset = self.pressed-y; }
+                    // The row moves with the pointer, so the pointer's position relative to it
+                    // only holds the part not yet applied: add what the row has already moved.
+                    root.drag-to(i, (root.drag-from == i ? root.drag-dy : 0px) + self.mouse-y - self.pressed-y);
                     root.drag-from = i;
-                    root.drop-index = max(0, min(root.entries.length - 1, i + floor(self.mouse-y / (root.touch ? 62px : 56px))));
                 }
+                // A library song dragged out of its row: it can be dropped on the queue.
+                if (!root.touch && !root.in-queue && root.menu && !entry.is-dir && self.pressed
+                    && (root.lib-drag == i || abs(self.mouse-x - self.pressed-x) > 10px || abs(self.mouse-y - self.pressed-y) > 10px)) {
+                    if (root.lib-drag != i) {
+                        root.lib-drag = i;
+                        Dnd.title = entry.name;
+                        Dnd.detail = entry.detail;
+                        Dnd.cover = entry.cover;
+                        Dnd.has-cover = entry.has-cover;
+                        Dnd.active = true;
+                    }
+                    Dnd.x = self.absolute-position.x + self.mouse-x;
+                    Dnd.y = self.absolute-position.y + self.mouse-y;
+                }
+            }
+            // The wheel while dragging this row scrolls the queue (the row holds the mouse, so the
+            // list would not get it).
+            scroll-event(event) => {
+                if (root.drag-from == i && !root.by-grip) {
+                    root.wheel(event.delta-y);
+                    return accept;
+                }
+                reject
             }
             pointer-event(event) => {
                 if (event.kind == PointerEventKind.down) { parent.held = false; }
-                if (event.kind == PointerEventKind.cancel && root.drag-from == i) {
-                    root.drag-from = -1;
-                    root.drop-index = -1;
-                }
-                if (event.kind == PointerEventKind.up && root.drag-from == i) {
-                    if (root.drop-index >= 0 && root.drop-index != i) { root.move(i, root.drop-index); }
-                    root.drag-from = -1;
-                    root.drop-index = -1;
+                if (event.kind == PointerEventKind.cancel && root.drag-from == i) { root.drag-end(i, false); }
+                if (event.kind == PointerEventKind.up && root.drag-from == i) { root.drag-end(i, true); }
+                if ((event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) && root.lib-drag == i) {
+                    if (event.kind == PointerEventKind.up && Dnd.over-queue && Dnd.insert-at >= 0) {
+                        root.action(i, "enqueue-at:" + Dnd.insert-at);
+                    }
+                    root.lib-drag = -1;
+                    Dnd.active = false;
+                    Dnd.over-queue = false;
+                    Dnd.insert-at = -1;
                 }
             }
-        }
-        // Where the dragged song will go: a line in the accent above or below this row.
-        if root.drag-from >= 0 && root.drop-index == i && root.drag-from != i: Rectangle {
-            y: root.drop-index > root.drag-from ? parent.height - 3px : 0px;
-            height: 3px;
-            border-radius: 1.5px;
-            background: Theme.accent;
         }
         HorizontalLayout {
             padding-left: root.touch ? Space.xs : Space.sm;
@@ -893,12 +1203,14 @@ component TrackList inherits ListView {
                 }
                 if root.offer-download && !entry.local && !entry.downloaded: IconButton { icon: @image-url("icons/download-simple.svg"); size: 32px; glyph: 18px; clicked => { root.action(i, "download"); } }
             }
-            if root.touch && !entry.is-dir && root.offer-download && !entry.local && !entry.downloaded: IconButton {
-                icon: @image-url("icons/download-simple.svg");
-                size: 36px;
-                glyph: 18px;
-                y: (parent.height - self.height) / 2;
-                clicked => { root.action(i, "download"); }
+            if root.touch && !entry.is-dir && root.offer-download && !entry.local && !entry.downloaded: VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: @image-url("icons/download-simple.svg");
+                    size: 36px;
+                    glyph: 18px;
+                    clicked => { root.action(i, "download"); }
+                }
             }
             // The heart shows on hover (or always on touch), and stays (filled) on favourites.
             if root.hearts && !entry.is-dir: VerticalLayout {
@@ -912,23 +1224,66 @@ component TrackList inherits ListView {
                 }
             }
             if !root.touch: Text { text: entry.duration; color: Theme.faint; vertical-alignment: center; font-size: Font.small; width: 40px; horizontal-alignment: right; }
-            if root.touch && root.menu && !entry.is-dir: more-btn := IconButton {
-                icon: @image-url("icons/dots-three.svg");
-                size: 38px;
-                glyph: 20px;
-                y: (parent.height - self.height) / 2;
-                clicked => { ctx.show({ x: more-btn.x, y: more-btn.y + more-btn.height }); }
+            // Centred like the heart (a layout ignores y).
+            if root.touch && root.menu && !entry.is-dir: VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: @image-url("icons/dots-three.svg");
+                    size: 38px;
+                    glyph: 20px;
+                    clicked => { sheet.show(); }
+                }
+            }
+            // Touch queue: the grip (≡). The queue panel puts a strip over this column that handles
+            // the drag, so it starts at once and survives scrolling.
+            if root.touch && root.in-queue && !entry.is-dir: Rectangle {
+                width: 40px;
+                Icon {
+                    source: @image-url("icons/dots-six-vertical.svg");
+                    tint: Theme.faint;
+                    width: 20px;
+                    height: 20px;
+                }
             }
         }
     }
+        // Touch: the row's options as a full-width sheet (⋯ or a long press).
+        sheet := ActionSheet {
+            heading: entry.name;
+            detail: entry.detail;
+            cover: entry.cover;
+            has-cover: entry.has-cover;
+            note: entry.stats != "" ? "Escuchada " + entry.stats : "";
+            playlists: root.playlists;
+            items: [
+                { id: "play", label: "Reproducir", icon: @image-url("icons/menu/play.svg"), shown: true },
+                { id: "mix", label: "Comenzar mix", icon: @image-url("icons/menu/radio.svg"), shown: true },
+                { id: "play-next", label: "Reproducir a continuación", icon: @image-url("icons/menu/play-next.svg"), shown: true },
+                { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: !root.in-queue },
+                { id: "remove-queue", label: "Quitar de la cola", icon: @image-url("icons/menu/x.svg"), shown: root.in-queue && !entry.playing },
+                { id: "move-up", label: "Subir una posición", icon: @image-url("icons/menu/arrow-up.svg"), shown: root.in-queue && i > 0 },
+                { id: "move-down", label: "Bajar una posición", icon: @image-url("icons/menu/arrow-down.svg"), shown: root.in-queue && i < root.entries.length - 1 },
+                { id: "favorite", label: entry.favorite ? "Quitar de Mis favoritos" : "Guardar en Mis favoritos", icon: entry.favorite ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg"), shown: true },
+                { id: "playlists", label: "Guardar en una lista", icon: @image-url("icons/menu/playlist.svg"), shown: true },
+                { id: "download", label: "Descargar", icon: @image-url("icons/menu/download-simple.svg"), shown: entry.online && !entry.downloaded },
+                { id: "go-album", label: "Ir al álbum", icon: @image-url("icons/menu/vinyl-record.svg"), shown: entry.local && root.page != "albums" },
+                { id: "go-artist", label: "Ir al artista", icon: @image-url("icons/menu/microphone-stage.svg"), shown: root.page != "artists" && root.page != "online-artist" },
+                { id: "copy", label: entry.online ? "Copiar enlace" : "Copiar ruta", icon: @image-url("icons/menu/link.svg"), shown: entry.online || root.page == "folders" },
+                { id: "remove", label: "Quitar de esta lista", icon: @image-url("icons/menu/x.svg"), shown: root.in-playlist },
+            ];
+            pick(id) => {
+                if (id == "play") { root.activate(i); } else { root.action(i, id); }
+            }
+            pick-playlist(p) => { root.add-to-playlist(i, p); }
+        }
         // Desktop: covers the row so right-click reaches it first while left-click passes through.
-        // Touch: collapsed to 0×0 so single-tap hits TouchArea directly; ⋯ and long-press call ctx.show().
+        // Touch: collapsed to 0×0 (the sheet above replaces it).
         ctx := ContextMenuArea {
             x: 0;
             y: 0;
             width: root.touch ? 0px : parent.width;
             height: root.touch ? 0px : parent.height;
-            enabled: root.menu && !entry.is-dir;
+            enabled: root.menu && !entry.is-dir && !root.touch;
             Menu {
             if entry.stats != "": MenuItem { title: "Escuchada " + entry.stats; enabled: false; }
             if entry.stats != "": MenuSeparator { }
@@ -937,6 +1292,8 @@ component TrackList inherits ListView {
             MenuItem { title: "Reproducir a continuación"; icon: @image-url("icons/menu/play-next.svg"); activated => { root.action(i, "play-next"); } }
             if !root.in-queue: MenuItem { title: "Añadir a la cola"; icon: @image-url("icons/menu/queue.svg"); activated => { root.action(i, "enqueue"); } }
             if root.in-queue && !entry.playing: MenuItem { title: "Quitar de la cola"; icon: @image-url("icons/menu/x.svg"); activated => { root.action(i, "remove-queue"); } }
+            if root.in-queue && i > 0: MenuItem { title: "Subir una posición"; icon: @image-url("icons/menu/arrow-up.svg"); activated => { root.action(i, "move-up"); } }
+            if root.in-queue && i < root.entries.length - 1: MenuItem { title: "Bajar una posición"; icon: @image-url("icons/menu/arrow-down.svg"); activated => { root.action(i, "move-down"); } }
             MenuSeparator { }
             MenuItem {
                 title: entry.favorite ? "Quitar de Mis favoritos" : "Guardar en Mis favoritos";
@@ -989,7 +1346,7 @@ component CardTile inherits Rectangle {
                     && abs(touch.mouse-x - touch.pressed-x) < 10px && abs(touch.mouse-y - touch.pressed-y) < 10px;
                 triggered => {
                     root.held = true;
-                    ctx.show({ x: touch.mouse-x, y: touch.mouse-y });
+                    sheet.show();
                 }
             }
             touch := TouchArea {
@@ -1015,6 +1372,24 @@ component CardTile inherits Rectangle {
                     Text { text: root.card.subtitle; color: Theme.muted; font-size: Font.small; overflow: elide; horizontal-alignment: root.card.round ? center : left; }
                 }
             }
+        }
+        // Touch: the options as a full-width sheet (long press).
+        sheet := ActionSheet {
+            heading: root.card.title;
+            detail: root.card.subtitle;
+            cover: root.card.cover;
+            has-cover: root.card.has-cover;
+            playlists: root.playlists;
+            items: [
+                { id: "open", label: "Abrir", icon: @image-url("icons/caret-right.svg"), shown: true },
+                { id: "play", label: "Reproducir", icon: @image-url("icons/menu/play.svg"), shown: true },
+                { id: "shuffle", label: "Aleatorio", icon: @image-url("icons/menu/shuffle.svg"), shown: true },
+                { id: "play-next", label: "Reproducir a continuación", icon: @image-url("icons/menu/play-next.svg"), shown: true },
+                { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: true },
+                { id: "playlists", label: "Guardar en una lista", icon: @image-url("icons/menu/playlist.svg"), shown: true },
+            ];
+            pick(id) => { if (id == "open") { root.activate(); } else { root.action(id); } }
+            pick-playlist(p) => { root.add-to-playlist(p); }
         }
         ctx := ContextMenuArea {
             x: 0;
@@ -1055,7 +1430,7 @@ component MediaTile inherits Rectangle {
                 && abs(touch.mouse-x - touch.pressed-x) < 10px && abs(touch.mouse-y - touch.pressed-y) < 10px;
             triggered => {
                 root.held = true;
-                ctx.show({ x: touch.mouse-x, y: touch.mouse-y });
+                sheet.show();
             }
         }
         touch := TouchArea {
@@ -1097,6 +1472,28 @@ component MediaTile inherits Rectangle {
                 Text { text: root.card.title; color: Theme.text; font-weight: 600; font-size: Font.small; overflow: elide; horizontal-alignment: root.card.round ? center : left; }
                 Text { text: root.card.subtitle; color: Theme.muted; font-size: Font.micro; overflow: elide; horizontal-alignment: root.card.round ? center : left; }
             }
+        }
+        // Touch: the options as a full-width sheet (long press).
+        sheet := ActionSheet {
+            heading: root.card.title;
+            detail: root.card.subtitle;
+            cover: root.card.cover;
+            has-cover: root.card.has-cover;
+            items: [
+                { id: "open", label: "Abrir", icon: @image-url("icons/caret-right.svg"), shown: true },
+                { id: "mix", label: "Comenzar mix", icon: @image-url("icons/menu/radio.svg"), shown: root.card.kind == "artist" || root.card.kind == "song" },
+                { id: "follow", label: root.card.on ? "Dejar de seguir" : "Seguir", icon: root.card.on ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg"), shown: root.card.kind == "artist" },
+                { id: "play", label: "Reproducir", icon: @image-url("icons/menu/play.svg"), shown: root.card.kind != "artist" },
+                { id: "shuffle", label: "Aleatorio", icon: @image-url("icons/menu/shuffle.svg"), shown: root.card.kind == "list" },
+                { id: "play-next", label: "Reproducir a continuación", icon: @image-url("icons/menu/play-next.svg"), shown: root.card.kind != "artist" },
+                { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: root.card.kind != "artist" },
+                { id: "favorite", label: root.card.on ? "Quitar de Mis favoritos" : "Guardar en Mis favoritos", icon: root.card.on ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg"), shown: root.card.kind == "song" },
+                { id: "download", label: "Descargar", icon: @image-url("icons/menu/download-simple.svg"), shown: root.card.kind == "song" },
+                { id: "go-artist", label: "Ir al artista", icon: @image-url("icons/menu/microphone-stage.svg"), shown: root.card.kind == "song" },
+                { id: "save", label: "Guardar como lista", icon: @image-url("icons/menu/playlist.svg"), shown: root.card.kind == "list" },
+                { id: "copy", label: "Copiar enlace", icon: @image-url("icons/menu/link.svg"), shown: root.card.kind != "song" },
+            ];
+            pick(id) => { if (id == "open") { root.open(); } else { root.act(id); } }
         }
         ctx := ContextMenuArea {
             x: 0;
@@ -1147,7 +1544,7 @@ component SongCell inherits Rectangle {
                 && abs(touch.mouse-x - touch.pressed-x) < 10px && abs(touch.mouse-y - touch.pressed-y) < 10px;
             triggered => {
                 root.held = true;
-                ctx.show({ x: touch.mouse-x, y: touch.mouse-y });
+                sheet.show();
             }
         }
         touch := TouchArea {
@@ -1184,6 +1581,23 @@ component SongCell inherits Rectangle {
                 alignment: center;
                 Icon { source: @image-url("icons/heart-fill.svg"); width: 14px; height: 14px; tint: Theme.accent; }
             }
+        }
+        // Touch: the options as a full-width sheet (long press).
+        sheet := ActionSheet {
+            heading: root.card.title;
+            detail: root.card.subtitle;
+            cover: root.card.cover;
+            has-cover: root.card.has-cover;
+            items: [
+                { id: "open", label: "Reproducir", icon: @image-url("icons/menu/play.svg"), shown: true },
+                { id: "mix", label: "Comenzar mix", icon: @image-url("icons/menu/radio.svg"), shown: true },
+                { id: "play-next", label: "Reproducir a continuación", icon: @image-url("icons/menu/play-next.svg"), shown: true },
+                { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: true },
+                { id: "favorite", label: root.card.on ? "Quitar de Mis favoritos" : "Guardar en Mis favoritos", icon: root.card.on ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg"), shown: true },
+                { id: "download", label: "Descargar", icon: @image-url("icons/menu/download-simple.svg"), shown: true },
+                { id: "go-artist", label: "Ir al artista", icon: @image-url("icons/menu/microphone-stage.svg"), shown: true },
+            ];
+            pick(id) => { if (id == "open") { root.open(); } else { root.act(id); } }
         }
         ctx := ContextMenuArea {
             x: 0;
@@ -4027,12 +4441,20 @@ export component AppWindow inherits Window {
         root.panel-fills = panel-open && (root.tiny || root.width - sidebar - panel - 40px < Breakpoint.min-content);
         root.content-room = root.width - sidebar - (panel-open && !root.panel-fills ? panel : 0px) - 40px;
     }
-    changed width => { root.update-layout(); }
+    changed width => { root.update-layout(); Device.win-width = self.width; }
     changed queue-open => { root.update-layout(); }
     changed lyrics-open => { root.update-layout(); }
     changed queue-compact => { root.update-layout(); }
     changed effects-open => { root.update-layout(); }
-    init => { root.update-layout(); Ticker.active = self.playing; }
+    init => {
+        root.update-layout();
+        Ticker.active = self.playing;
+        Device.win-width = self.width;
+        Device.win-height = self.height;
+        Device.inset-bottom = self.inset-bottom;
+    }
+    changed height => { Device.win-height = self.height; }
+    changed inset-bottom => { Device.inset-bottom = self.inset-bottom; }
     /// The phone layout's "Más" sheet.
     in-out property <bool> more-open;
 
@@ -4501,6 +4923,11 @@ export component AppWindow inherits Window {
             // The queue (VLC's playlist toggle). Folds to a rail of covers (not on phones).
             if root.queue-open && !root.effects-open: qpanel := Rectangle {
                 property <bool> rail: root.queue-compact && !root.panel-fills;
+                border-radius: Radius.lg;
+                border-width: Dnd.active ? 2px : 0px;
+                border-color: Dnd.over-queue ? Theme.accent : Theme.line;
+                background: Dnd.over-queue ? Theme.accent.with-alpha(0.06) : transparent;
+                animate border-color, background { duration: Motion.fast; easing: Motion.ease-out; }
                 min-width: root.panel-fills ? 0px : self.rail ? 84px : 340px;
                 max-width: root.panel-fills ? 100000px : self.rail ? 84px : 340px;
                 horizontal-stretch: root.panel-fills ? 1 : 0;
@@ -4530,18 +4957,98 @@ export component AppWindow inherits Window {
                         if !qpanel.rail: IconButton { icon: @image-url("icons/x.svg"); clicked => { root.queue-open = false; } }
                     }
                     if !qpanel.rail && root.queue-entries.length == 0: Text { text: "La cola está vacía. Reproduce algo y aparecerá aquí."; color: Theme.muted; wrap: word-wrap; }
-                    if !qpanel.rail: TrackList {
+                    if !qpanel.rail: Rectangle {
                         vertical-stretch: 1;
-                        hearts: false;
-                        touch: root.touch;
-                        in-queue: true;
-                        page: "queue";
-                        playlists: root.playlist-names;
-                        entries: root.queue-entries;
-                        activate(i) => { root.queue-activate(i); }
-                        action(i, a) => { root.queue-action(i, a); }
-                        add-to-playlist(i, p) => { root.queue-to-playlist(i, p); }
-                        move(from, to) => { root.queue-move(from, to); }
+                        clip: true;
+                        qlist := TrackList {
+                            width: parent.width;
+                            height: parent.height;
+                            hearts: false;
+                            touch: root.touch;
+                            in-queue: true;
+                            page: "queue";
+                            playlists: root.playlist-names;
+                            entries: root.queue-entries;
+                            activate(i) => { root.queue-activate(i); }
+                            action(i, a) => { root.queue-action(i, a); }
+                            add-to-playlist(i, p) => { root.queue-to-playlist(i, p); }
+                            move(from, to) => { root.queue-move(from, to); }
+                        }
+                        // Auto-scroll while the dragged song pushes against the top or bottom.
+                        Timer {
+                            interval: 16ms;
+                            running: qlist.dragging && qlist.edge-push != 0;
+                            triggered => { qlist.scroll-step(); }
+                        }
+                        // Mouse drags: while one is on, this layer covers the list. It gets nothing while
+                        // the dragged row holds the mouse; if that row scrolls out and is recycled, the
+                        // pointer, the wheel and the release land here and the drag carries on.
+                        if !root.touch && qlist.dragging: TouchArea {
+                            pointer-event(event) => {
+                                if (event.kind == PointerEventKind.move) { qlist.pointer-at(self.mouse-y); }
+                                if (event.kind == PointerEventKind.up) { qlist.pointer-release(true); }
+                                if (event.kind == PointerEventKind.cancel) { qlist.pointer-release(false); }
+                            }
+                            scroll-event(event) => {
+                                qlist.wheel(event.delta-y);
+                                accept
+                            }
+                        }
+                        // Touch: the grip column. Outside the list's scrolling, so a drag starts as soon
+                        // as the finger moves and nothing takes the gesture away.
+                        if root.touch: TouchArea {
+                            x: parent.width - 48px;
+                            width: 48px;
+                            property <bool> started: false;
+                            moved => {
+                                if (self.pressed) {
+                                    if (!self.started && abs(self.mouse-y - self.pressed-y) > 4px) {
+                                        self.started = true;
+                                        qlist.grip-begin(self.pressed-y);
+                                    }
+                                    if (self.started) { qlist.grip-move(self.mouse-y - self.pressed-y); }
+                                }
+                            }
+                            pointer-event(event) => {
+                                if (event.kind == PointerEventKind.down) { self.started = false; }
+                                if (event.kind == PointerEventKind.up && self.started) { qlist.grip-end(true); self.started = false; }
+                                if (event.kind == PointerEventKind.cancel && self.started) { qlist.grip-end(false); self.started = false; }
+                            }
+                        }
+                        // The song being moved, lifted above the list and following the finger / pointer.
+                        if qlist.dragging && qlist.dragged < root.queue-entries.length: Rectangle {
+                            property <Entry> e: root.queue-entries[qlist.dragged];
+                            x: 0;
+                            y: qlist.drag-center - qlist.row-height / 2;
+                            width: parent.width;
+                            height: qlist.row-height;
+                            border-radius: Radius.sm;
+                            background: Theme.raised;
+                            border-width: 1px;
+                            border-color: Theme.accent.with-alpha(0.5);
+                            drop-shadow-blur: 20px;
+                            drop-shadow-offset-y: 8px;
+                            drop-shadow-color: #000000b3;
+                            HorizontalLayout {
+                                padding-left: root.touch ? Space.xs : Space.sm;
+                                padding-right: root.touch ? Space.xs : Space.md;
+                                padding-top: 6px;
+                                padding-bottom: 6px;
+                                spacing: root.touch ? Space.sm : Space.md;
+                                Cover { width: root.touch ? 46px : 44px; height: self.width; y: (parent.height - self.height) / 2; source: e.cover; has-image: e.has-cover; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text { text: e.name; color: e.playing ? Theme.accent : Theme.text; font-weight: 600; overflow: elide; }
+                                    Text { text: e.detail; color: Theme.muted; font-size: Font.small; overflow: elide; }
+                                }
+                                Rectangle {
+                                    width: 40px;
+                                    Icon { source: @image-url("icons/dots-six-vertical.svg"); tint: Theme.accent; width: 20px; height: 20px; }
+                                }
+                            }
+                        }
                     }
                     if qpanel.rail: CoverRail {
                         vertical-stretch: 1;
@@ -4919,25 +5426,14 @@ export component AppWindow inherits Window {
         if root.tiny && root.inset-bottom < 100px: Rectangle {
             height: 68px;
             background: Theme.surface;
-            seek := TouchArea {
-                y: 0;
-                height: 14px;
-                function seek-to(px: length) {
-                    root.seek(max(root.duration, 1) * clamp(px / self.width, 0, 1));
-                }
-                pointer-event(event) => {
-                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) { self.seek-to(self.mouse-x); }
-                }
-                moved => { if (self.pressed) { self.seek-to(self.mouse-x); } }
-            }
             Rectangle {
                 y: 0;
-                height: seek.has-hover || seek.pressed ? 4px : 2px;
+                height: seek.pressed ? 4px : 2px;
                 background: Theme.line;
                 animate height { duration: Motion.fast; easing: Motion.ease-out; }
                 Rectangle {
                     x: 0;
-                    width: parent.width * clamp(root.position / max(root.duration, 1), 0, 1);
+                    width: parent.width * (seek.frac >= 0 ? seek.frac : clamp(root.position / max(root.duration, 1), 0, 1));
                     background: Theme.accent;
                 }
             }
@@ -4970,9 +5466,48 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                    // While seeking: where the song will jump to, over the titles.
+                    if seek.frac >= 0: Rectangle {
+                        background: Theme.surface;
+                        border-radius: Radius.sm;
+                        Text {
+                            property <int> secs: floor(seek.frac * max(root.duration, 1));
+                            text: floor(self.secs / 60) + ":" + (mod(self.secs, 60) < 10 ? "0" : "") + mod(self.secs, 60)
+                                + " / " + floor(floor(root.duration) / 60) + ":" + (mod(floor(root.duration), 60) < 10 ? "0" : "") + mod(floor(root.duration), 60);
+                            color: Theme.text;
+                            font-family: Font.mono;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
                 }
                 IconButton { icon: root.playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg"); primary: true; size: 42px; glyph: 20px; y: (parent.height - self.height) / 2; clicked => { root.toggle-play(); } }
                 IconButton { icon: @image-url("icons/skip-forward.svg"); size: 40px; glyph: 20px; y: (parent.height - self.height) / 2; clicked => { root.next(); } }
+            }
+            // On top of the rest: the seek strip. Dragging previews the spot (bar, thumb and time
+            // over the titles); the song jumps once, on release.
+            seek := TouchArea {
+                y: 0;
+                height: 18px;
+                in-out property <float> frac: -1;
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down) { self.frac = clamp(self.mouse-x / self.width, 0, 1); }
+                    if (event.kind == PointerEventKind.up && self.frac >= 0) {
+                        root.seek(max(root.duration, 1) * self.frac);
+                        self.frac = -1;
+                    }
+                    if (event.kind == PointerEventKind.cancel) { self.frac = -1; }
+                }
+                moved => { if (self.pressed) { self.frac = clamp(self.mouse-x / self.width, 0, 1); } }
+            }
+            if seek.frac >= 0: Rectangle {
+                x: seek.width * seek.frac - 7px;
+                y: -5px;
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                background: Theme.accent;
             }
         }
         if root.tiny && root.inset-bottom < 100px: Rectangle {
@@ -5253,6 +5788,36 @@ export component AppWindow inherits Window {
     }
     }
 
+    // A library song on its way to the queue: a card that follows the pointer.
+    if Dnd.active: Rectangle {
+        x: Dnd.x + 14px;
+        y: Dnd.y + 10px;
+        width: 280px;
+        height: 56px;
+        border-radius: Radius.md;
+        background: Theme.raised;
+        border-width: 1px;
+        border-color: Dnd.over-queue ? Theme.accent : Theme.line;
+        drop-shadow-blur: 22px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: #000000b3;
+        HorizontalLayout {
+            padding: 8px;
+            spacing: 10px;
+            Cover { width: 40px; height: 40px; source: Dnd.cover; has-image: Dnd.has-cover; }
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                Text { text: Dnd.title; color: Theme.text; font-weight: 600; overflow: elide; }
+                Text {
+                    text: Dnd.over-queue ? "Suelta para añadirla aquí" : root.queue-open ? "Llévala a la cola" : "Abre la cola para soltarla";
+                    color: Dnd.over-queue ? Theme.accent : Theme.muted;
+                    font-size: Font.small;
+                    overflow: elide;
+                }
+            }
+        }
+    }
     // Files dragged from Explorer over the window.
     if root.drop-hover: Rectangle {
         background: Theme.bg.with-alpha(0.82);

@@ -306,7 +306,19 @@ jobs:
 
           WIN_SHA=$(sha256sum "$WIN_UPDATE" | awk '{print $1}')
           WIN_SIZE=$(stat -c%s "$WIN_UPDATE")
-          NOTES=$(git log -1 --pretty=%B)
+          # The tag commit's message is the changelog: first line "Koda X.Y.Z", then sections such as
+          # "Novedades:" / "Correcciones:" with "- " bullets. The in-app updater shows it as is (minus
+          # trailers); the GitHub release page gets it as Markdown, with download notes.
+          NOTES=$(git log -1 --pretty=%B | grep -v -E '^(Co-Authored-By|Signed-off-by):')
+          NOTES=$(printf '%s' "$NOTES" | sed -e :a -e '/^[[:space:]]*$/{$d;N;ba' -e '}')
+          {
+            printf '%s\n' "$NOTES" | sed '1d' | sed -E 's/^(Novedades|Correcciones|Mejoras|Cambios):[[:space:]]*$/## \1/'
+            printf '\n## Descargas\n\n'
+            printf -- '- **Windows**: `%s` (descomprime y abre `Koda.exe`).\n' "Koda-${VER}-windows-x64-portable.zip"
+            printf -- '- **Android**: `%s`.\n' "$ANDROID_APK"
+            printf '\nSi ya tienes Koda, se actualiza solo desde **Ajustes › Actualizaciones**, sin perder tu música ni tus ajustes.\n'
+          } > RELEASE-NOTES.md
+          cat RELEASE-NOTES.md
           BASE="https://github.com/${REPO}/releases/download/${TAG}"
 
           jq -n --arg version "$VER" --arg notes "$NOTES" \
@@ -327,6 +339,7 @@ jobs:
         with:
           tag_name: v${{ needs.windows-release.outputs.version }}
           name: Koda v${{ needs.windows-release.outputs.version }}
+          body_path: artifacts/RELEASE-NOTES.md
           generate_release_notes: true
           files: |
             artifacts/Koda-${{ needs.windows-release.outputs.version }}-windows-x64-update.zip
