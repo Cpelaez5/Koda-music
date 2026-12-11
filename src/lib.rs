@@ -2589,6 +2589,22 @@ impl App {
         }
     }
 
+    /// On a phone the queue, the effects, «Más» and Big Picture cover the whole screen: a new page
+    /// (e.g. «Ir al álbum» from the queue) would open hidden under them, so they close first.
+    /// On desktop they are side panels and stay.
+    fn uncover(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        if !ui.get_touch() {
+            return;
+        }
+        ui.set_queue_open(false);
+        ui.set_effects_open(false);
+        ui.set_more_open(false);
+        if self.big_picture {
+            self.set_big_picture(false);
+        }
+    }
+
     fn system_back(&mut self) -> bool {
         // A panel opened from Big Picture shows over it: Back closes the panel first.
         if let Some(ui) = self.ui() {
@@ -3059,6 +3075,7 @@ impl App {
         if view != self.view {
             self.shelf_tab = 0;
             self.remember_scroll();
+            self.uncover();
         }
         // Opening a page again retries it if it failed before.
         if let Some(key) = view.online_key() {
@@ -3818,8 +3835,15 @@ impl App {
                 }
             }
             "go-album" => {
-                if let Some(key) = track.album_view {
-                    self.open_with_online(View::Album(key));
+                // Songs that came from YouTube Music have no library album link even when they play
+                // from a saved copy: find the copy's album, else the album on YouTube Music.
+                let library_album = track.album_view.clone().or_else(|| match &track.source {
+                    Source::File(path) => self.songs.iter().find(|s| &s.path == path && !s.album.is_empty()).map(|s| s.album_key()),
+                    Source::YouTube { .. } => None,
+                });
+                match library_album {
+                    Some(key) => self.open_with_online(View::Album(key)),
+                    None => self.open_album_online(&track),
                 }
             }
             "go-artist" => {
@@ -6085,6 +6109,25 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    /// The YouTube Music album of a song that has none in the library.
+    fn open_album_online(&mut self, track: &Track) {
+        if track.album.trim().is_empty() {
+            return self.notify("Esta canción no tiene álbum".into());
+        }
+        let artist = index::split_artists(&track.artist).into_iter().next().unwrap_or_else(|| track.artist.clone());
+        let album = track.album.clone();
+        self.notify(format!("Buscando «{album}» en YouTube Music…"));
+        online::find_album(artist, album.clone(), move |result| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| match result {
+                    Ok(Some(id)) => app.go(View::OnlineList(Target::Album(id))),
+                    Ok(None) => app.notify(format!("No encontré el álbum «{album}» en YouTube Music")),
+                    Err(_) => app.notify("Sin conexión con YouTube Music".into()),
+                })
+            });
+        });
     }
 
     /// Opens the YouTube Music page of the artist best matching `name`.

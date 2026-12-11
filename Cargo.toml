@@ -1,6 +1,6 @@
 [package]
 name = "zuno-vlc"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2021"
 description = "Reproductor de música nativo y local-first en Rust para Windows y Android"
 license = "GPL-3.0-only"

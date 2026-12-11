@@ -45,6 +45,12 @@ class KodaPlaybackService : Service() {
         private const val ACTION_TOGGLE = "com.koda.player.ACTION_TOGGLE"
         private const val ACTION_NEXT = "com.koda.player.ACTION_NEXT"
         private const val ACTION_REMOTE_VOL = "com.koda.player.ACTION_REMOTE_VOL"
+        /// The paused notification was swiped away.
+        private const val ACTION_DISMISS = "com.koda.player.ACTION_DISMISS"
+
+        /// The user dismissed the paused notification: it stays gone until music plays again
+        /// (Koda keeps sending position updates while paused).
+        @Volatile private var dismissed = false
         private const val EXTRA_REMOTE_ACTIVE = "remote_active"
         private const val EXTRA_REMOTE_VOL = "remote_vol"
 
@@ -58,6 +64,11 @@ class KodaPlaybackService : Service() {
             playing: Boolean,
             art: String,
         ) {
+            if (playing) {
+                dismissed = false
+            } else if (dismissed && !KodaBridge.isRemoteControlActive()) {
+                return
+            }
             val intent = Intent(ctx, KodaPlaybackService::class.java).apply {
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_ARTIST, artist)
@@ -169,6 +180,11 @@ class KodaPlaybackService : Service() {
             ACTION_PREV -> KodaBridge.safeMediaAction(4)
             ACTION_TOGGLE -> KodaBridge.safeMediaAction(0)
             ACTION_NEXT -> KodaBridge.safeMediaAction(3)
+            ACTION_DISMISS -> {
+                dismissed = true
+                stopForegroundCompat(remove = true)
+                stopSelf()
+            }
             ACTION_REMOTE_VOL -> {
                 val active = intent.getBooleanExtra(EXTRA_REMOTE_ACTIVE, false)
                 val vol = intent.getIntExtra(EXTRA_REMOTE_VOL, 100).coerceIn(0, 200)
@@ -200,6 +216,27 @@ class KodaPlaybackService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    /// Koda swiped away from the recent apps while paused: nothing to keep alive, so the service and
+    /// its notification go. (While playing, music goes on in the background as before.)
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (!currentPlaying && !KodaBridge.isRemoteControlActive()) {
+            stopForegroundCompat(remove = true)
+            // Paused, the notification is no longer the service's own: remove it explicitly.
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIF_ID)
+            stopSelf()
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
+    private fun stopForegroundCompat(remove: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(if (remove) STOP_FOREGROUND_REMOVE else STOP_FOREGROUND_DETACH)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(remove)
+        }
     }
 
     override fun onDestroy() {
@@ -283,6 +320,12 @@ class KodaPlaybackService : Service() {
             PlaybackStateCompat.ACTION_SEEK_TO or
             PlaybackStateCompat.ACTION_STOP
 
+        // Android 13+ marks the media notification of an *active* session as not dismissable (its
+        // controls live in Quick Settings). Paused, the session goes inactive so the notification
+        // can be swiped away; playing again (from the notification, the app or headphones)
+        // activates it.
+        val keepAlive = currentPlaying || KodaBridge.isRemoteControlActive()
+        if (session.isActive != keepAlive) session.isActive = keepAlive
         session.setPlaybackState(
             PlaybackStateCompat.Builder()
                 .setActions(actions)
@@ -320,6 +363,7 @@ class KodaPlaybackService : Service() {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOnlyAlertOnce(true)
             .setOngoing(currentPlaying || KodaBridge.isRemoteControlActive())
+            .setDeleteIntent(actionPendingIntent(ACTION_DISMISS, 4))
             .addAction(android.R.drawable.ic_media_previous, "Anterior", prevPi)
             .addAction(
                 if (currentPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
@@ -334,10 +378,18 @@ class KodaPlaybackService : Service() {
             )
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        // Playing (or remote control on): a foreground service, so Android does not stop the music,
+        // and its notification cannot be dismissed. Paused: no longer foreground, and the
+        // notification can be swiped away like any other (that stops the service).
+        if (currentPlaying || KodaBridge.isRemoteControlActive()) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
         } else {
-            startForeground(NOTIF_ID, notif)
+            stopForegroundCompat(remove = false)
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIF_ID, notif)
         }
     }
 
