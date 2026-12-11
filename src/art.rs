@@ -107,7 +107,21 @@ pub fn load_large(source: &ArtSource) -> Option<LargeArt> {
         ArtSource::Url(url) if !url.is_empty() => fetch(&large_url(url)).or_else(|| fetch(url))?,
         ArtSource::Url(_) => return None,
     };
-    let image = image::load_from_memory(&bytes).ok()?;
+    large_from_bytes(&bytes)
+}
+
+/// A song file's cover as a square JPEG of `side` px (the remote control sends it to the phone).
+pub fn cover_jpeg(song: &Path, side: u32) -> Option<Vec<u8>> {
+    let bytes = embedded(song).or_else(|| beside(song))?;
+    let image = image::load_from_memory(&bytes).ok()?.resize_to_fill(side, side, FilterType::Lanczos3).to_rgb8();
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85).encode_image(&image).ok()?;
+    Some(out)
+}
+
+/// Big Picture artwork from encoded image bytes (see `load_large`).
+pub fn large_from_bytes(bytes: &[u8]) -> Option<LargeArt> {
+    let image = image::load_from_memory(bytes).ok()?;
     let side = image.width().min(image.height()).clamp(1, 1000);
     let cover = image.resize_to_fill(side, side, FilterType::Lanczos3).to_rgba8();
     let wash = image.resize_to_fill(40, 40, FilterType::Triangle);
@@ -258,6 +272,28 @@ pub fn readable((r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {
     };
     let to_byte = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
     (to_byte(r1), to_byte(g1), to_byte(b1))
+}
+
+#[cfg(test)]
+mod cover_jpeg_tests {
+    #[test]
+    fn a_folder_cover_becomes_a_square_jpeg() {
+        let dir = std::env::temp_dir().join(format!("koda-cover-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbImage::from_pixel(900, 600, image::Rgb([200, 40, 40])).save(dir.join("cover.png")).unwrap();
+        let song = dir.join("song.mp3");
+        std::fs::write(&song, b"not really audio").unwrap();
+        let jpeg = super::cover_jpeg(&song, 640).expect("cover found");
+        let img = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!((img.width(), img.height()), (640, 640));
+        assert!(jpeg.len() < 200_000, "small enough for the remote control: {}", jpeg.len());
+        assert!(super::cover_jpeg(&dir.join("missing.mp3"), 640).is_some(), "the folder cover counts");
+        std::fs::remove_dir_all(&dir).ok();
+        let lonely = std::env::temp_dir().join(format!("koda-cover-none-{}", std::process::id()));
+        std::fs::create_dir_all(&lonely).unwrap();
+        assert!(super::cover_jpeg(&lonely.join("song.mp3"), 640).is_none());
+        std::fs::remove_dir_all(&lonely).ok();
+    }
 }
 
 #[cfg(test)]

@@ -288,7 +288,12 @@ fn grouped_by(songs: &[Song], names: impl Fn(&Song) -> Vec<String>, key: impl Fn
             let title = spellings.into_iter().max_by_key(|(_, n)| *n).map(|(s, _)| s).unwrap_or_default();
             indices.sort_by_key(|&i| (normalize(&songs[i].album), songs[i].disc, songs[i].track, songs[i].display_title()));
             let albums = indices.iter().map(|&i| songs[i].album_key()).collect::<std::collections::HashSet<_>>().len();
-            let subtitle = format!("{} canciones  ·  {} álbumes", indices.len(), albums);
+            let song_count = indices.len();
+            let subtitle = format!(
+                "{song_count} {}  ·  {albums} {}",
+                if song_count == 1 { "canción" } else { "canciones" },
+                if albums == 1 { "álbum" } else { "álbumes" }
+            );
             Group { key, title, subtitle, cover: indices[0], songs: indices }
         })
         .collect()

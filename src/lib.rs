@@ -30,6 +30,8 @@ mod spectrum;
 mod stats;
 #[cfg(feature = "desktop")]
 mod system_media;
+#[cfg(feature = "desktop")]
+mod usb_bridge;
 mod update;
 mod visual;
 mod vlc;
@@ -153,6 +155,8 @@ struct Settings {
     update_last_check: u64,
     /// Koda Connect LAN remote control server (off by default).
     connect_enabled: bool,
+    /// Developer option: also reach phones plugged in by USB (`adb reverse`, see `usb_bridge`).
+    connect_usb: bool,
     /// Selected hardware audio output device name (empty = OS default).
     output_device: String,
     /// Audiophile Bit-Perfect bypass & native sample-rate mode.
@@ -243,6 +247,7 @@ impl Default for Settings {
             update_skipped: String::new(),
             update_last_check: 0,
             connect_enabled: false,
+            connect_usb: false,
             output_device: String::new(),
             bit_perfect: false,
             eq_custom: None,
@@ -1063,8 +1068,22 @@ struct App {
     connect_poll_busy: bool,
     connect_poll_failures: u32,
     connect_poll_timer: Timer,
+    /// PC side: `adb reverse` tunnels for phones plugged in by USB, while the server runs.
+    #[cfg(feature = "desktop")]
+    usb_bridge: Option<usb_bridge::UsbBridge>,
+    /// Remote control: the PC's playback clock as last heard (position, when, playing, duration), the
+    /// smoothed round trip of a poll, and the timer that moves the bar between polls.
+    remote_clock: Option<(f64, Instant, bool, f64)>,
+    remote_rtt: f64,
+    remote_tick_timer: Timer,
     connect_hosts: Rc<VecModel<ConnectHost>>,
     connect_cover_url: Option<String>,
+    /// Remote control: the PC's cover id for a song file of its own (no URL) and, once fetched
+    /// with `GetCover`, its JPEG.
+    connect_cover_key: Option<String>,
+    connect_cover_jpeg: Option<Vec<u8>>,
+    /// PC side: the last cover served to the phone (key, base64 JPEG), so polls don't re-encode.
+    served_cover: Option<(String, String)>,
     remote_effects_edited_at: Option<Instant>,
     remote_volume: f32,
     remote_volume_edited_at: Option<Instant>,
@@ -1162,6 +1181,13 @@ macro_rules! trace {
 /// Runs `f` on the app state. With `ZUNO_UI_DEBUG` set, anything that holds the UI thread longer
 /// than a frame (16 ms) is reported with the line that called it.
 #[track_caller]
+/// The id the remote control uses for a PC-local cover: a hash of its art key, so the song's path
+/// never leaves the PC.
+fn remote_cover_key(art_key: &str) -> String {
+    let hash = art_key.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    format!("{hash:016x}")
+}
+
 fn with_app(f: impl FnOnce(&mut App)) {
     let caller = std::panic::Location::caller();
     let started = std::time::Instant::now();
@@ -2153,6 +2179,10 @@ impl App {
                 self.settings.connect_enabled = value;
                 self.sync_connect_server();
             }
+            "connect-usb" => {
+                self.settings.connect_usb = value;
+                self.sync_connect_server();
+            }
             "bit-perfect" => {
                 self.settings.bit_perfect = value;
                 self.engine.send(Command::BitPerfect(value));
@@ -2680,6 +2710,26 @@ impl App {
     /// Full-size cover and backdrop of the current track, decoded on a worker thread.
     fn load_large_art(&mut self) {
         let (art_key, art_source) = if self.connect_remote_active {
+            if let (None, Some(key), Some(jpeg)) =
+                (&self.connect_cover_url, self.connect_cover_key.clone(), self.connect_cover_jpeg.clone())
+            {
+                let key = format!("remote-file:{key}");
+                if self.large_art_for.as_deref() == Some(key.as_str()) {
+                    return;
+                }
+                self.large_art_for = Some(key.clone());
+                std::thread::spawn(move || {
+                    let large = art::large_from_bytes(&jpeg);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_app(|app| {
+                            if app.large_art_for.as_deref() == Some(key.as_str()) {
+                                app.show_large_art(large);
+                            }
+                        })
+                    });
+                });
+                return;
+            }
             let Some(url) = self.connect_cover_url.clone().filter(|u| u.starts_with("https://")) else {
                 if let Some(ui) = self.ui() {
                     ui.set_has_big_cover(false);
@@ -2707,34 +2757,36 @@ impl App {
             let _ = slint::invoke_from_event_loop(move || {
                 with_app(|app| {
                     // Skipped meanwhile: a newer request owns the view.
-                    if app.large_art_for.as_deref() != Some(key.as_str()) {
-                        return;
-                    }
-                    let Some(ui) = app.ui() else { return };
-                    ui.set_has_big_cover(large.is_some());
-                    ui.set_has_backdrop(large.is_some());
-                    if let Some(large) = large {
-                        let cover = Image::from_rgba8(large.cover);
-                        // The mini player is cover-sized too: the list thumbnail would look soft.
-                        #[cfg(feature = "desktop")]
-                        {
-                            app.mini.set_cover(cover.clone());
-                            app.mini.set_has_cover(true);
-                        }
-                        // Into the hidden layer, then flip: Big Picture cross-fades to it.
-                        let backdrop = Image::from_rgba8(large.backdrop);
-                        if ui.get_art_show_a() {
-                            ui.set_big_cover_b(cover);
-                            ui.set_backdrop_b(backdrop);
-                        } else {
-                            ui.set_big_cover_a(cover);
-                            ui.set_backdrop_a(backdrop);
-                        }
-                        ui.set_art_show_a(!ui.get_art_show_a());
+                    if app.large_art_for.as_deref() == Some(key.as_str()) {
+                        app.show_large_art(large);
                     }
                 })
             });
         });
+    }
+
+    fn show_large_art(&mut self, large: Option<art::LargeArt>) {
+        let Some(ui) = self.ui() else { return };
+        ui.set_has_big_cover(large.is_some());
+        ui.set_has_backdrop(large.is_some());
+        let Some(large) = large else { return };
+        let cover = Image::from_rgba8(large.cover);
+        // The mini player is cover-sized too: the list thumbnail would look soft.
+        #[cfg(feature = "desktop")]
+        {
+            self.mini.set_cover(cover.clone());
+            self.mini.set_has_cover(true);
+        }
+        // Into the hidden layer, then flip: Big Picture cross-fades to it.
+        let backdrop = Image::from_rgba8(large.backdrop);
+        if ui.get_art_show_a() {
+            ui.set_big_cover_b(cover);
+            ui.set_backdrop_b(backdrop);
+        } else {
+            ui.set_big_cover_a(cover);
+            ui.set_backdrop_a(backdrop);
+        }
+        ui.set_art_show_a(!ui.get_art_show_a());
     }
 
     /// Runs the audio capture only while the bars are on screen.
@@ -7021,11 +7073,18 @@ impl App {
             .unwrap_or_else(|| self.connect_store.clone());
 
         ui.set_set_connect_enabled(self.settings.connect_enabled);
+        ui.set_set_connect_usb(self.settings.connect_usb);
         let port = self.connect_server.as_ref().map_or(connect::DEFAULT_TCP_PORT, |s| s.port());
         let ip = connect::local_lan_ip()
             .map(|v| v.to_string())
             .unwrap_or_else(|| "127.0.0.1".into());
-        ui.set_connect_local_addr(format!("{ip}:{port}").into());
+        #[allow(unused_mut)]
+        let mut where_ = format!("{ip}:{port}");
+        #[cfg(feature = "desktop")]
+        if let Some(phones) = self.usb_bridge.as_ref().map(|b| b.phones()).filter(|p| !p.is_empty()) {
+            where_.push_str(&format!(" · por USB: {}", phones.join(", ")));
+        }
+        ui.set_connect_local_addr(where_.into());
         ui.set_connect_pin(store.pin.into());
 
         let peers_text = match store.peers.len() {
@@ -7049,10 +7108,15 @@ impl App {
     fn sync_connect_server(&mut self) {
         if !self.settings.connect_enabled {
             self.connect_server = None;
+            #[cfg(feature = "desktop")]
+            {
+                self.usb_bridge = None;
+            }
             self.push_connect();
             return;
         }
         if self.connect_server.is_some() {
+            self.sync_usb_bridge();
             self.push_connect();
             return;
         }
@@ -7075,6 +7139,7 @@ impl App {
         match connect::start_server(store, connect::DEFAULT_TCP_PORT, handler) {
             Ok(srv) => {
                 self.connect_server = Some(srv);
+                self.sync_usb_bridge();
                 self.push_connect();
             }
             Err(err) => {
@@ -7082,6 +7147,26 @@ impl App {
                 self.persist_soon();
                 self.push_connect();
                 self.notify(format!("Koda Connect: {err}"));
+            }
+        }
+    }
+
+    /// The USB tunnels run while the server does and the developer option is on.
+    fn sync_usb_bridge(&mut self) {
+        #[cfg(feature = "desktop")]
+        {
+            let port = self.connect_server.as_ref().map(|s| s.port()).filter(|_| self.settings.connect_usb);
+            match port {
+                Some(port) if self.usb_bridge.is_none() => {
+                    self.usb_bridge = usb_bridge::UsbBridge::start(port, || {
+                        let _ = slint::invoke_from_event_loop(|| with_app(|app| app.push_connect()));
+                    });
+                    if self.usb_bridge.is_none() {
+                        self.notify("No se encontró adb en este PC: instala Android platform-tools para usar el cable USB".into());
+                    }
+                }
+                None => self.usb_bridge = None,
+                _ => {}
             }
         }
     }
@@ -7118,12 +7203,17 @@ impl App {
                 })
             })
             .collect();
+        let cover_key = track.and_then(|t| match &t.art {
+            ArtSource::Song(_) if cover_url.is_none() => Some(remote_cover_key(&t.art_key)),
+            _ => None,
+        });
         connect::RemoteState {
             host_name: self.connect_store.host_name.clone(),
             title: track.map(|t| t.title.clone()).unwrap_or_else(|| "Nada en reproducción".into()),
             artist: track.map(|t| t.byline()).unwrap_or_else(|| "Elige una canción".into()),
             album: track.map(|t| t.album.clone()).unwrap_or_default(),
             cover_url,
+            cover_key,
             playing: self.playing,
             position: self.position.max(0.0),
             duration: self.duration.max(0.0),
@@ -7143,6 +7233,29 @@ impl App {
         }
         match req {
             connect::RpcRequest::GetState => connect::RpcResponse::State(self.remote_state_snapshot()),
+            connect::RpcRequest::GetCover => {
+                let Some(track) = self.index.and_then(|i| self.queue.get(i)) else {
+                    return connect::RpcResponse::Error("Nada en reproducción".into());
+                };
+                let ArtSource::Song(path) = &track.art else {
+                    return connect::RpcResponse::Error("Sin carátula local".into());
+                };
+                let key = remote_cover_key(&track.art_key);
+                if let Some((served, b64)) = &self.served_cover {
+                    if *served == key {
+                        return connect::RpcResponse::Cover { key, jpeg_b64: b64.clone() };
+                    }
+                }
+                match art::cover_jpeg(path, 640) {
+                    Some(jpeg) => {
+                        use base64::Engine as _;
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
+                        self.served_cover = Some((key.clone(), b64.clone()));
+                        connect::RpcResponse::Cover { key, jpeg_b64: b64 }
+                    }
+                    None => connect::RpcResponse::Error("Sin carátula".into()),
+                }
+            }
             connect::RpcRequest::Command(cmd) => {
                 match cmd {
                     connect::RemoteCmd::TogglePlay => self.toggle_play(),
@@ -7551,7 +7664,12 @@ impl App {
             });
         } else {
             self.connect_poll_timer.stop();
+            self.remote_tick_timer.stop();
+            self.remote_clock = None;
+            self.remote_rtt = 0.0;
             self.connect_cover_url = None;
+            self.connect_cover_key = None;
+            self.connect_cover_jpeg = None;
             self.last_remote_state = None;
             self.remote_eq_custom = None;
             self.remote_queue_art_keys.clear();
@@ -7663,11 +7781,13 @@ impl App {
             return;
         };
         self.connect_poll_busy = true;
+        let sent = Instant::now();
         connect::enqueue_rpc(
             target,
             connect::RpcRequest::GetState,
             Duration::from_millis(2200),
             move |res| {
+                let rtt = sent.elapsed().as_secs_f64();
                 let _ = slint::invoke_from_event_loop(move || {
                     with_app(|app| {
                         app.connect_poll_busy = false;
@@ -7677,6 +7797,8 @@ impl App {
                         match res {
                             Ok(connect::RpcResponse::State(st)) => {
                                 app.connect_poll_failures = 0;
+                                // Smoothed, so one slow answer doesn't shift the clock.
+                                app.remote_rtt = if app.remote_rtt == 0.0 { rtt } else { app.remote_rtt * 0.7 + rtt * 0.3 };
                                 app.apply_remote_state(st);
                             }
                             Ok(_) => {}
@@ -7694,6 +7816,80 @@ impl App {
         );
     }
 
+    /// Asks the PC for the current song's cover (a file of its own, so there is no URL to load).
+    fn fetch_remote_cover(&mut self, key: String) {
+        let Some(target) = self.connect_store.target.clone() else { return };
+        connect::enqueue_rpc(target, connect::RpcRequest::GetCover, Duration::from_secs(6), move |res| {
+            let jpeg = match res {
+                Ok(connect::RpcResponse::Cover { key: got, jpeg_b64 }) if got == key => {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD.decode(jpeg_b64).ok()
+                }
+                _ => None,
+            };
+            let Some(jpeg) = jpeg else { return };
+            // Decoded here, off the UI thread.
+            let Some(thumb) = image::load_from_memory(&jpeg).ok().map(|img| {
+                img.resize_to_fill(art::SIZE, art::SIZE, image::imageops::FilterType::Triangle).to_rgba8()
+            }) else {
+                return;
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    if !app.connect_remote_active || app.connect_cover_key.as_deref() != Some(key.as_str()) {
+                        return;
+                    }
+                    app.connect_cover_jpeg = Some(jpeg);
+                    if let Some(ui) = app.ui() {
+                        let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(thumb.as_raw(), thumb.width(), thumb.height());
+                        ui.set_now_cover(Image::from_rgba8(buf));
+                        ui.set_has_now_cover(true);
+                    }
+                    if app.big_picture {
+                        app.load_large_art();
+                    }
+                })
+            });
+        });
+    }
+
+    /// The PC's position as of now, moving on from the last poll while it plays.
+    fn remote_position_now(&self) -> Option<f64> {
+        let (base, at, playing, duration) = self.remote_clock?;
+        let pos = if playing { base + at.elapsed().as_secs_f64() } else { base };
+        Some(if duration > 0.0 { pos.min(duration) } else { pos })
+    }
+
+    /// A poll's position: half the round trip has passed since the PC read it. Small differences
+    /// keep the running clock (no jitter); a real change (a seek, a pause, a new song) jumps.
+    fn remote_clock_heard(&mut self, position: f64, playing: bool, duration: f64) {
+        let heard = if playing { position + self.remote_rtt / 2.0 } else { position };
+        let keep = playing
+            && matches!(self.remote_clock, Some((_, _, true, d)) if d == duration)
+            && self.remote_position_now().is_some_and(|now| (now - heard).abs() < 0.25);
+        if !keep {
+            self.remote_clock = Some((heard, Instant::now(), playing, duration));
+        }
+        self.show_remote_position();
+        if playing && !self.remote_tick_timer.running() {
+            self.remote_tick_timer.start(TimerMode::Repeated, Duration::from_millis(250), || {
+                with_app(App::show_remote_position);
+            });
+        } else if !playing {
+            self.remote_tick_timer.stop();
+        }
+    }
+
+    fn show_remote_position(&mut self) {
+        if !self.connect_remote_active {
+            self.remote_tick_timer.stop();
+            return;
+        }
+        let (Some(pos), Some(ui)) = (self.remote_position_now(), self.ui()) else { return };
+        ui.set_position(pos as f32);
+        ui.set_position_text(library::format_time(pos).into());
+    }
+
     fn apply_remote_state(&mut self, st: connect::RemoteState) {
         let Some(ui) = self.ui() else { return };
         self.remote_state_synced = true;
@@ -7701,10 +7897,9 @@ impl App {
         ui.set_now_artist(st.artist.clone().into());
         ui.set_playing(st.playing);
         ui.global::<Spin>().set_playing(st.playing);
-        ui.set_position(st.position as f32);
         ui.set_duration(st.duration.max(1.0) as f32);
-        ui.set_position_text(library::format_time(st.position).into());
         ui.set_duration_text(library::format_time(st.duration).into());
+        self.remote_clock_heard(st.position, st.playing, st.duration.max(0.0));
         let idle_from_vol = self
             .remote_volume_edited_at
             .is_none_or(|t| t.elapsed() > Duration::from_millis(1200));
@@ -7809,10 +8004,15 @@ impl App {
         self.remote_queue_art_keys = q_keys;
         self.queue_entries.set_vec(q_entries);
 
-        let cover_changed = st.cover_url != self.connect_cover_url;
+        let cover_changed = st.cover_url != self.connect_cover_url || st.cover_key != self.connect_cover_key;
         if cover_changed {
             self.connect_cover_url = st.cover_url.clone();
-            if let Some(url) = st.cover_url.clone() {
+            self.connect_cover_key = st.cover_key.clone();
+            self.connect_cover_jpeg = None;
+            if let Some(key) = st.cover_key.clone().filter(|_| st.cover_url.is_none()) {
+                ui.set_has_now_cover(false);
+                self.fetch_remote_cover(key);
+            } else if let Some(url) = st.cover_url.clone() {
                 let key = format!("remote:{url}");
                 if let Some(img) = self.art_for(&key, &ArtSource::Url(url)) {
                     ui.set_now_cover(img);
@@ -8525,8 +8725,16 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             connect_poll_busy: false,
             connect_poll_failures: 0,
             connect_poll_timer: Timer::default(),
+            #[cfg(feature = "desktop")]
+            usb_bridge: None,
+            remote_clock: None,
+            remote_rtt: 0.0,
+            remote_tick_timer: Timer::default(),
             connect_hosts,
             connect_cover_url: None,
+            connect_cover_key: None,
+            connect_cover_jpeg: None,
+            served_cover: None,
             remote_effects_edited_at: None,
             remote_volume: 100.0,
             remote_volume_edited_at: None,
@@ -8638,6 +8846,15 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     }));
     ui.on_lyrics_nudge(|step| with_app(|app| app.lyrics_nudge(step)));
     ui.on_setting_bool(|key, value| with_app(|app| app.setting_bool(&key, value)));
+    #[cfg(target_os = "android")]
+    ui.on_fast_scroll_zone(|top, bottom| {
+        with_app(|app| {
+            let Some(ui) = app.ui() else { return };
+            let scale = ui.window().scale_factor();
+            // Overlapping the page margin a little: fingers land on the handle's left too.
+            android::set_scroll_handle_zone((top * scale) as i32, (bottom * scale) as i32, (56.0 * scale) as i32);
+        })
+    });
     ui.on_setting_int(|key, value| with_app(|app| app.setting_int(&key, value)));
     ui.on_setting_float(|key, value| with_app(|app| app.setting_float(&key, value)));
     ui.on_add_library_folder(|| with_app(App::add_library_folder));

@@ -278,6 +278,30 @@ pub fn set_remote_volume_state(active: bool, volume_pct: i32) {
     });
 }
 
+/// Keeps Android's back gesture off the fast-scroll handle: the band `top..bottom` (physical px)
+/// on the right edge, or none when `bottom <= top`.
+pub fn set_scroll_handle_zone(top: i32, bottom: i32, width: i32) {
+    static LAST: Mutex<(i32, i32)> = Mutex::new((0, 0));
+    if let Ok(mut last) = LAST.lock() {
+        // While it moves, whole steps only: one call per frame would flood the UI thread.
+        let hidden = bottom <= top;
+        if (hidden && last.1 <= last.0) || (!hidden && (last.0 - top).abs() < 24 && (last.1 - bottom).abs() < 24) {
+            return;
+        }
+        *last = if hidden { (0, 0) } else { (top, bottom) };
+    }
+    let _ = with_bridge(|env, bridge, _| {
+        env.call_static_method(
+            bridge,
+            jni_str!("setScrollHandleZone"),
+            jni_sig!("(III)V"),
+            &[JValue::Int(top), JValue::Int(bottom), JValue::Int(width)],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
 /// Discovers readable music directories via `MediaStore` / public Music & Download folders.
 pub fn music_dirs() -> Vec<PathBuf> {
     with_bridge(|env, bridge, _| {

@@ -452,6 +452,10 @@ struct DiscoveryBeacon {
     id: String,
     name: String,
     port: u16,
+    /// `/v1/hello` only: the PC's LAN address, so a phone found over USB saves that one (and
+    /// still falls back to USB whenever the network can't reach it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lan: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -525,6 +529,8 @@ pub enum RpcRequest {
     GetState,
     Command(RemoteCmd),
     Sync(SyncBundle),
+    /// The current song's cover when it lives in a file on the PC (`RemoteState::cover_key`).
+    GetCover,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -534,6 +540,11 @@ pub enum RpcResponse {
     Synced {
         bundle: SyncBundle,
         summary: SyncCounts,
+    },
+    /// A square JPEG (base64) for `RemoteState::cover_key`.
+    Cover {
+        key: String,
+        jpeg_b64: String,
     },
     Error(String),
 }
@@ -590,6 +601,10 @@ pub struct RemoteState {
     pub artist: String,
     pub album: String,
     pub cover_url: Option<String>,
+    /// Set when the cover is in a file on the PC (no URL): an opaque id (a hash, never a path) the
+    /// phone asks `GetCover` for whenever it changes.
+    #[serde(default)]
+    pub cover_key: Option<String>,
     pub playing: bool,
     pub position: f64,
     pub duration: f64,
@@ -820,7 +835,7 @@ fn run_discovery_responder(stop: Arc<AtomicBool>, sec: Arc<Mutex<ServerSecurity>
             Ok(g) => (g.store.host_id.clone(), g.store.host_name.clone()),
             Err(_) => continue,
         };
-        let beacon = DiscoveryBeacon { koda: 1, id, name, port: tcp_port };
+        let beacon = DiscoveryBeacon { koda: 1, id, name, port: tcp_port, lan: None };
         if let Ok(payload) = serde_json::to_vec(&beacon) {
             let _ = sock.send_to(&payload, src);
         }
@@ -844,6 +859,17 @@ fn handle_tcp_connection(
             }
             let resp = process_pair_request(&sec, &body);
             write_http_json(&mut stream, 200, &resp)
+        }
+        // Who is here (what the UDP beacon says), for phones that reach us over USB, where UDP
+        // discovery can't go.
+        "/v1/hello" => {
+            let (id, name) = match sec.lock() {
+                Ok(g) => (g.store.host_id.clone(), g.store.host_name.clone()),
+                Err(_) => return Err("estado bloqueado".into()),
+            };
+            let port = stream.local_addr().map(|a| a.port()).unwrap_or(DEFAULT_TCP_PORT);
+            let lan = local_lan_ip().map(|ip| SocketAddr::new(IpAddr::V4(ip), port).to_string());
+            write_http_json(&mut stream, 200, &DiscoveryBeacon { koda: 1, id, name, port, lan })
         }
         "/v1/rpc" => {
             let reply = process_rpc_request(&sec, &handler, &body);
@@ -1239,6 +1265,11 @@ pub fn discover_hosts() -> Vec<DiscoveredHost> {
             }
         }
     }
+    if let Some(usb) = discover_usb_host() {
+        if !found.iter().any(|h| h.host_id == usb.host_id) {
+            found.push(usb);
+        }
+    }
     found
 }
 
@@ -1467,6 +1498,55 @@ pub fn enqueue_rpc(
 // Minimal hardened HTTP/1.1 framing over raw TcpStream (zero browser/CORS surface)
 // ---------------------------------------------------------------------------------------------
 
+/// The phone's end of the USB tunnel: Koda on the PC runs `adb reverse` for each plugged-in phone
+/// (see `usb_bridge`), so this loopback port reaches the PC with no network at all.
+fn usb_route(port: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+/// The route that answered last: USB first while it is the one that works (a VPN blocking the LAN
+/// would otherwise cost every request a failed connection attempt first).
+static PREFER_USB: AtomicBool = AtomicBool::new(false);
+
+/// Connects to the PC at `addr`, or through the USB tunnel when the network can't reach it.
+fn connect_routed(addr: SocketAddr) -> Result<TcpStream, String> {
+    let usb = (!addr.ip().is_loopback()).then(|| usb_route(addr.port()));
+    let routes: Vec<SocketAddr> = match usb {
+        Some(u) if PREFER_USB.load(Ordering::Relaxed) => vec![u, addr],
+        Some(u) => vec![addr, u],
+        None => vec![addr],
+    };
+    for route in routes {
+        // Over USB the answer is instant (connected or refused); the LAN gets the usual wait.
+        let wait = if route.ip().is_loopback() { Duration::from_millis(700) } else { Duration::from_millis(2500) };
+        if let Ok(stream) = TcpStream::connect_timeout(&route, wait) {
+            if usb.is_some() {
+                PREFER_USB.store(route.ip().is_loopback(), Ordering::Relaxed);
+            }
+            return Ok(stream);
+        }
+    }
+    Err(format!(
+        "No se pudo conectar con {addr} (verifica que Koda esté abierto en Windows con Control remoto activo, o conecta el teléfono por USB)"
+    ))
+}
+
+/// A Koda PC reachable over USB right now (see `usb_route`), if any.
+fn discover_usb_host() -> Option<DiscoveredHost> {
+    let beacon: DiscoveryBeacon =
+        http_post_json(usb_route(DEFAULT_TCP_PORT), "/v1/hello", &serde_json::json!({}), Duration::from_secs(2)).ok()?;
+    (beacon.koda == 1).then(|| DiscoveredHost {
+        host_id: sanitize_str(&beacon.id, 32),
+        host_name: format!("{} (USB)", sanitize_str(&beacon.name, 48)),
+        // Its LAN address when it has one: requests try it and fall back to USB by themselves.
+        addr: beacon
+            .lan
+            .and_then(|a| normalize_addr(&a).ok())
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| usb_route(DEFAULT_TCP_PORT).to_string()),
+    })
+}
+
 fn http_post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     addr: SocketAddr,
     path: &str,
@@ -1474,8 +1554,7 @@ fn http_post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     timeout: Duration,
 ) -> Result<Resp, String> {
     let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(2500))
-        .map_err(|_| format!("No se pudo conectar con {addr} (verifica que Koda esté abierto en Windows y con Control Remoto activo)"))?;
+    let mut stream = connect_routed(addr)?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(timeout));
     let _ = stream.set_read_timeout(Some(timeout));
@@ -1694,6 +1773,8 @@ mod tests {
                     bundle: b,
                     summary: SyncCounts { playlists: 1, favorites: 2, artists: 1, listens: 3 },
                 },
+                // A real cover is ~60-100 KB: it must fit the encrypted channel's limits.
+                RpcRequest::GetCover => RpcResponse::Cover { key: "k".into(), jpeg_b64: "A".repeat(140_000) },
             }),
         )
         .expect("bind ephemeral port");
@@ -1712,6 +1793,15 @@ mod tests {
             RpcResponse::State(st) => {
                 assert_eq!(st.title, "Clocks");
                 assert!(st.playing);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // A PC-local cover (the remote control has no URL for it) comes back whole.
+        match send_rpc(&target, RpcRequest::GetCover, Duration::from_secs(3)).expect("cover rpc ok") {
+            RpcResponse::Cover { key, jpeg_b64 } => {
+                assert_eq!(key, "k");
+                assert_eq!(jpeg_b64.len(), 140_000);
             }
             other => panic!("unexpected response: {other:?}"),
         }
@@ -1823,6 +1913,7 @@ mod tests {
                         RpcResponse::Ack(st.clone())
                     }
                     RpcRequest::Sync(b) => RpcResponse::Synced { bundle: b, summary: SyncCounts::default() },
+                    RpcRequest::GetCover => RpcResponse::Error("sin carátula".into()),
                 }
             }),
         )

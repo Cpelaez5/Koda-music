@@ -182,6 +182,22 @@ object KodaBridge {
         KodaPlaybackService.update(ctx, title, artist, album, durationMs, positionMs, playing, art)
     }
 
+    /// The fast-scroll handle's band on the right edge (window px): Android's back gesture leaves
+    /// it alone, like a native list's fast scroller. `bottom <= top` clears it.
+    @JvmStatic
+    fun setScrollHandleZone(top: Int, bottom: Int, width: Int) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val act = activityRef?.get() ?: return
+        act.runOnUiThread {
+            val view = act.window.decorView
+            view.systemGestureExclusionRects = if (bottom > top) {
+                listOf(android.graphics.Rect(view.width - width, top, view.width, bottom))
+            } else {
+                emptyList()
+            }
+        }
+    }
+
     @JvmStatic
     fun setRemoteVolumeState(active: Boolean, volumePct: Int) {
         remoteControlActive = active

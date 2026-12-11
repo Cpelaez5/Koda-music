@@ -1686,6 +1686,104 @@ component Shelf inherits VerticalLayout {
 
 // The grid is a ListView of rows, so only the rows on screen exist (a library can have
 // hundreds of albums or artists; building every tile up front is what froze navigation).
+/// Fast scroll for long lists on phones (like JetAudio's): a handle on the right edge that shows up
+/// while the list moves and fades out after a moment; dragging it runs through the whole list.
+/// Only the handle itself takes touches, so swipes near the edge still scroll the list.
+component FastScroll inherits Rectangle {
+    /// The list's scroll offset (viewport-y: 0 at the top, negative further down).
+    in-out property <length> scroll;
+    in property <length> content;
+    in property <length> page;
+    /// Lines that the handle can show while dragging (`n / total`).
+    in property <int> count;
+    property <length> range: max(1px, root.content - root.page);
+    property <float> frac: clamp(-root.scroll / root.range, 0, 1);
+    property <length> handle-h: 56px;
+    property <length> track: max(1px, root.height - root.handle-h);
+    // Worth it only from about four screens of content.
+    property <bool> long: root.content > root.page * 4;
+    property <bool> awake: false;
+    property <int> idle;
+    property <bool> grabbed: grab.pressed;
+    /// How far it reaches past its list on the right (the page margin).
+    in property <length> reach;
+    /// Where the handle is on screen while it shows (top, bottom; both 0 when hidden), so Android
+    /// keeps its back gesture off it: that edge belongs to the system otherwise.
+    callback zone(length, length);
+    property <length> handle-top: root.absolute-position.y + handle.y;
+    property <bool> shown: root.long && (root.awake || root.grabbed);
+    function report() {
+        if (root.shown) {
+            root.zone(root.handle-top - 16px, root.handle-top + root.handle-h + 16px);
+        } else {
+            root.zone(0px, 0px);
+        }
+    }
+    changed handle-top => { root.report(); }
+    changed shown => { root.report(); }
+    width: 40px + root.reach;
+    changed scroll => {
+        if (root.long) {
+            root.awake = true;
+            root.idle = 0;
+        }
+    }
+    Timer {
+        interval: 250ms;
+        running: root.awake && !root.grabbed;
+        triggered => {
+            root.idle += 1;
+            if (root.idle >= 6) { root.awake = false; }
+        }
+    }
+    handle := Rectangle {
+        x: parent.width - self.width;
+        y: root.frac * root.track;
+        width: root.grabbed ? 40px : 32px;
+        height: root.handle-h;
+        opacity: root.long && (root.awake || root.grabbed) ? 1 : 0;
+        animate opacity { duration: root.awake ? 120ms : 400ms; easing: ease-out; }
+        animate width { duration: 120ms; easing: ease-out; }
+        Rectangle {
+            x: parent.width - self.width - 4px;
+            width: root.grabbed ? 10px : 6px;
+            height: parent.height;
+            border-radius: self.width / 2;
+            background: root.grabbed ? Theme.accent : Theme.muted.with-alpha(0.7);
+            animate width, background { duration: 120ms; easing: ease-out; }
+        }
+        grab := TouchArea {
+            enabled: root.long && root.awake;
+            // The handle moves with the finger by exactly the scrolled amount, so each move's
+            // offset from the press point is just the new movement.
+            moved => {
+                if (self.pressed) {
+                    root.scroll = clamp(root.scroll - (self.mouse-y - self.pressed-y) * root.range / root.track, -root.range, 0px);
+                }
+            }
+        }
+    }
+    // While dragging: where in the list you are.
+    if root.grabbed && root.count > 0: Rectangle {
+        x: handle.x - self.width - 8px;
+        y: clamp(handle.y + (handle.height - self.height) / 2, 0px, root.height - self.height);
+        width: label.preferred-width + 24px;
+        height: 36px;
+        border-radius: 18px;
+        background: Theme.raised;
+        border-width: 1px;
+        border-color: Theme.line;
+        label := Text {
+            text: Math.min(root.count, Math.floor(root.frac * (root.count - 1)) + 1) + " / " + root.count;
+            color: Theme.text;
+            font-size: Font.small;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+}
+
 component CardGrid inherits ListView {
     in property <[Card]> cards;
     in property <[string]> playlists;
@@ -2714,6 +2812,7 @@ component SettingsView inherits PageScroll {
     callback rescan();
     // Koda Connect (remote control + LAN sync)
     in property <bool> connect-enabled;
+    in property <bool> connect-usb;
     in property <string> connect-local-addr;
     in property <string> connect-pin;
     in property <string> connect-peers-text;
@@ -2770,6 +2869,11 @@ component SettingsView inherits PageScroll {
                 hint: "Deja que Koda en tu teléfono controle este equipo y sincronice listas, favoritos y estadísticas por Wi-Fi.";
                 Switch { checked: root.connect-enabled; toggled(on) => { root.setting-bool("connect-enabled", on); } }
             }
+            if root.desktop && root.connect-enabled: SettingRow {
+                title: "Conexión por cable USB (desarrolladores)";
+                hint: "Llega al teléfono por USB aunque una VPN o la Wi-Fi lo impidan. Requiere la depuración USB activada en el teléfono y adb (Android platform-tools) en este PC.";
+                Switch { checked: root.connect-usb; toggled(on) => { root.setting-bool("connect-usb", on); } }
+            }
             if root.desktop: Rectangle {
                 border-radius: Radius.lg;
                 background: Theme.raised;
@@ -2809,7 +2913,7 @@ component SettingsView inherits PageScroll {
                         Button { label: "Revocar dispositivos"; clicked => { root.connect-revoke(); } }
                     }
                     Text {
-                        text: "Seguridad: cifrado extremo a extremo ChaCha20-Poly1305 + X25519 · bloqueo tras 5 PIN incorrectos · solo red privada LAN.";
+                        text: "Seguridad: cifrado extremo a extremo ChaCha20-Poly1305 + X25519 · bloqueo tras 5 PIN incorrectos · solo red local o cable USB.";
                         color: Theme.faint;
                         font-size: Font.caption;
                         wrap: word-wrap;
@@ -2879,7 +2983,7 @@ component SettingsView inherits PageScroll {
                         font-weight: 700;
                     }
                         Text {
-                            text: "En tu PC abre Koda › Ajustes › Control remoto, actívalo y escribe aquí el PIN de 6 dígitos. Con el modo activo puedes controlar volumen con los botones físicos del teléfono, ecualizador y cola.";
+                            text: "En tu PC abre Koda › Ajustes › Control remoto, actívalo y escribe aquí el PIN de 6 dígitos. Con el modo activo puedes controlar volumen con los botones físicos del teléfono, ecualizador y cola. Para desarrolladores: con «Conexión por cable USB» activada en el PC, también funciona por cable.";
                             color: Theme.muted;
                             font-size: Font.small;
                             wrap: word-wrap;
@@ -4151,6 +4255,24 @@ export component AppWindow inherits Window {
     callback lyrics-nudge(float);
     /// Where the main list or grid is scrolled (kept per view by the app).
     in-out property <length> list-scroll;
+    /// The fast-scroll handle's band on screen (0, 0 when hidden): see `FastScroll.zone`.
+    callback fast-scroll-zone(length, length);
+    /// «Tus artistas» (the strip above the library grid) folds away while scrolling down and comes
+    /// back when scrolling up or at the top, so the grid gets the room and no row hides under it.
+    property <bool> shelf-folded: false;
+    property <length> last-list-scroll;
+    changed list-scroll => {
+        if (root.grid-mode) {
+            if (root.list-scroll > -24px) {
+                root.shelf-folded = false;
+            } else if (root.list-scroll < root.last-list-scroll - 4px) {
+                root.shelf-folded = true;
+            } else if (root.list-scroll > root.last-list-scroll + 4px) {
+                root.shelf-folded = false;
+            }
+        }
+        root.last-list-scroll = root.list-scroll;
+    }
     in property <[Entry]> queue-entries;
 
     // Playlists
@@ -4266,6 +4388,7 @@ export component AppWindow inherits Window {
     // Koda Connect (remote control + LAN sync)
     in-out property <int> settings-tab: 0;
     in property <bool> set-connect-enabled;
+    in property <bool> set-connect-usb;
     in property <string> connect-local-addr;
     in property <string> connect-pin;
     in property <string> connect-peers-text;
@@ -4721,6 +4844,7 @@ export component AppWindow inherits Window {
                         desktop: root.desktop;
                         visualizer-available: root.visualizer-available;
                         connect-enabled: root.set-connect-enabled;
+                        connect-usb: root.set-connect-usb;
                         connect-local-addr: root.connect-local-addr;
                         connect-pin: root.connect-pin;
                         connect-peers-text: root.connect-peers-text;
@@ -4847,26 +4971,53 @@ export component AppWindow inherits Window {
                         open-artist(i) => { root.stats-artist(i); }
                         enable => { root.setting-bool("stats", true); }
                     }
-                    if root.shelf.length > 0: Shelf {
+                    if root.shelf.length > 0: Rectangle {
                         // Only its own height: the list or grid below keeps all the rest. Above the
-                        // library grid (Tus artistas) it is a compact strip.
+                        // library grid (Tus artistas) it is a compact strip that folds away upward
+                        // while the grid scrolls down (see `shelf-folded`).
+                        property <bool> folded: root.grid-mode && root.shelf-folded;
                         vertical-stretch: 0;
-                        cards: root.shelf;
-                        tabs: root.shelf-tabs;
-                        tab: root.shelf-tab;
-                        tile: root.grid-mode ? (root.tiny ? 72px : 88px) : root.tiny ? 112px : 136px;
-                        tab-changed(i) => { root.shelf-tab-changed(i); }
-                        activate(i) => { root.activate-shelf(i); }
-                        action(i, a) => { root.shelf-action(i, a); }
+                        clip: true;
+                        height: self.folded ? 0px : shelf.preferred-height;
+                        animate height { duration: root.shelf-folded ? 200ms : 240ms; easing: root.shelf-folded ? ease-in : cubic-bezier(0.32, 0.72, 0, 1); }
+                        shelf := Shelf {
+                            width: parent.width;
+                            height: self.preferred-height;
+                            y: parent.folded ? -self.preferred-height * 0.35 : 0px;
+                            opacity: parent.folded ? 0 : 1;
+                            animate y, opacity { duration: 200ms; easing: ease-out; }
+                            cards: root.shelf;
+                            tabs: root.shelf-tabs;
+                            tab: root.shelf-tab;
+                            tile: root.grid-mode ? (root.tiny ? 72px : 88px) : root.tiny ? 112px : 136px;
+                            tab-changed(i) => { root.shelf-tab-changed(i); }
+                            activate(i) => { root.activate-shelf(i); }
+                            action(i, a) => { root.shelf-action(i, a); }
+                        }
                     }
-                    if root.grid-mode && root.cards.length > 0: CardGrid {
-                        viewport-y <=> root.list-scroll;
+                    if root.grid-mode && root.cards.length > 0: Rectangle {
                         vertical-stretch: 1;
-                        cards: root.cards;
-                        playlists: root.playlist-names;
-                        activate(i) => { root.activate-card(i); }
-                        action(i, a) => { root.card-action(i, a); }
-                        add-to-playlist(i, p) => { root.card-to-playlist(i, p); }
+                        grid := CardGrid {
+                            width: parent.width;
+                            height: parent.height;
+                            viewport-y <=> root.list-scroll;
+                            cards: root.cards;
+                            playlists: root.playlist-names;
+                            activate(i) => { root.activate-card(i); }
+                            action(i, a) => { root.card-action(i, a); }
+                            add-to-playlist(i, p) => { root.card-to-playlist(i, p); }
+                        }
+                        if root.touch: FastScroll {
+                            // Over the page margin, so the handle sits on the screen edge.
+                            reach: root.tiny ? 12px : 20px;
+                            x: parent.width - self.width + self.reach;
+                            height: parent.height;
+                            scroll <=> root.list-scroll;
+                            content: grid.viewport-height;
+                            page: grid.visible-height;
+                            count: root.cards.length;
+                            zone(t, b) => { root.fast-scroll-zone(t, b); }
+                        }
                     }
                     if root.list-title != "" && root.entries.length > 0: Text {
                         text: root.list-title;
@@ -4875,18 +5026,33 @@ export component AppWindow inherits Window {
                         font-weight: 700;
                         letter-spacing: Font.tight;
                     }
-                    if root.page != "settings" && root.page != "stats" && root.page != "home" && !root.grid-mode && root.entries.length > 0: TrackList {
-                        viewport-y <=> root.list-scroll;
-                        page: root.page;
-                        touch: root.touch;
+                    if root.page != "settings" && root.page != "stats" && root.page != "home" && !root.grid-mode && root.entries.length > 0: Rectangle {
                         vertical-stretch: 1;
-                        entries: root.entries;
-                        playlists: root.playlist-names;
-                        in-playlist: root.page == "playlist";
-                        offer-download: !root.set-auto-save;
-                        activate(i) => { root.activate(i); }
-                        action(i, a) => { root.row-action(i, a); }
-                        add-to-playlist(i, p) => { root.row-to-playlist(i, p); }
+                        tracks := TrackList {
+                            width: parent.width;
+                            height: parent.height;
+                            viewport-y <=> root.list-scroll;
+                            page: root.page;
+                            touch: root.touch;
+                            entries: root.entries;
+                            playlists: root.playlist-names;
+                            in-playlist: root.page == "playlist";
+                            offer-download: !root.set-auto-save;
+                            activate(i) => { root.activate(i); }
+                            action(i, a) => { root.row-action(i, a); }
+                            add-to-playlist(i, p) => { root.row-to-playlist(i, p); }
+                        }
+                        if root.touch: FastScroll {
+                            // Over the page margin, so the handle sits on the screen edge.
+                            reach: root.tiny ? 12px : 20px;
+                            x: parent.width - self.width + self.reach;
+                            height: parent.height;
+                            scroll <=> root.list-scroll;
+                            content: tracks.viewport-height;
+                            page: tracks.visible-height;
+                            count: root.entries.length;
+                            zone(t, b) => { root.fast-scroll-zone(t, b); }
+                        }
                     }
                     if root.page != "settings" && root.page != "stats" && root.page != "home" && (root.page != "mood" || root.home-shelves.length == 0) && (root.grid-mode ? root.cards.length : root.entries.length) == 0: Rectangle {
                         vertical-stretch: 1;

@@ -78,6 +78,23 @@ Compress-Archive -Path (Join-Path $dist "Koda.exe"), (Join-Path $dist "LEEME.txt
 
 $archives = @($updateZip)
 
+# Downloads a file trying each URL a few times: a mirror being down (gyan.dev answered 503 and
+# broke the v0.3.4 build) must not fail a release.
+function Get-Download([string[]]$Urls, [string]$OutFile) {
+    foreach ($url in $Urls) {
+        for ($try = 1; $try -le 3; $try++) {
+            try {
+                Invoke-WebRequest $url -OutFile $OutFile -UseBasicParsing -TimeoutSec 300
+                if ((Get-Item $OutFile).Length -gt 0) { return }
+            } catch {
+                Write-Warning "Descarga fallida ($try/3) de ${url}: $($_.Exception.Message)"
+            }
+            Start-Sleep -Seconds (5 * $try)
+        }
+    }
+    throw "No se pudo descargar $(Split-Path $OutFile -Leaf)"
+}
+
 if ($Portable) {
     # Downloads are cached here so repeated packaging is fast.
     $cache = Join-Path $env:LOCALAPPDATA "koda-build"
@@ -120,7 +137,7 @@ if ($Portable) {
     $existingYtdlp = Join-Path $final "yt-dlp.exe"
     if (Test-Path $installed) { Copy-Item $installed $ytdlp -Force }
     elseif ((-not (Test-Path $ytdlp)) -and (Test-Path $existingYtdlp)) { Copy-Item $existingYtdlp $ytdlp -Force }
-    if (-not (Test-Path $ytdlp)) { Invoke-WebRequest "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile $ytdlp }
+    if (-not (Test-Path $ytdlp)) { Get-Download @("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe") $ytdlp }
     Copy-Item $ytdlp $dist
 
     # --- Node.js (JavaScript runtime for yt-dlp) ----------------------------------------------
@@ -133,7 +150,7 @@ if ($Portable) {
             Copy-Item $system.Source $node
         } else {
             $zip = Join-Path $cache "node.zip"
-            Invoke-WebRequest "https://nodejs.org/dist/v22.11.0/node-v22.11.0-win-x64.zip" -OutFile $zip
+            Get-Download @("https://nodejs.org/dist/v22.11.0/node-v22.11.0-win-x64.zip") $zip
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             $z = [IO.Compression.ZipFile]::OpenRead($zip)
             $entry = $z.Entries | Where-Object { $_.Name -eq "node.exe" } | Select-Object -First 1
@@ -153,7 +170,10 @@ if ($Portable) {
     }
     if (-not (Test-Path $ffmpeg)) {
         $zip = Join-Path $cache "ffmpeg.zip"
-        Invoke-WebRequest "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $zip
+        Get-Download @(
+            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+        ) $zip
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $z = [IO.Compression.ZipFile]::OpenRead($zip)
         $entry = $z.Entries | Where-Object { $_.Name -eq "ffmpeg.exe" } | Select-Object -First 1
