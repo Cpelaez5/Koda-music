@@ -3046,7 +3046,8 @@ component SettingsView inherits PageScroll {
         }
         if root.tab == 7: VerticalLayout {
             spacing: 22px;
-            Rectangle {
+            update-card := Rectangle {
+                property <bool> narrow: self.width < 520px;
                 border-radius: Radius.lg;
                 background: Theme.raised;
                 VerticalLayout {
@@ -3074,6 +3075,9 @@ component SettingsView inherits PageScroll {
                         }
                     }
                     if root.update-notes != "" && (root.update-state == 2 || root.update-state == 3 || root.update-state == 4): Text {
+                        // An explicit width: wrapped text measured without one reports too few
+                        // lines, and the page then can't scroll to what is below.
+                        width: root.visible-width - 2 * Space.lg;
                         text: root.update-notes;
                         color: Theme.muted;
                         font-size: Font.small;
@@ -3090,7 +3094,8 @@ component SettingsView inherits PageScroll {
                             background: Theme.accent;
                         }
                     }
-                    HorizontalLayout {
+                    // Side by side when they fit; on a phone the main action goes first, full width.
+                    if !update-card.narrow: HorizontalLayout {
                         spacing: Space.sm;
                         alignment: start;
                         Button {
@@ -3107,6 +3112,24 @@ component SettingsView inherits PageScroll {
                             label: root.desktop ? "Reiniciar ahora" : "Instalar APK";
                             primary: true;
                             clicked => { root.install-update(); }
+                        }
+                    }
+                    if update-card.narrow: VerticalLayout {
+                        spacing: Space.sm;
+                        if root.update-state == 2: Button {
+                            label: "Actualizar a v" + root.update-version;
+                            primary: true;
+                            clicked => { root.download-update(); }
+                        }
+                        if root.update-state == 4: Button {
+                            label: root.desktop ? "Reiniciar ahora" : "Instalar APK";
+                            primary: true;
+                            clicked => { root.install-update(); }
+                        }
+                        Button {
+                            label: root.update-state == 1 ? "Buscando…" : "Buscar actualizaciones";
+                            enabled: root.update-state != 1 && root.update-state != 3;
+                            clicked => { root.check-updates(); }
                         }
                     }
                 }
@@ -5489,7 +5512,7 @@ export component AppWindow inherits Window {
                     font-size: Font.small;
                     font-weight: 600;
                     overflow: elide;
-                    text: root.update-state == 2 ? "Nueva versión disponible: Koda v" + root.update-version
+                    text: root.update-state == 2 ? (root.tiny ? "Koda v" + root.update-version + " disponible" : "Nueva versión disponible: Koda v" + root.update-version)
                         : root.update-state == 3 ? "Descargando Koda v" + root.update-version + (root.update-progress >= 0 ? " (" + round(root.update-progress * 100) + " %)" : "…")
                         : "Koda v" + root.update-version + " lista para instalar";
                 }

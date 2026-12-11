@@ -19,7 +19,7 @@ pub const COMPILED_REPO: Option<&str> = option_env!("KODA_UPDATE_REPO");
 pub const DEFAULT_REPO: &str = "Cpelaez5/Koda-music";
 
 const USER_AGENT: &str = concat!("Koda-Updater/", env!("CARGO_PKG_VERSION"));
-const MAX_NOTES_CHARS: usize = 600;
+const MAX_NOTES_CHARS: usize = 4000;
 
 #[derive(Clone, Debug)]
 pub struct ReleaseInfo {
@@ -311,6 +311,9 @@ struct GhAsset {
     size: u64,
 }
 
+/// Release notes as the update screen shows them: no Markdown marks, "•" bullets, without the
+/// "Koda 0.3.5" title line (the screen already names the version) or the download section that
+/// only makes sense on the GitHub page.
 pub fn clean_notes(raw: &str) -> String {
     let mut lines = Vec::new();
     for line in raw.lines() {
@@ -322,7 +325,17 @@ pub fn clean_notes(raw: &str) -> String {
             continue;
         }
         let stripped = trimmed.trim_start_matches('#').trim_start();
-        lines.push(stripped.to_string());
+        if lines.iter().all(|l: &String| l.is_empty()) && is_title_line(stripped) {
+            continue;
+        }
+        if stripped.trim_end_matches(':').eq_ignore_ascii_case("Descargas") {
+            break;
+        }
+        let bullet = stripped.strip_prefix("- ").or_else(|| stripped.strip_prefix("* "));
+        lines.push(match bullet {
+            Some(item) => format!("• {item}"),
+            None => stripped.to_string(),
+        });
     }
     let joined = lines.join("\n").trim().to_string();
     if joined.chars().count() <= MAX_NOTES_CHARS {
@@ -330,6 +343,13 @@ pub fn clean_notes(raw: &str) -> String {
     }
     let truncated: String = joined.chars().take(MAX_NOTES_CHARS - 1).collect();
     format!("{}…", truncated.trim_end())
+}
+
+/// "Koda 0.3.5" / "Koda v0.3.5": the release's title.
+fn is_title_line(line: &str) -> bool {
+    line.strip_prefix("Koda ")
+        .map(|rest| rest.trim_start_matches(['v', 'V']))
+        .is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
 pub fn parse_manifest(bytes: &[u8]) -> Result<Option<ReleaseInfo>, String> {
@@ -847,6 +867,38 @@ pub fn apply_and_restart(staged: &Path, version: &str) -> Result<(), String> {
 // ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod notes_tests {
+    #[test]
+    fn notes_lose_title_markdown_and_downloads() {
+        let raw = "Koda 0.3.5
+
+Novedades:
+- Barra rápida
+- Carátulas
+
+## Correcciones
+* Notificación
+
+## Descargas
+- **Windows**: zip";
+        assert_eq!(
+            super::clean_notes(raw),
+            "Novedades:
+• Barra rápida
+• Carátulas
+
+Correcciones
+• Notificación"
+        );
+        assert_eq!(super::clean_notes("Koda llega con mejoras"), "Koda llega con mejoras", "only a version title goes");
+        let long = format!("Novedades:
+{}", "- algo nuevo y útil
+".repeat(60));
+        assert!(!super::clean_notes(&long).ends_with('…'), "a normal release is shown whole");
+    }
+}
 
 #[cfg(test)]
 mod tests {
