@@ -3636,8 +3636,8 @@ component SettingsView inherits PageScroll {
                     Text { text: "Importar listas de reproducción"; color: Theme.text; font-size: Font.callout; font-weight: 600; }
                     Text {
                         text: root.desktop
-                            ? "Pega un enlace público o no listado de playlist de YouTube Music (playlist?list=…) para traerla a Koda sin iniciar sesión, o importa un archivo .M3U / .M3U8 estándar."
-                            : "Pega un enlace público o no listado de playlist de YouTube Music (playlist?list=…) para traerla a Koda sin iniciar sesión.";
+                            ? "Pega el enlace de una lista pública de YouTube Music o de Spotify para traerla a Koda sin iniciar sesión, o importa un archivo .M3U / .M3U8. Las canciones de Spotify suenan desde tu música si ya las tienes, y si no, desde YouTube Music."
+                            : "Pega el enlace de una lista pública de YouTube Music o de Spotify para traerla a Koda sin iniciar sesión. Las canciones de Spotify suenan desde tu música si ya las tienes, y si no, desde YouTube Music.";
                         color: Theme.muted;
                         font-size: Font.small;
                         wrap: word-wrap;
@@ -3646,7 +3646,7 @@ component SettingsView inherits PageScroll {
                         spacing: Space.sm;
                         LineEdit {
                             horizontal-stretch: 1;
-                            placeholder-text: "https://music.youtube.com/playlist?list=…";
+                            placeholder-text: "Enlace de YouTube Music o de Spotify";
                             text <=> root.import-url-input;
                             accepted(u) => { if (!root.import-busy && u != "") { root.import-playlist-url(u); } }
                         }
@@ -3660,7 +3660,7 @@ component SettingsView inherits PageScroll {
                     if root.visible-width < 440px: VerticalLayout {
                         spacing: Space.sm;
                         LineEdit {
-                            placeholder-text: "https://music.youtube.com/playlist?list=…";
+                            placeholder-text: "Enlace de YouTube Music o de Spotify";
                             text <=> root.import-url-input;
                             accepted(u) => { if (!root.import-busy && u != "") { root.import-playlist-url(u); } }
                         }

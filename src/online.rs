@@ -322,6 +322,108 @@ fn same_name(a: &str, b: &str) -> bool {
     !a.is_empty() && !b.is_empty() && (a == b || (a.len().min(b.len()) >= 4 && (a.starts_with(&b) || b.starts_with(&a))))
 }
 
+/// The YouTube Music song that is this song from another service (a Spotify playlist), if a
+/// search finds one that clearly is: same artist, same title and about the same length.
+pub fn match_songs(songs: Vec<crate::spotify::Song>, done: impl FnOnce(Result<Vec<Option<YtTrack>>, String>) + Send + 'static) {
+    run(
+        async move {
+            let yt = youtube::get()?;
+            let mut found = Vec::with_capacity(songs.len());
+            // A few searches at a time: fast, without hammering YouTube.
+            for chunk in songs.chunks(6) {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .cloned()
+                    .map(|song| {
+                        let query = yt.client.query();
+                        tokio::spawn(async move {
+                            let artist = song.artists.first().cloned().unwrap_or_default();
+                            let text = format!("{artist} {}", base_title(&song.title));
+                            let results = query.music_search_tracks(&text).await.ok()?;
+                            results
+                                .items
+                                .items
+                                .into_iter()
+                                .take(6)
+                                .map(track)
+                                .map(|t| (song_score(&song, &t), t))
+                                .filter(|(score, _)| *score >= 60)
+                                .max_by_key(|(score, _)| *score)
+                                .map(|(_, t)| t)
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    found.push(handle.await.ok().flatten());
+                }
+            }
+            Ok(found)
+        },
+        done,
+    );
+}
+
+/// A title without what versions add: "VOGUE (feat. X)" and "VOGUE - Remastered" are "VOGUE".
+fn base_title(title: &str) -> &str {
+    let cut = [" (", " [", " - "].iter().filter_map(|sep| title.find(sep)).min().unwrap_or(title.len());
+    title[..cut].trim()
+}
+
+/// Words that make a different recording of the same song.
+fn version_words(title: &str) -> Vec<&'static str> {
+    let lower = title.to_lowercase();
+    ["remix", "live", "en vivo", "acoustic", "acústic", "instrumental", "sped up", "slowed", "karaoke", "cover"]
+        .into_iter()
+        .filter(|w| lower.contains(w))
+        .collect()
+}
+
+/// How surely `candidate` is `song` (60 and up: it is).
+fn song_score(song: &crate::spotify::Song, candidate: &YtTrack) -> i32 {
+    let mut score = 0;
+    let names: Vec<&str> = candidate.artist.split([',', '&']).map(str::trim).filter(|n| !n.is_empty()).collect();
+    if song.artists.iter().any(|a| names.iter().any(|n| same_name(n, a))) {
+        score += 40;
+    } else {
+        score -= 40;
+    }
+    if simplify(&song.title) == simplify(&candidate.title) {
+        score += 40;
+    } else if simplify(base_title(&song.title)) == simplify(base_title(&candidate.title)) {
+        score += 25;
+    } else {
+        score -= 50;
+    }
+    if song.duration > 0.0 && candidate.duration > 0.0 {
+        let diff = (song.duration - candidate.duration).abs();
+        score += if diff <= 3.0 { 20 } else if diff <= 10.0 { 5 } else if diff > 20.0 { -30 } else { 0 };
+    }
+    if version_words(&song.title) != version_words(&candidate.title) {
+        score -= 25;
+    }
+    score
+}
+
+#[cfg(test)]
+mod match_tests {
+    use super::*;
+
+    fn yt(title: &str, artist: &str, duration: f64) -> YtTrack {
+        YtTrack { id: "x".into(), title: title.into(), artist: artist.into(), album: String::new(), duration, thumbnail: None, artist_id: None }
+    }
+
+    #[test]
+    fn the_same_recording_wins_and_others_lose() {
+        let song = crate::spotify::Song { title: "VOGUE (feat. Tame Impala & FKA Twigs)".into(), artists: vec!["Don Toliver".into(), "Tame Impala".into()], duration: 187.9 };
+        assert!(song_score(&song, &yt("VOGUE (feat. Tame Impala & FKA twigs)", "Don Toliver, Tame Impala, FKA twigs", 188.0)) >= 60);
+        assert!(song_score(&song, &yt("VOGUE", "Don Toliver", 190.0)) >= 60, "the base title is enough");
+        assert!(song_score(&song, &yt("VOGUE (Remix)", "Don Toliver", 230.0)) < 60, "a remix is another recording");
+        assert!(song_score(&song, &yt("Vogue", "Madonna", 316.0)) < 60, "another artist's song");
+        assert!(song_score(&song, &yt("Lose My Mind", "Don Toliver", 187.0)) < 60, "another song of the artist");
+        assert_eq!(base_title("Blinding Lights - Remastered 2020"), "Blinding Lights");
+    }
+}
+
 /// The YouTube Music album that is this library album (same title, and the artist among its
 /// artists), if there is one. Unlike `search_album`, a near miss is "no".
 pub fn find_album(artist: String, album: String, done: impl FnOnce(Result<Option<String>, String>) + Send + 'static) {

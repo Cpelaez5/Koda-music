@@ -19,6 +19,7 @@ mod voice;
 #[cfg(feature = "desktop")]
 mod mini;
 mod online;
+mod spotify;
 // Only Android saves through it (Windows has ffmpeg); built everywhere so it is tested.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod opus_remux;
@@ -8726,6 +8727,103 @@ impl App {
         }
     }
 
+    fn set_import_busy(&mut self, busy: bool) {
+        self.import_busy = busy;
+        if let Some(ui) = self.ui() {
+            ui.set_import_busy(busy);
+        }
+    }
+
+    /// A public Spotify playlist: its songs from your music first, the rest from YouTube Music.
+    fn import_spotify(&mut self, id: String) {
+        self.set_import_busy(true);
+        self.notify("Leyendo la lista de Spotify…".into());
+        std::thread::spawn(move || {
+            let result = spotify::fetch(&id);
+            let _ = slint::invoke_from_event_loop(move || with_app(|app| app.spotify_fetched(result)));
+        });
+    }
+
+    fn spotify_fetched(&mut self, result: Result<spotify::List, String>) {
+        let list = match result {
+            Ok(list) => list,
+            Err(error) => {
+                self.set_import_busy(false);
+                return self.notify(error);
+            }
+        };
+        // Songs already in the library play from the user's files.
+        let local: Vec<Option<Item>> = list.songs.iter().map(|song| self.library_item_for(song)).collect();
+        let missing: Vec<usize> = (0..list.songs.len()).filter(|&i| local[i].is_none()).collect();
+        let wanted: Vec<spotify::Song> = missing.iter().map(|&i| list.songs[i].clone()).collect();
+        self.notify(format!("Buscando {} de «{}» en YouTube Music…", count(wanted.len(), "canción", "canciones"), list.name));
+        online::match_songs(wanted, move |result| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| app.spotify_matched(list, local, missing, result));
+            });
+        });
+    }
+
+    /// A Spotify song's file in the library: same artist (any of them), title and about the same
+    /// length.
+    fn library_item_for(&self, song: &spotify::Song) -> Option<Item> {
+        let title = song.title.as_str();
+        let base = title.split(" (").next().unwrap_or(title);
+        let path = song
+            .artists
+            .iter()
+            .chain(std::iter::once(&song.artists.join(", ")))
+            .find_map(|artist| {
+                self.match_fingerprint_path(artist, title, song.duration).or_else(|| self.match_fingerprint_path(artist, base, song.duration))
+            })?;
+        let library = self.library_map();
+        library.get(&path).map(|s| Track::from_song(s).to_item())
+    }
+
+    fn spotify_matched(&mut self, list: spotify::List, mut items: Vec<Option<Item>>, missing: Vec<usize>, result: Result<Vec<Option<youtube::YtTrack>>, String>) {
+        self.set_import_busy(false);
+        let from_library = items.iter().filter(|i| i.is_some()).count();
+        match result {
+            Ok(found) => {
+                for (&index, track) in missing.iter().zip(found) {
+                    let song = &list.songs[index];
+                    items[index] = track.map(|t| Item::YouTube {
+                        id: t.id,
+                        title: song.title.clone(),
+                        artist: song.artists.join(", "),
+                        album: t.album,
+                        duration: if song.duration > 0.0 { song.duration } else { t.duration },
+                        thumbnail: t.thumbnail,
+                    });
+                }
+            }
+            Err(error) => self.notify(error),
+        }
+        let total = list.songs.len();
+        let items: Vec<Item> = items.into_iter().flatten().collect();
+        if items.is_empty() {
+            return self.notify(format!("No se encontró ninguna canción de «{}»", list.name));
+        }
+        let lost = total - items.len();
+        let name = if list.name.is_empty() { playlists::next_name(&self.playlists) } else { list.name.clone() };
+        let id = playlists::next_id(&self.playlists);
+        self.playlists.push(Playlist { pinned: None, renamed: false, id, name: name.clone(), items, origin: None });
+        self.save_playlists();
+        if let Some(ui) = self.ui() {
+            ui.set_import_url_input(SharedString::new());
+        }
+        let index = self.playlists.len() - 1;
+        self.open_playlist(index);
+        let mut message = format!("«{name}» importada de Spotify: {} de {total}", count(total - lost, "canción", "canciones"));
+        if from_library > 0 {
+            message.push_str(&format!(" ({from_library} de tu música)"));
+        }
+        if lost > 0 {
+            message.push_str(&format!(" · {} sin encontrar", lost));
+        }
+        self.notify(message);
+    }
+
     fn import_playlist_from_url(&mut self, raw_url: String) {
         if self.import_busy {
             return;
@@ -8734,8 +8832,11 @@ impl App {
         if trimmed.is_empty() {
             return;
         }
+        if let Some(id) = spotify::playlist_id(&trimmed) {
+            return self.import_spotify(id);
+        }
         let Some(list_id) = playlists::extract_youtube_playlist_id(&trimmed) else {
-            self.notify("Pega un enlace válido de playlist de YouTube Music (playlist?list=PL…)".into());
+            self.notify("Pega un enlace de una lista de YouTube Music (playlist?list=…) o de Spotify (open.spotify.com/playlist/…)".into());
             return;
         };
         self.import_busy = true;

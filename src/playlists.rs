@@ -51,12 +51,28 @@ pub struct LinkedChanges {
     pub updated: usize,
 }
 
+/// The share of `theirs` that `ours` already has (by song).
+fn overlap(ours: &[Item], theirs: &[Item]) -> f64 {
+    if theirs.is_empty() {
+        return 0.0;
+    }
+    let shared = theirs.iter().filter(|item| ours.contains(item)).count();
+    shared as f64 / theirs.len() as f64
+}
+
 /// Brings the account's lists into Koda: a list seen before gets the account's name and songs, a
 /// new one is created. Nothing is ever deleted: a list removed from the account stays in Koda,
 /// and the user's own lists are not touched.
 pub fn merge_linked(lists: &mut Vec<Playlist>, remote: Vec<LinkedList>) -> LinkedChanges {
     let mut changes = LinkedChanges::default();
     for linked in remote {
+        // A Koda version that didn't know about linked lists saved them without their link: the
+        // same list (same name, mostly the same songs) is adopted again rather than duplicated.
+        if !lists.iter().any(|p| p.origin.as_ref() == Some(&linked.origin)) {
+            if let Some(lost) = lists.iter_mut().find(|p| p.origin.is_none() && p.id != FAVORITES && p.name == linked.name && overlap(&p.items, &linked.items) >= 0.5) {
+                lost.origin = Some(linked.origin.clone());
+            }
+        }
         match lists.iter_mut().find(|p| p.origin.as_ref() == Some(&linked.origin)) {
             Some(existing) => {
                 // A list the user renamed keeps their name; its songs still follow the account.
@@ -411,6 +427,25 @@ mod tests {
         assert_eq!(lists.iter().filter(|p| p.origin == Some(origin("PL1"))).count(), 1, "no duplicate");
         assert!(!lists[2].is_pinned(), "account lists start out of the side bar");
         assert!(lists[1].is_pinned() && lists[0].is_pinned(), "own lists and favourites are in it");
+
+        // Saved by an older Koda without its link: adopted again, not duplicated. A list of the
+        // user's own with the same name but other songs is left alone.
+        let mut stripped = vec![
+            Playlist { pinned: None, renamed: false, id: 1, name: "Viaje".into(), items: vec![yt("a"), yt("b"), yt("c")], origin: None },
+            Playlist { pinned: None, renamed: false, id: 2, name: "Fiesta".into(), items: vec![yt("p")], origin: None },
+        ];
+        let adopted = merge_linked(
+            &mut stripped,
+            vec![
+                LinkedList { origin: origin("PLv"), name: "Viaje".into(), items: vec![yt("a"), yt("b"), yt("c"), yt("d")] },
+                LinkedList { origin: origin("PLf"), name: "Fiesta".into(), items: vec![yt("q"), yt("r")] },
+            ],
+        );
+        assert_eq!(stripped.len(), 3, "Viaje adopted, Fiesta (other songs) gets its own list");
+        assert_eq!(stripped[0].origin, Some(origin("PLv")));
+        assert_eq!(stripped[0].items.len(), 4);
+        assert_eq!(stripped[1].origin, None, "the user's own Fiesta is untouched");
+        assert_eq!(adopted, LinkedChanges { added: 1, updated: 1 });
 
         let json = serde_json::to_string(&lists).unwrap();
         let back: Vec<Playlist> = serde_json::from_str(&json).unwrap();
