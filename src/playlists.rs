@@ -10,6 +10,73 @@ pub struct Playlist {
     pub id: u64,
     pub name: String,
     pub items: Vec<Item>,
+    /// Set on lists that follow an account (see `merge_linked`): Koda refreshes them from there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    /// Shown in the side bar. `None`: the default (see `is_pinned`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    /// The user named it: a sync keeps that name (a linked list still follows its songs).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub renamed: bool,
+}
+
+impl Playlist {
+    /// In the side bar: "Mis favoritos" always; the user's own lists unless unpinned; lists that
+    /// come from an account only when pinned (an account can bring many).
+    pub fn is_pinned(&self) -> bool {
+        self.id == FAVORITES || self.pinned.unwrap_or(self.origin.is_none())
+    }
+}
+
+/// Where a linked list comes from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "service", rename_all = "lowercase")]
+pub enum Origin {
+    /// A YouTube Music playlist of the signed-in account (`ytm::LIKED_ID` for its liked songs).
+    YouTubeMusic { id: String },
+}
+
+/// A list as the account has it now (see `merge_linked`).
+pub struct LinkedList {
+    pub origin: Origin,
+    pub name: String,
+    pub items: Vec<Item>,
+}
+
+/// What a sync changed, for the message the user reads.
+#[derive(Debug, Default, PartialEq)]
+pub struct LinkedChanges {
+    pub added: usize,
+    pub updated: usize,
+}
+
+/// Brings the account's lists into Koda: a list seen before gets the account's name and songs, a
+/// new one is created. Nothing is ever deleted: a list removed from the account stays in Koda,
+/// and the user's own lists are not touched.
+pub fn merge_linked(lists: &mut Vec<Playlist>, remote: Vec<LinkedList>) -> LinkedChanges {
+    let mut changes = LinkedChanges::default();
+    for linked in remote {
+        match lists.iter_mut().find(|p| p.origin.as_ref() == Some(&linked.origin)) {
+            Some(existing) => {
+                // A list the user renamed keeps their name; its songs still follow the account.
+                let name_changed = !existing.renamed && existing.name != linked.name;
+                if name_changed || existing.items != linked.items {
+                    if name_changed {
+                        existing.name = linked.name;
+                    }
+                    existing.items = linked.items;
+                    changes.updated += 1;
+                }
+            }
+            None => {
+                let id = next_id(lists);
+                lists.push(Playlist { pinned: None, renamed: false, id, name: linked.name, items: linked.items, origin: Some(linked.origin) });
+                changes.added += 1;
+            }
+        }
+    }
+    changes
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -52,7 +119,7 @@ pub fn load() -> Vec<Playlist> {
 pub fn with_favorites(lists: &mut Vec<Playlist>) {
     let favorites = match lists.iter().position(|p| p.id == FAVORITES) {
         Some(index) => lists.remove(index),
-        None => Playlist { id: FAVORITES, name: FAVORITES_NAME.into(), items: Vec::new() },
+        None => Playlist { pinned: None, renamed: false, id: FAVORITES, name: FAVORITES_NAME.into(), items: Vec::new(), origin: None },
     };
     lists.insert(0, Playlist { name: FAVORITES_NAME.into(), ..favorites });
 }
@@ -304,9 +371,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn linked_lists_follow_the_account_and_never_delete() {
+        use super::{merge_linked, LinkedChanges, LinkedList, Origin};
+        let yt = |id: &str| Item::YouTube { id: id.into(), title: id.into(), artist: "A".into(), album: String::new(), duration: 1.0, thumbnail: None };
+        let origin = |id: &str| Origin::YouTubeMusic { id: id.into() };
+        let mut lists = vec![
+            Playlist { pinned: None, renamed: false, id: 0, name: "Mis favoritos".into(), items: vec![yt("fav")], origin: None },
+            Playlist { pinned: None, renamed: false, id: 1, name: "Mía".into(), items: vec![yt("x")], origin: None },
+            Playlist { pinned: None, renamed: false, id: 2, name: "Viaje".into(), items: vec![yt("a")], origin: Some(origin("PL1")) },
+            Playlist { pinned: None, renamed: false, id: 3, name: "Borrada en la cuenta".into(), items: vec![yt("z")], origin: Some(origin("PLgone")) },
+        ];
+        let changes = merge_linked(
+            &mut lists,
+            vec![
+                LinkedList { origin: origin("PL1"), name: "Viaje 2026".into(), items: vec![yt("a"), yt("b")] },
+                LinkedList { origin: origin("LM"), name: "Me gusta".into(), items: vec![yt("c")] },
+            ],
+        );
+        assert_eq!(changes, LinkedChanges { added: 1, updated: 1 });
+        assert_eq!(lists.len(), 5, "nothing deleted, one added");
+        assert_eq!(lists[2].name, "Viaje 2026");
+        assert_eq!(lists[2].items.len(), 2);
+        assert_eq!(lists[2].id, 2, "a linked list keeps its Koda id");
+        assert_eq!(lists[1].items, vec![yt("x")], "the user's own list is untouched");
+        assert_eq!(lists[3].name, "Borrada en la cuenta", "a list gone from the account stays");
+        assert_eq!(lists[4].origin, Some(origin("LM")));
+        assert_eq!(lists[4].id, 4);
+
+        let again = merge_linked(&mut lists, vec![LinkedList { origin: origin("PL1"), name: "Viaje 2026".into(), items: vec![yt("a"), yt("b")] }]);
+        assert_eq!(again, LinkedChanges::default(), "an unchanged account changes nothing");
+
+        // Renamed in Koda: the name stays, the songs follow, and there is still one list.
+        lists[2].name = "Mi viaje".into();
+        lists[2].renamed = true;
+        let renamed = merge_linked(&mut lists, vec![LinkedList { origin: origin("PL1"), name: "Viaje 2026".into(), items: vec![yt("a"), yt("b"), yt("c")] }]);
+        assert_eq!(renamed, LinkedChanges { added: 0, updated: 1 });
+        assert_eq!(lists[2].name, "Mi viaje");
+        assert_eq!(lists[2].items.len(), 3);
+        assert_eq!(lists.iter().filter(|p| p.origin == Some(origin("PL1"))).count(), 1, "no duplicate");
+        assert!(!lists[2].is_pinned(), "account lists start out of the side bar");
+        assert!(lists[1].is_pinned() && lists[0].is_pinned(), "own lists and favourites are in it");
+
+        let json = serde_json::to_string(&lists).unwrap();
+        let back: Vec<Playlist> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back[2].origin, Some(origin("PL1")));
+        let old: Vec<Playlist> = serde_json::from_str(r#"[{"id":1,"name":"Antigua","items":[]}]"#).unwrap();
+        assert_eq!(old[0].origin, None, "lists saved before keep loading");
+    }
+
+    #[test]
     fn items_round_trip_through_json() {
         let list = Playlist {
+            pinned: None,
+            renamed: false,
             id: 1,
+            origin: None,
             name: "Mix".into(),
             items: vec![
                 Item::Local { path: "a.mp3".into(), title: "A".into(), artist: "X".into(), album: String::new(), duration: 3.0, art_key: "k".into() },
@@ -321,7 +440,7 @@ mod tests {
 
     #[test]
     fn favourites_come_first_and_stay() {
-        let mut lists = vec![Playlist { id: 3, name: "Mix".into(), items: vec![] }];
+        let mut lists = vec![Playlist { pinned: None, renamed: false, id: 3, name: "Mix".into(), items: vec![], origin: None }];
         with_favorites(&mut lists);
         assert_eq!(lists[0].id, FAVORITES);
         assert_eq!(lists[1].id, 3);
@@ -332,7 +451,7 @@ mod tests {
 
     #[test]
     fn names_do_not_collide() {
-        let lists = vec![Playlist { id: 1, name: "Lista 1".into(), items: vec![] }];
+        let lists = vec![Playlist { pinned: None, renamed: false, id: 1, name: "Lista 1".into(), items: vec![], origin: None }];
         assert_eq!(next_name(&lists), "Lista 2");
         assert_eq!(next_id(&lists), 2);
     }
@@ -340,7 +459,10 @@ mod tests {
     #[test]
     fn m3u8_round_trips_local_and_youtube_tracks() {
         let pl = Playlist {
+            pinned: None,
+            renamed: false,
             id: 2,
+            origin: None,
             name: "Viaje Nocturno".into(),
             items: vec![
                 Item::Local {

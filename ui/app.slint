@@ -82,6 +82,14 @@ export struct Param {
     advanced: bool,
 }
 
+/// One of the YouTube Music account's lists, with whether it comes into Koda.
+export struct YtmList {
+    id: string,
+    name: string,
+    detail: string,
+    on: bool,
+}
+
 export struct ConnectHost {
     name: string,
     addr: string,
@@ -333,21 +341,97 @@ component NavItem inherits Rectangle {
     in property <bool> selected;
     in property <bool> compact;
     callback clicked();
+    /// Right click (desktop), at the pointer in window coordinates.
+    callback context-menu(length, length);
     height: 38px;
     border-radius: Radius.sm;
     background: selected ? Theme.raised : touch.pressed ? Theme.hover : touch.has-hover ? Theme.surface : transparent;
     animate background { duration: Motion.fast; easing: Motion.ease-out; }
-    touch := TouchArea { clicked => { root.clicked(); } }
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right && !Device.touch) {
+                root.context-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
     HorizontalLayout {
         padding-left: root.compact ? (root.width - 20px) / 2 : 12px;
+        padding-right: root.compact ? 0px : 8px;
         spacing: Space.md;
-        alignment: start;
         Icon { source: root.icon; y: (parent.height - self.height) / 2; tint: root.selected ? Theme.accent : Theme.muted; }
         if !root.compact: Text {
             text: root.label;
             vertical-alignment: center;
             color: root.selected ? Theme.text : Theme.muted;
             font-weight: root.selected ? 600 : 400;
+            // A long list name ends in "…" instead of widening the side bar.
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+/// A list's name: plain text, or a field while renaming. Enter or leaving the field saves it;
+/// no dialog, the name changes where it is.
+///
+/// The field takes the keyboard a moment after renaming starts: renaming usually starts from a
+/// menu, and the menu closing hands focus back to the window, which would end the edit at once.
+component EditableTitle inherits Rectangle {
+    in property <string> text;
+    in property <length> size;
+    in property <length> field-size;
+    in-out property <bool> editing;
+    callback committed(string);
+    /// The field has had the keyboard: losing it now means the user left it.
+    property <bool> armed: false;
+    min-height: root.editing ? field.preferred-height : label.preferred-height;
+    preferred-height: self.min-height;
+    function finish(name: string) {
+        root.armed = false;
+        root.editing = false;
+        root.committed(name);
+    }
+    changed editing => {
+        if (root.editing) {
+            field.text = root.text;
+            root.armed = false;
+            arm.running = true;
+        }
+    }
+    arm := Timer {
+        interval: 150ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            field.focus();
+            field.select-all();
+            root.armed = true;
+        }
+    }
+    label := Text {
+        visible: !root.editing;
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        color: Theme.text;
+        font-size: root.size;
+        font-weight: 700;
+        letter-spacing: Font.tight;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    field := LineEdit {
+        visible: root.editing;
+        enabled: root.editing;
+        width: parent.width;
+        y: (parent.height - self.height) / 2;
+        font-size: root.field-size;
+        accepted(name) => { root.finish(name); }
+        changed has-focus => {
+            if (!self.has-focus && root.editing && root.armed) {
+                root.finish(self.text);
+            }
         }
     }
 }
@@ -1344,6 +1428,9 @@ component TrackList inherits ListView {
 component CardTile inherits Rectangle {
     in property <Card> card;
     in property <[string]> playlists;
+    /// One of the user's lists ("Tus listas"): its own menu.
+    property <bool> is-list: root.card.kind == "favorites" || root.own-list;
+    property <bool> own-list: root.card.kind == "mylist" || root.card.kind == "ytlist";
     callback activate();
     callback action(string);
     callback add-to-playlist(int);
@@ -1410,7 +1497,12 @@ component CardTile inherits Rectangle {
                 { id: "shuffle", label: "Aleatorio", icon: @image-url("icons/menu/shuffle.svg"), shown: true },
                 { id: "play-next", label: "Reproducir a continuación", icon: @image-url("icons/menu/play-next.svg"), shown: true },
                 { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: true },
-                { id: "playlists", label: "Guardar en una lista", icon: @image-url("icons/menu/playlist.svg"), shown: true },
+                { id: "playlists", label: "Guardar en una lista", icon: @image-url("icons/menu/playlist.svg"), shown: !root.is-list },
+                { id: "rename", label: "Cambiar nombre", icon: @image-url("icons/menu/pencil.svg"), shown: root.own-list },
+                { id: "pin", label: Device.touch ? "Mostrar en el menú Más" : "Anclar a la barra lateral", icon: @image-url("icons/menu/push-pin.svg"), shown: root.own-list && !root.card.on },
+                { id: "unpin", label: Device.touch ? "Quitar del menú Más" : "Quitar de la barra lateral", icon: @image-url("icons/menu/push-pin-slash.svg"), shown: root.own-list && root.card.on },
+                { id: "export", label: "Exportar M3U8", icon: @image-url("icons/menu/export.svg"), shown: root.is-list && !Device.touch },
+                { id: "delete", label: root.card.kind == "ytlist" ? "Quitar de Koda" : "Eliminar lista", icon: @image-url("icons/menu/trash.svg"), shown: root.own-list },
             ];
             pick(id) => { if (id == "open") { root.activate(); } else { root.action(id); } }
             pick-playlist(p) => { root.add-to-playlist(p); }
@@ -2795,6 +2887,14 @@ component SettingsView inherits PageScroll {
     in property <[string]> limit-options;
     in property <string> app-version;
     in property <int> update-state;
+    in property <bool> ytm-connected;
+    in property <bool> ytm-busy;
+    in property <string> ytm-status;
+    callback ytm-connect();
+    callback ytm-disconnect();
+    callback ytm-sync();
+    in property <[YtmList]> ytm-lists;
+    callback ytm-list-toggled(string, bool);
     in property <string> update-version;
     in property <string> update-notes;
     in property <float> update-progress: -1;
@@ -2851,6 +2951,7 @@ component SettingsView inherits PageScroll {
                 spacing: Space.sm;
                 alignment: start;
                 Pill { y: (parent.height - self.height) / 2; label: "General"; selected: root.tab == 0; clicked => { root.tab = 0; } }
+                Pill { y: (parent.height - self.height) / 2; label: "Cuentas"; selected: root.tab == 10; clicked => { root.tab = 10; } }
                 Pill { y: (parent.height - self.height) / 2; label: "Audio"; selected: root.tab == 9; clicked => { root.tab = 9; } }
                 Pill { y: (parent.height - self.height) / 2; label: "Apariencia"; selected: root.tab == 1; clicked => { root.tab = 1; } }
                 if root.desktop || root.visualizer-available: Pill { y: (parent.height - self.height) / 2; label: "Pantalla completa"; selected: root.tab == 5; clicked => { root.tab = 5; } }
@@ -3042,6 +3143,76 @@ component SettingsView inherits PageScroll {
                         wrap: word-wrap;
                     }
                 }
+            }
+        }
+        if root.tab == 10: VerticalLayout {
+            spacing: 22px;
+            ytm-card := Rectangle {
+                property <bool> narrow: self.width < 520px;
+                border-radius: Radius.lg;
+                background: Theme.raised;
+                VerticalLayout {
+                    padding: Space.lg;
+                    spacing: Space.md;
+                    Text { text: "YouTube Music"; color: Theme.text; font-size: Font.headline; font-weight: 700; }
+                    Text {
+                        width: root.visible-width - 2 * Space.lg;
+                        text: root.ytm-status != "" ? root.ytm-status
+                            : "Trae a Koda tus listas y tus «Me gusta» de YouTube Music. Se mantienen al día solas.";
+                        color: root.ytm-connected && !root.ytm-busy ? Theme.accent : Theme.muted;
+                        wrap: word-wrap;
+                    }
+                    if !root.ytm-connected: HorizontalLayout {
+                        alignment: ytm-card.narrow ? stretch : start;
+                        Button {
+                            label: root.ytm-busy ? "Esperando a Google…" : "Conectar con Google";
+                            primary: true;
+                            enabled: !root.ytm-busy;
+                            clicked => { root.ytm-connect(); }
+                        }
+                    }
+                    if root.ytm-connected && !ytm-card.narrow: HorizontalLayout {
+                        spacing: Space.sm;
+                        alignment: start;
+                        Button { label: "Sincronizar ahora"; primary: true; enabled: !root.ytm-busy; clicked => { root.ytm-sync(); } }
+                        Button { label: "Desconectar"; enabled: !root.ytm-busy; clicked => { root.ytm-disconnect(); } }
+                    }
+                    if root.ytm-connected && ytm-card.narrow: VerticalLayout {
+                        spacing: Space.sm;
+                        Button { label: "Sincronizar ahora"; primary: true; enabled: !root.ytm-busy; clicked => { root.ytm-sync(); } }
+                        Button { label: "Desconectar"; enabled: !root.ytm-busy; clicked => { root.ytm-disconnect(); } }
+                    }
+                }
+            }
+            if root.ytm-connected && root.ytm-lists.length > 0: VerticalLayout {
+                spacing: 16px;
+                Text { text: "Listas de tu cuenta"; color: Theme.text; font-size: Font.headline; font-weight: 700; }
+                Text {
+                    width: root.visible-width;
+                    text: "Elige cuáles traer a Koda. Las que parecen de vídeos (cursos, charlas…) empiezan desactivadas.";
+                    color: Theme.muted;
+                    font-size: Font.small;
+                    wrap: word-wrap;
+                }
+                for list in root.ytm-lists: SettingRow {
+                    title: list.name;
+                    hint: list.detail;
+                    Switch { checked: list.on; toggled(on) => { root.ytm-list-toggled(list.id, on); } }
+                }
+            }
+            Text {
+                width: root.visible-width;
+                text: "Se abre la página oficial de Google: escribes tu contraseña allí y Koda nunca la ve. Koda guarda solo la sesión, cifrada en este equipo, y la usa únicamente para leer tu biblioteca: las búsquedas y la reproducción siguen siendo anónimas.";
+                color: Theme.muted;
+                font-size: Font.small;
+                wrap: word-wrap;
+            }
+            Text {
+                width: root.visible-width;
+                text: "Las listas de YouTube Music se actualizan desde tu cuenta, así que no se editan en Koda. Si borras una aquí, no vuelve a aparecer. Al desconectar, tus listas se quedan en Koda.";
+                color: Theme.faint;
+                font-size: Font.small;
+                wrap: word-wrap;
             }
         }
         if root.tab == 7: VerticalLayout {
@@ -4339,6 +4510,14 @@ export component AppWindow inherits Window {
     // Updates
     in property <string> app-version;
     in property <int> update-state;
+    in property <bool> ytm-connected;
+    in property <bool> ytm-busy;
+    in property <string> ytm-status;
+    callback ytm-connect();
+    callback ytm-disconnect();
+    callback ytm-sync();
+    in property <[YtmList]> ytm-lists;
+    callback ytm-list-toggled(string, bool);
     in property <string> update-version;
     in property <string> update-notes;
     in property <float> update-progress: -1;
@@ -4532,6 +4711,29 @@ export component AppWindow inherits Window {
     callback open-playlist(int);
     callback new-playlist();
     callback rename-playlist(string);
+    /// Per list (same order as `playlist-names`): in the side bar, from YouTube Music.
+    in property <[bool]> playlist-pinned;
+    in property <[bool]> playlist-linked;
+    /// The lists pinned to the side bar (indices into `playlist-names`, "Mis favoritos" apart).
+    in property <[int]> pinned-lists;
+    in property <bool> current-playlist-linked;
+    in-out property <bool> playlist-renaming;
+    /// A side bar or list menu action: target ("songs", "list:3"…) and action id.
+    callback nav-action(string, string);
+    property <string> nav-target;
+    property <string> nav-kind;
+    property <int> nav-index: -1;
+    property <string> nav-heading;
+    property <bool> nav-is-list: root.nav-kind == "list" || root.nav-kind == "here";
+    /// Opens the actions of a side bar entry or of the open list (`kind`: songs, albums, artists,
+    /// genres, folders, list, or "here" for the open list's ⋯ button).
+    function open-nav-menu(target: string, kind: string, index: int, heading: string, x: length, y: length) {
+        root.nav-target = target;
+        root.nav-kind = kind;
+        root.nav-index = index;
+        root.nav-heading = heading;
+        nav-sheet.show-at-window(x, y);
+    }
     callback delete-playlist();
     callback row-action(int, string);
     callback row-to-playlist(int, int);
@@ -4659,6 +4861,11 @@ export component AppWindow inherits Window {
                     content-height: max(self.height, nav.preferred-height);
                     interactive: self.content-height > self.height;
                 nav := VerticalLayout {
+                    // Pinned lists show only while they fit above Estadísticas: the rest wait in
+                    // "Tus listas". Measured from the window, not from this column: its own height
+                    // depends on how many lists it shows (a layout loop). The player bar and
+                    // insets take ~120 px, the logo, labels and 11 fixed entries ~580 px.
+                    property <int> pin-slots: max(0, floor((root.height - root.inset-top - root.inset-bottom - 120px - 580px) / 40px));
                     width: nav-scroll.width;
                     height: max(nav-scroll.height, self.preferred-height);
                     padding: Space.md;
@@ -4666,21 +4873,38 @@ export component AppWindow inherits Window {
                     if !root.compact: HorizontalLayout { height: 44px; spacing: 10px; Logo { y: (parent.height - self.height) / 2; } Text { text: "Koda"; color: Theme.text; font-size: Font.title; font-weight: 700; vertical-alignment: center; letter-spacing: Font.tight; } }
                     NavItem { icon: @image-url("icons/house.svg"); label: "Inicio"; compact: root.compact; selected: root.page == "home" || root.page == "youtube" || root.page == "mood"; clicked => { root.navigate("home"); } }
                     if !root.compact: NavLabel { text: "Biblioteca"; }
-                    NavItem { icon: @image-url("icons/music-note.svg"); label: "Canciones"; compact: root.compact; selected: root.page == "songs"; clicked => { root.navigate("songs"); } }
-                    NavItem { icon: @image-url("icons/vinyl-record.svg"); label: "Álbumes"; compact: root.compact; selected: root.page == "albums"; clicked => { root.navigate("albums"); } }
-                    NavItem { icon: @image-url("icons/microphone-stage.svg"); label: "Artistas"; compact: root.compact; selected: root.page == "artists"; clicked => { root.navigate("artists"); } }
-                    NavItem { icon: @image-url("icons/tag.svg"); label: "Géneros"; compact: root.compact; selected: root.page == "genres"; clicked => { root.navigate("genres"); } }
-                    NavItem { icon: @image-url("icons/folder.svg"); label: "Carpetas"; compact: root.compact; selected: root.page == "folders"; clicked => { root.navigate("folders"); } }
+                    NavItem { icon: @image-url("icons/music-note.svg"); label: "Canciones"; compact: root.compact; selected: root.page == "songs"; clicked => { root.navigate("songs"); } context-menu(x, y) => { root.open-nav-menu("songs", "songs", -1, "Canciones", x, y); } }
+                    NavItem { icon: @image-url("icons/vinyl-record.svg"); label: "Álbumes"; compact: root.compact; selected: root.page == "albums"; clicked => { root.navigate("albums"); } context-menu(x, y) => { root.open-nav-menu("albums", "albums", -1, "Álbumes", x, y); } }
+                    NavItem { icon: @image-url("icons/microphone-stage.svg"); label: "Artistas"; compact: root.compact; selected: root.page == "artists"; clicked => { root.navigate("artists"); } context-menu(x, y) => { root.open-nav-menu("artists", "artists", -1, "Artistas", x, y); } }
+                    NavItem { icon: @image-url("icons/tag.svg"); label: "Géneros"; compact: root.compact; selected: root.page == "genres"; clicked => { root.navigate("genres"); } context-menu(x, y) => { root.open-nav-menu("genres", "genres", -1, "Géneros", x, y); } }
+                    NavItem { icon: @image-url("icons/folder.svg"); label: "Carpetas"; compact: root.compact; selected: root.page == "folders"; clicked => { root.navigate("folders"); } context-menu(x, y) => { root.open-nav-menu("folders", "folders", -1, "Carpetas", x, y); } }
                     // YouTube Music has no tab of its own: Inicio searches it and shows its moods.
                     if !root.compact: NavLabel { text: "Listas"; }
-                    for name[i] in root.playlist-names: NavItem {
-                        icon: i == 0 ? @image-url("icons/heart-fill.svg") : @image-url("icons/playlist.svg");
-                        label: name;
+                    NavItem {
+                        icon: @image-url("icons/heart-fill.svg");
+                        label: root.playlist-names.length > 0 ? root.playlist-names[0] : "Mis favoritos";
                         compact: root.compact;
-                        selected: root.page == "playlist" && root.current-playlist == i;
-                        clicked => { root.open-playlist(i); }
+                        selected: root.page == "playlist" && root.current-playlist == 0;
+                        clicked => { root.open-playlist(0); }
+                        context-menu(x, y) => { root.open-nav-menu("list:0", "list", 0, self.label, x, y); }
                     }
-                    NavItem { icon: @image-url("icons/plus.svg"); label: "Nueva lista"; compact: root.compact; selected: false; clicked => { root.new-playlist(); } }
+                    for list[k] in root.pinned-lists: NavItem {
+                        visible: k < nav.pin-slots;
+                        height: k < nav.pin-slots ? 38px : 0px;
+                        icon: @image-url("icons/playlist.svg");
+                        label: root.playlist-names[list];
+                        compact: root.compact;
+                        selected: root.page == "playlist" && root.current-playlist == list;
+                        clicked => { root.open-playlist(list); }
+                        context-menu(x, y) => { root.open-nav-menu("list:" + list, "list", list, self.label, x, y); }
+                    }
+                    NavItem {
+                        icon: @image-url("icons/squares-four.svg");
+                        label: "Tus listas";
+                        compact: root.compact;
+                        selected: root.page == "playlists";
+                        clicked => { root.navigate("playlists"); }
+                    }
                     Rectangle { }
                     NavItem { icon: @image-url("icons/chart-bar.svg"); label: "Estadísticas"; compact: root.compact; selected: root.page == "stats"; clicked => { root.navigate("stats"); } }
                     NavItem { icon: @image-url("icons/sliders-horizontal.svg"); label: "Efectos"; compact: root.compact; selected: root.effects-open; clicked => { root.effects-open = !root.effects-open; } }
@@ -4784,7 +5008,7 @@ export component AppWindow inherits Window {
                                 alignment: center;
                                 horizontal-stretch: 1;
                                 spacing: 4px;
-                                if root.page != "playlist" || root.current-playlist == 0: Text {
+                                if root.page != "playlist": Text {
                                     text: root.view-title;
                                     color: Theme.text;
                                     font-size: Font.title;
@@ -4792,11 +5016,12 @@ export component AppWindow inherits Window {
                                     letter-spacing: Font.tight;
                                     overflow: elide;
                                 }
-                                if root.page == "playlist" && root.current-playlist != 0: LineEdit {
+                                if root.page == "playlist": EditableTitle {
                                     text: root.view-title;
-                                    font-size: Font.headline;
-                                    accepted(name) => { root.rename-playlist(name); }
-                                    edited(name) => { root.rename-playlist(name); }
+                                    size: Font.title;
+                                    field-size: Font.headline;
+                                    editing <=> root.playlist-renaming;
+                                    committed(name) => { root.rename-playlist(name); }
                                 }
                                 Text { text: root.view-subtitle; color: Theme.muted; font-size: Font.small; overflow: elide; }
                             }
@@ -4806,8 +5031,12 @@ export component AppWindow inherits Window {
                             alignment: start;
                             Button { label: "Reproducir"; icon: @image-url("icons/play.svg"); has-icon: true; primary: true; clicked => { root.play-all(false); } }
                             Button { label: ""; icon: @image-url("icons/shuffle.svg"); has-icon: true; clicked => { root.play-all(true); } }
-                            if root.page == "playlist" && root.desktop: Button { label: ""; icon: @image-url("icons/download-simple.svg"); has-icon: true; clicked => { root.export-playlist(); } }
-                            if root.page == "playlist" && root.current-playlist != 0: Button { label: ""; icon: @image-url("icons/x.svg"); has-icon: true; clicked => { root.delete-playlist(); } }
+                            if root.page == "playlist": Button {
+                                label: "";
+                                icon: @image-url("icons/dots-three.svg");
+                                has-icon: true;
+                                clicked => { root.open-nav-menu("list:" + root.current-playlist, "here", root.current-playlist, root.view-title, self.absolute-position.x, self.absolute-position.y + self.height + 4px); }
+                            }
                             if root.page == "online-artist": Button { label: ""; icon: @image-url("icons/radio.svg"); has-icon: true; clicked => { root.online-action("mix"); } }
                             if root.page == "online-list": Button { label: ""; icon: @image-url("icons/plus.svg"); has-icon: true; clicked => { root.online-action("save"); } }
                             if root.page == "online-list": Button { label: ""; icon: @image-url("icons/download-simple.svg"); has-icon: true; clicked => { root.online-action("download-all"); } }
@@ -4829,12 +5058,12 @@ export component AppWindow inherits Window {
                             alignment: end;
                             spacing: 6px;
                             if root.page != "playlist": Text { text: root.view-title; color: Theme.text; font-size: Font.display; font-weight: 700; letter-spacing: Font.tight; overflow: elide; }
-                            if root.page == "playlist" && root.current-playlist == 0: Text { text: root.view-title; color: Theme.text; font-size: Font.display; font-weight: 700; letter-spacing: Font.tight; overflow: elide; }
-                            if root.page == "playlist" && root.current-playlist != 0: LineEdit {
+                            if root.page == "playlist": EditableTitle {
                                 text: root.view-title;
-                                font-size: Font.title;
-                                accepted(name) => { root.rename-playlist(name); }
-                                edited(name) => { root.rename-playlist(name); }
+                                size: Font.display;
+                                field-size: Font.title;
+                                editing <=> root.playlist-renaming;
+                                committed(name) => { root.rename-playlist(name); }
                             }
                             Text { text: root.view-subtitle; color: Theme.muted; overflow: elide; }
                             HorizontalLayout {
@@ -4843,8 +5072,12 @@ export component AppWindow inherits Window {
                                 padding-top: Space.sm;
                                 Button { label: "Reproducir"; icon: @image-url("icons/play.svg"); has-icon: true; primary: true; clicked => { root.play-all(false); } }
                                 Button { label: root.bar-narrow ? "" : "Aleatorio"; icon: @image-url("icons/shuffle.svg"); has-icon: true; clicked => { root.play-all(true); } }
-                                if root.page == "playlist" && root.desktop: Button { label: root.bar-narrow ? "" : "Exportar M3U8"; icon: @image-url("icons/download-simple.svg"); has-icon: true; clicked => { root.export-playlist(); } }
-                                if root.page == "playlist" && root.current-playlist != 0: Button { label: root.bar-narrow ? "" : "Eliminar lista"; icon: @image-url("icons/x.svg"); has-icon: true; clicked => { root.delete-playlist(); } }
+                                if root.page == "playlist": Button {
+                                    label: "";
+                                    icon: @image-url("icons/dots-three.svg");
+                                    has-icon: true;
+                                    clicked => { root.open-nav-menu("list:" + root.current-playlist, "here", root.current-playlist, root.view-title, self.absolute-position.x, self.absolute-position.y + self.height + 4px); }
+                                }
                                 if root.page == "online-artist": Button { label: root.bar-narrow ? "" : "Mix"; icon: @image-url("icons/radio.svg"); has-icon: true; clicked => { root.online-action("mix"); } }
                                 if root.page == "online-list": Button { label: root.bar-narrow ? "" : "Guardar lista"; icon: @image-url("icons/plus.svg"); has-icon: true; clicked => { root.online-action("save"); } }
                                 if root.page == "online-list": Button { label: root.bar-narrow ? "" : "Descargar todo"; icon: @image-url("icons/download-simple.svg"); has-icon: true; clicked => { root.online-action("download-all"); } }
@@ -4956,6 +5189,14 @@ export component AppWindow inherits Window {
                         rescan => { root.rescan(); }
                         app-version: root.app-version;
                         update-state: root.update-state;
+                        ytm-connected: root.ytm-connected;
+                        ytm-busy: root.ytm-busy;
+                        ytm-status: root.ytm-status;
+                        ytm-connect => { root.ytm-connect(); }
+                        ytm-disconnect => { root.ytm-disconnect(); }
+                        ytm-sync => { root.ytm-sync(); }
+                        ytm-lists: root.ytm-lists;
+                        ytm-list-toggled(id, on) => { root.ytm-list-toggled(id, on); }
                         update-version: root.update-version;
                         update-notes: root.update-notes;
                         update-progress: root.update-progress;
@@ -5828,6 +6069,24 @@ export component AppWindow inherits Window {
 
     // Phone: the "Más" sheet. Always present so it can slide; invisible (and so not clickable)
     // once faded out.
+    nav-sheet := ActionSheet {
+        heading: root.nav-heading;
+        items: [
+            { id: "play", label: root.nav-kind == "songs" ? "Reproducir todo" : "Reproducir", icon: @image-url("icons/menu/play.svg"), shown: root.nav-kind == "songs" || root.nav-kind == "list" },
+            { id: "shuffle", label: "Aleatorio", icon: @image-url("icons/menu/shuffle.svg"), shown: root.nav-kind == "songs" || root.nav-kind == "list" },
+            { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: root.nav-is-list },
+            { id: "random", label: root.nav-kind == "albums" ? "Reproducir un álbum al azar" : root.nav-kind == "artists" ? "Reproducir un artista al azar" : "Reproducir un género al azar", icon: @image-url("icons/menu/shuffle.svg"), shown: root.nav-kind == "albums" || root.nav-kind == "artists" || root.nav-kind == "genres" },
+            { id: "add-folder", label: "Añadir carpeta de música", icon: @image-url("icons/menu/plus.svg"), shown: root.nav-kind == "folders" },
+            { id: "rescan", label: "Volver a escanear tu música", icon: @image-url("icons/menu/arrows-clockwise.svg"), shown: root.nav-kind == "folders" },
+            { id: "rename", label: "Cambiar nombre", icon: @image-url("icons/menu/pencil.svg"), shown: root.nav-is-list && root.nav-index > 0 },
+            { id: "pin", label: root.desktop ? "Anclar a la barra lateral" : "Mostrar en el menú Más", icon: @image-url("icons/menu/push-pin.svg"), shown: root.nav-is-list && root.nav-index > 0 && !root.playlist-pinned[root.nav-index] },
+            { id: "unpin", label: root.desktop ? "Quitar de la barra lateral" : "Quitar del menú Más", icon: @image-url("icons/menu/push-pin-slash.svg"), shown: root.nav-is-list && root.nav-index > 0 && root.playlist-pinned[root.nav-index] },
+            { id: "export", label: "Exportar M3U8", icon: @image-url("icons/menu/export.svg"), shown: root.nav-is-list && root.desktop },
+            { id: "delete", label: root.playlist-linked[root.nav-index] ? "Quitar de Koda" : "Eliminar lista", icon: @image-url("icons/menu/trash.svg"), shown: root.nav-is-list && root.nav-index > 0 },
+        ];
+        pick(id) => { root.nav-action(root.nav-target, id); }
+    }
+
     more := Rectangle {
         x: 0;
         y: 0;
@@ -5876,13 +6135,27 @@ export component AppWindow inherits Window {
                     NavItem { icon: @image-url("icons/radio.svg"); label: "Control remoto"; selected: root.page == "settings" && root.settings-tab == 8; clicked => { root.settings-tab = 8; root.go-tab("settings"); } }
                     NavItem { icon: @image-url("icons/gear-six.svg"); label: "Ajustes"; selected: root.page == "settings" && root.settings-tab != 8; clicked => { if (root.settings-tab == 8) { root.settings-tab = 0; } root.go-tab("settings"); } }
                     NavLabel { text: "Listas"; }
-                    for name[i] in root.playlist-names: NavItem {
-                        icon: i == 0 ? @image-url("icons/heart-fill.svg") : @image-url("icons/playlist.svg");
-                        label: name;
-                        selected: root.page == "playlist" && root.current-playlist == i;
-                        clicked => { root.more-open = false; root.effects-open = false; root.queue-open = false; root.open-playlist(i); }
+                    NavItem {
+                        icon: @image-url("icons/heart-fill.svg");
+                        label: root.playlist-names.length > 0 ? root.playlist-names[0] : "Mis favoritos";
+                        selected: root.page == "playlist" && root.current-playlist == 0;
+                        clicked => { root.more-open = false; root.effects-open = false; root.queue-open = false; root.open-playlist(0); }
                     }
-                    NavItem { icon: @image-url("icons/plus.svg"); label: "Nueva lista"; selected: false; clicked => { root.more-open = false; root.new-playlist(); } }
+                    // The sheet stays short: a few pinned lists, the rest in "Tus listas".
+                    for list[k] in root.pinned-lists: NavItem {
+                        visible: k < 4;
+                        height: k < 4 ? 38px : 0px;
+                        icon: @image-url("icons/playlist.svg");
+                        label: root.playlist-names[list];
+                        selected: root.page == "playlist" && root.current-playlist == list;
+                        clicked => { root.more-open = false; root.effects-open = false; root.queue-open = false; root.open-playlist(list); }
+                    }
+                    NavItem {
+                        icon: @image-url("icons/squares-four.svg");
+                        label: "Tus listas";
+                        selected: root.page == "playlists";
+                        clicked => { root.more-open = false; root.effects-open = false; root.queue-open = false; root.go-tab("playlists"); }
+                    }
                 }
             }
         }

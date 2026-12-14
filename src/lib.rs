@@ -32,10 +32,14 @@ mod stats;
 mod system_media;
 #[cfg(feature = "desktop")]
 mod usb_bridge;
+#[cfg(all(windows, feature = "desktop"))]
+pub mod google_login;
 mod update;
 mod visual;
 mod vlc;
+mod vault;
 mod youtube;
+mod ytm;
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -153,6 +157,12 @@ struct Settings {
     update_auto: bool,
     update_skipped: String,
     update_last_check: u64,
+    /// YouTube Music account: when its lists were last brought in (unix seconds), and the linked
+    /// lists the user deleted from Koda (so a sync doesn't bring them back).
+    ytm_last_sync: u64,
+    ytm_hidden: Vec<String>,
+    /// The account's lists as last read, for choosing which come into Koda.
+    ytm_lists: Vec<YtmListInfo>,
     /// Koda Connect LAN remote control server (off by default).
     connect_enabled: bool,
     /// Developer option: also reach phones plugged in by USB (`adb reverse`, see `usb_bridge`).
@@ -246,6 +256,9 @@ impl Default for Settings {
             update_auto: true,
             update_skipped: String::new(),
             update_last_check: 0,
+            ytm_last_sync: 0,
+            ytm_hidden: Vec::new(),
+            ytm_lists: Vec::new(),
             connect_enabled: false,
             connect_usb: false,
             output_device: String::new(),
@@ -787,6 +800,8 @@ enum View {
     Artist(String),
     Genre(String),
     Playlist(u64),
+    /// "Tus listas": every playlist as a grid, where lists are pinned to the side bar.
+    Playlists,
     Stats,
     /// YouTube Music pages.
     OnlineArtist(String),
@@ -808,6 +823,7 @@ impl View {
             View::Settings => "settings",
             View::Stats => "stats",
             View::Playlist(_) => "playlist",
+            View::Playlists => "playlists",
             View::OnlineArtist(_) => "online-artist",
             View::OnlineList(_) => "online-list",
             View::Mood(..) => "mood",
@@ -1059,6 +1075,13 @@ struct App {
     update_info: Option<update::ReleaseInfo>,
     update_staged: Option<(String, PathBuf)>,
     update_busy: bool,
+    /// YouTube Music account: signing in or syncing right now, and whether a session is stored.
+    ytm_busy: bool,
+    ytm_connected: bool,
+    /// What the last sync couldn't read, shown on the account card.
+    ytm_problem: Option<String>,
+    /// The last read of the account's lists, so turning one on doesn't need another read.
+    ytm_cache: Vec<ytm::RemoteList>,
     update_manual: bool,
     // Koda Connect (remote control & LAN sync)
     connect_store: connect::ConnectStore,
@@ -1288,6 +1311,32 @@ fn band_label(hz: f32) -> String {
         format!("{}k", (hz / 100.0).round() / 10.0)
     } else {
         format!("{}", hz.round())
+    }
+}
+
+/// One of the account's lists, as the account card shows it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct YtmListInfo {
+    id: String,
+    name: String,
+    count: usize,
+    music: bool,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// "hace 5 min", for things that happened `secs` ago.
+fn ago(secs: u64) -> String {
+    match secs {
+        0..=59 => "hace un momento".into(),
+        60..=3599 => format!("hace {} min", secs / 60),
+        3600..=86_399 => format!("hace {} h", secs / 3600),
+        _ => {
+            let days = secs / 86_400;
+            if days == 1 { "ayer".into() } else { format!("hace {days} días") }
+        }
     }
 }
 
@@ -2301,6 +2350,251 @@ impl App {
         }
     }
 
+    // ---- YouTube Music account -------------------------------------------------------------
+
+    fn ytm_push(&self) {
+        let Some(ui) = self.ui() else { return };
+        ui.set_ytm_connected(self.ytm_connected);
+        ui.set_ytm_busy(self.ytm_busy);
+        let linked = self.playlists.iter().filter(|p| p.origin.is_some()).count();
+        let status = if self.ytm_busy {
+            if self.ytm_connected { "Sincronizando tus listas…".to_string() } else { "Esperando a que inicies sesión en Google…".to_string() }
+        } else if !self.ytm_connected {
+            String::new()
+        } else if self.settings.ytm_last_sync == 0 {
+            "Cuenta conectada".to_string()
+        } else {
+            format!("{} de YouTube Music · {}", count(linked, "lista", "listas"), ago(unix_now().saturating_sub(self.settings.ytm_last_sync)))
+        };
+        let rows: Vec<YtmList> = self
+            .settings
+            .ytm_lists
+            .iter()
+            .map(|l| YtmList {
+                id: l.id.clone().into(),
+                name: l.name.clone().into(),
+                detail: if l.music {
+                    count(l.count, "canción", "canciones")
+                } else {
+                    format!("{} · parece de vídeos", count(l.count, "vídeo", "vídeos"))
+                }
+                .into(),
+                on: !self.settings.ytm_hidden.contains(&l.id),
+            })
+            .collect();
+        ui.set_ytm_lists(ModelRc::new(VecModel::from(if self.ytm_connected { rows } else { Vec::new() })));
+        let status = match self.ytm_problem.as_deref().filter(|_| !self.ytm_busy && self.ytm_connected) {
+            Some(problem) => format!("{status}\nNo se pudo leer: {problem}"),
+            None => status,
+        };
+        ui.set_ytm_status(status.into());
+    }
+
+    /// Opens Google's sign-in page (a window on Windows, a page on Android).
+    fn ytm_connect(&mut self) {
+        if self.ytm_busy {
+            return;
+        }
+        self.ytm_busy = true;
+        self.ytm_push();
+        #[cfg(all(windows, feature = "desktop"))]
+        std::thread::spawn(|| {
+            let result = google_login::sign_in();
+            let _ = slint::invoke_from_event_loop(move || with_app(|app| app.ytm_signed_in(result)));
+        });
+        #[cfg(target_os = "android")]
+        android::start_google_sign_in();
+        #[cfg(not(any(all(windows, feature = "desktop"), target_os = "android")))]
+        self.ytm_signed_in(Err("Aquí no se puede iniciar sesión".into()));
+    }
+
+    /// The sign-in finished: `Some(cookie)` signed in, `None` cancelled.
+    fn ytm_signed_in(&mut self, result: Result<Option<String>, String>) {
+        match result {
+            Ok(Some(cookie)) => ytm::connect(cookie, |result| {
+                let _ = slint::invoke_from_event_loop(move || with_app(|app| app.ytm_connected_done(result)));
+            }),
+            Ok(None) => {
+                self.ytm_busy = false;
+                self.ytm_push();
+            }
+            Err(error) => {
+                self.ytm_busy = false;
+                self.ytm_push();
+                self.notify(error);
+            }
+        }
+    }
+
+    fn ytm_connected_done(&mut self, result: Result<(), String>) {
+        self.ytm_busy = false;
+        match result {
+            Ok(()) => {
+                self.ytm_connected = true;
+                self.notify("Cuenta de YouTube Music conectada".into());
+                self.ytm_sync(true);
+            }
+            Err(error) => self.notify(error),
+        }
+        self.ytm_push();
+    }
+
+    fn ytm_disconnect(&mut self) {
+        if self.ytm_busy {
+            return;
+        }
+        ytm::disconnect(|result| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    match result {
+                        Ok(()) => {
+                            app.ytm_connected = false;
+                            app.settings.ytm_last_sync = 0;
+                            app.persist_soon();
+                            app.notify("Cuenta desconectada. Tus listas siguen en Koda".into());
+                        }
+                        Err(error) => app.notify(error),
+                    }
+                    app.ytm_push();
+                })
+            });
+        });
+    }
+
+    /// The user chose whether one of the account's lists comes into Koda.
+    fn ytm_list_toggled(&mut self, id: String, on: bool) {
+        let name = self.settings.ytm_lists.iter().find(|l| l.id == id).map(|l| l.name.clone()).unwrap_or_default();
+        let origin = playlists::Origin::YouTubeMusic { id: id.clone() };
+        if on {
+            self.settings.ytm_hidden.retain(|h| *h != id);
+            if let Some(list) = self.ytm_cache.iter().find(|l| l.id == id).cloned() {
+                let items = list
+                    .tracks
+                    .into_iter()
+                    .map(|t| Item::YouTube { id: t.id, title: t.title, artist: t.artist, album: t.album, duration: t.duration, thumbnail: t.thumbnail })
+                    .collect();
+                playlists::merge_linked(&mut self.playlists, vec![playlists::LinkedList { origin, name: list.name, items }]);
+                self.save_playlists();
+                self.notify(format!("«{name}» ya está en tus listas"));
+            } else {
+                // Not read in this session yet: the next sync brings it.
+                self.persist_soon();
+                self.ytm_push();
+                self.ytm_sync(false);
+                return;
+            }
+        } else {
+            if !self.settings.ytm_hidden.contains(&id) {
+                self.settings.ytm_hidden.push(id.clone());
+            }
+            let removed: Vec<u64> = self.playlists.iter().filter(|p| p.origin.as_ref() == Some(&origin)).map(|p| p.id).collect();
+            self.playlists.retain(|p| p.origin.as_ref() != Some(&origin));
+            self.save_playlists();
+            if matches!(self.view, View::Playlist(v) if removed.contains(&v)) {
+                self.go(View::Songs);
+            }
+            self.notify(format!("«{name}» ya no se trae a Koda (sigue en tu cuenta)"));
+        }
+        self.persist_soon();
+        self.ytm_push();
+    }
+
+    /// Brings the account's lists and liked songs in (`loud`: say so even when nothing changed).
+    fn ytm_sync(&mut self, loud: bool) {
+        if self.ytm_busy || !self.ytm_connected {
+            return;
+        }
+        self.ytm_busy = true;
+        self.ytm_push();
+        ytm::fetch_library(move |result| {
+            let _ = slint::invoke_from_event_loop(move || with_app(|app| app.ytm_synced(result, loud)));
+        });
+    }
+
+    fn ytm_synced(&mut self, result: Result<ytm::Library, String>, loud: bool) {
+        self.ytm_busy = false;
+        let library = match result {
+            Ok(library) => library,
+            Err(error) => {
+                self.ytm_problem = Some(error.trim_start_matches("YouTube Music: ").to_string());
+                self.ytm_push();
+                self.notify("No se pudieron leer tus listas de YouTube Music".into());
+                return;
+            }
+        };
+        self.ytm_problem = (!library.problems.is_empty()).then(|| library.problems.join(" · "));
+        let to_items = |tracks: Vec<youtube::YtTrack>| -> Vec<Item> {
+            tracks
+                .into_iter()
+                .map(|t| Item::YouTube { id: t.id, title: t.title, artist: t.artist, album: t.album, duration: t.duration, thumbnail: t.thumbnail })
+                .collect()
+        };
+        // Lists seen for the first time: music comes in, lists of videos wait for the user.
+        let known: Vec<String> = self.settings.ytm_lists.iter().map(|l| l.id.clone()).collect();
+        for list in library.lists.iter().filter(|l| !l.music && !known.contains(&l.id)) {
+            if !self.settings.ytm_hidden.contains(&list.id) {
+                self.settings.ytm_hidden.push(list.id.clone());
+            }
+        }
+        let mut infos = Vec::new();
+        if let Some(liked) = &library.liked {
+            infos.push(YtmListInfo { id: ytm::LIKED_ID.into(), name: "Me gusta".into(), count: liked.len(), music: true });
+        } else if let Some(old) = self.settings.ytm_lists.iter().find(|l| l.id == ytm::LIKED_ID) {
+            infos.push(old.clone());
+        }
+        infos.extend(library.lists.iter().map(|l| YtmListInfo { id: l.id.clone(), name: l.name.clone(), count: l.tracks.len(), music: l.music }));
+        self.settings.ytm_lists = infos;
+        self.ytm_cache = library.lists.clone();
+        if let Some(liked) = &library.liked {
+            self.ytm_cache.push(ytm::RemoteList {
+                id: ytm::LIKED_ID.into(),
+                name: "Me gusta en YouTube Music".into(),
+                thumbnail: None,
+                tracks: liked.clone(),
+                music: true,
+            });
+        }
+        let mut linked = Vec::new();
+        if let Some(liked) = library.liked.filter(|l| !l.is_empty()) {
+            if !self.settings.ytm_hidden.iter().any(|h| h == ytm::LIKED_ID) {
+                linked.push(playlists::LinkedList {
+                    origin: playlists::Origin::YouTubeMusic { id: ytm::LIKED_ID.into() },
+                    name: "Me gusta en YouTube Music".into(),
+                    items: to_items(liked),
+                });
+            }
+        }
+        for list in library.lists.into_iter().filter(|l| !self.settings.ytm_hidden.contains(&l.id)) {
+            linked.push(playlists::LinkedList {
+                origin: playlists::Origin::YouTubeMusic { id: list.id },
+                name: list.name,
+                items: to_items(list.tracks),
+            });
+        }
+        let changes = playlists::merge_linked(&mut self.playlists, linked);
+        self.settings.ytm_last_sync = unix_now();
+        self.persist_soon();
+        self.save_playlists();
+        if matches!(self.view, View::Playlist(_)) {
+            self.render();
+        }
+        self.ytm_push();
+        let message = match (changes.added, changes.updated) {
+            (0, 0) if loud => Some("Tus listas de YouTube Music ya estaban al día".to_string()),
+            (0, 0) => None,
+            (added, 0) => Some(format!("YouTube Music: {}", count(added, "lista nueva", "listas nuevas"))),
+            (0, updated) => Some(format!("YouTube Music: {}", count(updated, "lista actualizada", "listas actualizadas"))),
+            (added, updated) => Some(format!(
+                "YouTube Music: {} y {}",
+                count(added, "lista nueva", "listas nuevas"),
+                count(updated, "actualizada", "actualizadas")
+            )),
+        };
+        if let Some(message) = message {
+            self.notify(message);
+        }
+    }
+
     // ---- auto-updates ----------------------------------------------------------------------
 
     fn check_updates(&mut self, silent: bool) {
@@ -3125,6 +3419,9 @@ impl App {
 
     fn go(&mut self, view: View) {
         if view != self.view {
+            if let Some(ui) = self.ui() {
+                ui.set_playlist_renaming(false);
+            }
             self.shelf_tab = 0;
             self.remember_scroll();
             self.uncover();
@@ -3214,7 +3511,34 @@ impl App {
                 self.playlists
                     .iter()
                     .find(|p| p.id == *id)
-                    .map(|p| p.items.iter().map(|i| Track::from_item(i, self.settings.prefer_opus, &library)).collect())
+                    .map(|p| {
+                        p.items
+                            .iter()
+                            .map(|item| {
+                                // A YouTube song the user already has plays from their file (and
+                                // shows as saved) instead of being fetched again.
+                                if let Item::YouTube { id, artist, title, duration, .. } = item {
+                                    if let Some(path) = self.local_copy(id, artist, title, *duration) {
+                                        if let Some(song) = library.get(&path) {
+                                            let mut track = Track::from_song(song);
+                                            track.downloaded = true;
+                                            return track;
+                                        }
+                                        let mut track = Track::from_item(item, self.settings.prefer_opus, &library);
+                                        track.source = Source::File(path);
+                                        track.downloaded = true;
+                                        return track;
+                                    }
+                                }
+                                let mut track = Track::from_item(item, self.settings.prefer_opus, &library);
+                                // A file the user saved from YouTube shows as saved (✓) too.
+                                if let Item::Local { path, .. } = item {
+                                    track.downloaded = self.yt_ids.contains_key(path) || self.downloads.values().any(|p| p == path);
+                                }
+                                track
+                            })
+                            .collect()
+                    })
                     .unwrap_or_default()
             }
             _ => Vec::new(),
@@ -3297,8 +3621,42 @@ impl App {
                 title = self.playlists.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
                 let minutes = self.tracks.iter().map(|t| t.duration).sum::<f64>() / 60.0;
                 subtitle = format!("{}  ·  {} min", count(self.tracks.len(), "canción", "canciones"), minutes.round());
+                if self.playlists.iter().any(|p| p.id == id && p.origin.is_some()) {
+                    subtitle.push_str("  ·  De YouTube Music");
+                }
                 empty_title = "Esta lista está vacía".into();
                 empty_hint = "Haz clic derecho en cualquier canción, local o de YouTube, y elige Añadir a lista.".into();
+            }
+            View::Playlists => {
+                title = "Tus listas".into();
+                let needle = self.search.to_lowercase();
+                let prefer_opus = self.settings.prefer_opus;
+                let lists: Vec<(u64, String, usize, bool, bool, Option<Track>)> = {
+                    let library = self.library_map();
+                    self.playlists
+                        .iter()
+                        .filter(|p| needle.is_empty() || p.name.to_lowercase().contains(&needle))
+                        .map(|p| {
+                            let first = p.items.first().map(|i| Track::from_item(i, prefer_opus, &library));
+                            (p.id, p.name.clone(), p.items.len(), p.origin.is_some(), p.is_pinned(), first)
+                        })
+                        .collect()
+                };
+                for (id, name, songs, linked, pinned, first) in lists {
+                    let songs = count(songs, "canción", "canciones");
+                    let subtitle = if linked { format!("{songs} · YouTube Music") } else { songs };
+                    let (art, key) = match &first {
+                        Some(track) => (self.art_for(&track.art_key, &track.art), Some(track.art_key.clone())),
+                        None => (None, None),
+                    };
+                    let kind = if id == playlists::FAVORITES { "favorites" } else if linked { "ytlist" } else { "mylist" };
+                    cards.push((
+                        Card { title: name.into(), subtitle: subtitle.into(), has_cover: art.is_some(), cover: art.unwrap_or_default(), round: false, kind: kind.into(), on: pinned },
+                        key,
+                    ));
+                    self.card_views.push(View::Playlist(id));
+                }
+                status = count(cards.len(), "lista", "listas");
             }
             View::Folders => {
                 title = match &self.dir {
@@ -3432,7 +3790,7 @@ impl App {
         let detail = self.view.is_detail();
         ui.set_page(self.view.page().into());
         ui.set_detail(detail);
-        ui.set_grid_mode(matches!(self.view, View::Albums | View::Artists | View::Genres));
+        ui.set_grid_mode(matches!(self.view, View::Albums | View::Artists | View::Genres | View::Playlists));
         ui.set_view_title(title.into());
         ui.set_view_subtitle(subtitle.into());
         ui.set_status(if self.scanning && !library_empty { format!("{status}  ·  actualizando biblioteca") } else { status }.into());
@@ -3448,10 +3806,16 @@ impl App {
         ui.set_searchable(!detail && !matches!(self.view, View::Folders | View::Settings | View::Stats | View::Mood(..)));
         ui.set_can_back(self.view.has_back());
         ui.set_sortable(self.view.sortable());
-        ui.set_search_hint(if matches!(self.view, View::YouTube | View::Home) { "Canciones, artistas o álbumes" } else { "Buscar en tu biblioteca" }.into());
+        ui.set_search_hint(match self.view {
+            View::YouTube | View::Home => "Canciones, artistas o álbumes",
+            View::Playlists => "Buscar en tus listas",
+            _ => "Buscar en tu biblioteca",
+        }
+        .into());
         ui.set_search_text(self.search.as_str().into());
         ui.set_action_label(match self.view {
             View::Folders => "Abrir carpeta",
+            View::Playlists => "Nueva lista",
             View::YouTube | View::Settings | View::Stats | View::Home | View::Mood(..) => "",
             _ if detail => "",
             _ => "Añadir carpeta",
@@ -3461,6 +3825,14 @@ impl App {
             View::Playlist(id) => self.playlists.iter().position(|p| p.id == id).map_or(-1, |i| i as i32),
             _ => -1,
         });
+        let current = match self.view {
+            View::Playlist(id) => self.playlists.iter().find(|p| p.id == id),
+            _ => None,
+        };
+        ui.set_current_playlist_linked(current.is_some_and(|p| p.origin.is_some()));
+        if current.is_none() {
+            ui.set_playlist_renaming(false);
+        }
         if detail {
             let (key, art) = match header {
                 Some((key, source)) => {
@@ -3489,6 +3861,14 @@ impl App {
 
     fn action(&mut self) {
         match self.view {
+            View::Playlists => {
+                // A new list opens with its name ready to type.
+                let index = self.new_playlist(Vec::new());
+                self.open_playlist(index);
+                if let Some(ui) = self.ui() {
+                    ui.set_playlist_renaming(true);
+                }
+            }
             View::Folders => {
                 #[cfg(feature = "desktop")]
                 if let Some(dir) = rfd::FileDialog::new().set_title("Abrir carpeta de música").pick_folder() {
@@ -3664,11 +4044,22 @@ impl App {
         playlists::save(&self.playlists);
         if let Some(ui) = self.ui() {
             ui.set_playlist_names(strings(self.playlists.iter().map(|p| p.name.clone())));
+            let flags = |f: &dyn Fn(&Playlist) -> bool| ModelRc::new(VecModel::from(self.playlists.iter().map(f).collect::<Vec<bool>>()));
+            ui.set_playlist_pinned(flags(&|p| p.is_pinned()));
+            ui.set_playlist_linked(flags(&|p| p.origin.is_some()));
+            let pinned: Vec<i32> = self
+                .playlists
+                .iter()
+                .enumerate()
+                .filter(|(i, p)| *i > 0 && p.is_pinned())
+                .map(|(i, _)| i as i32)
+                .collect();
+            ui.set_pinned_lists(ModelRc::new(VecModel::from(pinned)));
         }
     }
 
     fn new_playlist(&mut self, items: Vec<Item>) -> usize {
-        let playlist = Playlist { id: playlists::next_id(&self.playlists), name: playlists::next_name(&self.playlists), items };
+        let playlist = Playlist { pinned: None, renamed: false, id: playlists::next_id(&self.playlists), name: playlists::next_name(&self.playlists), items, origin: None };
         self.playlists.push(playlist);
         self.save_playlists();
         self.playlists.len() - 1
@@ -3679,6 +4070,10 @@ impl App {
             return;
         }
         let items: Vec<Item> = tracks.iter().map(Track::to_item).collect();
+        if let Some(name) = usize::try_from(playlist).ok().and_then(|i| self.playlists.get(i)).filter(|p| p.origin.is_some()).map(|p| p.name.clone()) {
+            self.notify(format!("«{name}» se actualiza desde YouTube Music: añade las canciones allí o en otra lista"));
+            return;
+        }
         let index = match usize::try_from(playlist).ok().filter(|&i| i < self.playlists.len()) {
             Some(index) => {
                 let list = &mut self.playlists[index];
@@ -3718,22 +4113,140 @@ impl App {
             return;
         }
         if let Some(list) = self.playlists.iter_mut().find(|p| p.id == id) {
-            list.name = name;
+            if list.name != name {
+                list.name = name;
+                // A list from YouTube Music keeps this name when it syncs.
+                list.renamed = true;
+            }
         }
-        // Not a full render: that would reset the field the user is typing in.
         self.save_playlists();
+        if let Some(ui) = self.ui() {
+            ui.set_view_title(self.playlists.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default().into());
+        }
     }
 
     fn delete_playlist(&mut self) {
         let View::Playlist(id) = self.view else { return };
+        self.delete_playlist_id(id);
+    }
+
+    /// Deletes a list (one from YouTube Music only leaves Koda: it stays in the account).
+    fn delete_playlist_id(&mut self, id: u64) {
         if id == playlists::FAVORITES {
             return;
         }
+        let linked = self.playlists.iter().any(|p| p.id == id && p.origin.is_some());
         let name = self.playlists.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
+        // A linked list deleted here stays deleted: the next sync doesn't bring it back.
+        if let Some(playlists::Origin::YouTubeMusic { id: remote }) = self.playlists.iter().find(|p| p.id == id).and_then(|p| p.origin.clone()) {
+            if !self.settings.ytm_hidden.contains(&remote) {
+                self.settings.ytm_hidden.push(remote);
+                self.persist_soon();
+            }
+        }
         self.playlists.retain(|p| p.id != id);
         self.save_playlists();
-        self.notify(format!("Lista «{name}» eliminada"));
-        self.go(View::Songs);
+        self.notify(if linked {
+            format!("«{name}» quitada de Koda (sigue en tu cuenta de YouTube Music)")
+        } else {
+            format!("Lista «{name}» eliminada")
+        });
+        if self.view == View::Playlist(id) {
+            self.go(View::Playlists);
+        } else if self.view == View::Playlists {
+            self.render();
+        }
+    }
+
+    /// One action on a list, from its ⋯ menu, its card in "Tus listas" or the side bar.
+    fn playlist_command(&mut self, id: u64, action: &str) {
+        let Some(name) = self.playlists.iter().find(|p| p.id == id).map(|p| p.name.clone()) else { return };
+        match action {
+            "play" | "shuffle" | "play-next" | "enqueue" => {
+                let tracks = self.tracks_of(&View::Playlist(id));
+                if tracks.is_empty() {
+                    self.notify(format!("«{name}» está vacía"));
+                    return;
+                }
+                match action {
+                    "play" => self.play_list(tracks, 0, false),
+                    "shuffle" => self.play_list(tracks, 0, true),
+                    "play-next" => self.insert_next(tracks),
+                    _ => self.append(tracks),
+                }
+            }
+            "pin" | "unpin" => {
+                let pin = action == "pin";
+                if let Some(list) = self.playlists.iter_mut().find(|p| p.id == id) {
+                    list.pinned = Some(pin);
+                }
+                self.save_playlists();
+                if self.view == View::Playlists {
+                    self.render();
+                }
+                // The phone has no side bar: pinned lists show in the "Más" menu.
+                let place = if cfg!(target_os = "android") { "el menú Más" } else { "la barra lateral" };
+                self.notify(if pin { format!("«{name}» está en {place}") } else { format!("«{name}» ya no está en {place}") });
+            }
+            "rename" if id != playlists::FAVORITES => {
+                if self.view != View::Playlist(id) {
+                    self.go(View::Playlist(id));
+                }
+                if let Some(ui) = self.ui() {
+                    ui.set_playlist_renaming(true);
+                }
+            }
+            "export" => self.export_playlist_m3u8(id),
+            "delete" => self.delete_playlist_id(id),
+            _ => {}
+        }
+    }
+
+    /// The side bar's right-click menu: a list (`list:<index>`) or a library section.
+    fn nav_action(&mut self, target: &str, action: &str) {
+        if let Some(index) = target.strip_prefix("list:").and_then(|i| i.parse::<usize>().ok()) {
+            if let Some(id) = self.playlists.get(index).map(|p| p.id) {
+                self.playlist_command(id, action);
+            }
+            return;
+        }
+        match (target, action) {
+            ("songs", "play" | "shuffle") => {
+                let tracks: Vec<Track> = self.songs.iter().map(Track::from_song).collect();
+                if tracks.is_empty() {
+                    self.notify("Tu biblioteca está vacía".into());
+                    return;
+                }
+                self.play_list(tracks, 0, action == "shuffle");
+            }
+            ("albums" | "artists" | "genres", "random") => {
+                let view = match target {
+                    "albums" => View::Albums,
+                    "artists" => View::Artists,
+                    _ => View::Genres,
+                };
+                let groups = self.group_list(&view);
+                if groups.is_empty() {
+                    self.notify("Tu biblioteca está vacía".into());
+                    return;
+                }
+                let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+                let group = &groups[nanos as usize % groups.len()];
+                let (key, title) = (group.key.clone(), group.title.clone());
+                let detail = match target {
+                    "albums" => View::Album(key),
+                    "artists" => View::Artist(key),
+                    _ => View::Genre(key),
+                };
+                let tracks = self.tracks_of(&detail);
+                // An album plays in its order; an artist or a genre is better mixed.
+                self.play_list(tracks, 0, target != "albums");
+                self.notify(format!("Sonando: {title}"));
+            }
+            ("folders", "add-folder") => self.add_library_folder(),
+            ("folders", "rescan") => self.rescan(),
+            _ => {}
+        }
     }
 
     // ---- favourites ------------------------------------------------------------------------
@@ -3938,6 +4451,10 @@ impl App {
             "favorite" => self.toggle_favorite(&track),
             "remove" => {
                 if let View::Playlist(id) = self.view {
+                    if self.playlists.iter().any(|p| p.id == id && p.origin.is_some()) {
+                        self.notify("Esta lista se actualiza desde YouTube Music: quita la canción allí".into());
+                        return;
+                    }
                     let item = track.to_item();
                     if let Some(list) = self.playlists.iter_mut().find(|p| p.id == id) {
                         if let Some(pos) = list.items.iter().position(|i| *i == item) {
@@ -6316,13 +6833,16 @@ impl App {
         }
         let prefer_opus = self.settings.prefer_opus;
         let items: Vec<Item> = list.tracks.iter().map(|t| Track::from_yt(t, prefer_opus).to_item()).collect();
-        self.playlists.push(Playlist { id: playlists::next_id(&self.playlists), name: list.name.clone(), items });
+        self.playlists.push(Playlist { pinned: None, renamed: false, id: playlists::next_id(&self.playlists), name: list.name.clone(), items, origin: None });
         self.save_playlists();
         self.notify(format!("«{}» guardada en tus listas", list.name));
     }
 
     fn card_action(&mut self, card: usize, action: &str) {
         let Some(view) = self.card_views.get(card).cloned() else { return };
+        if let View::Playlist(id) = view {
+            return self.playlist_command(id, action);
+        }
         let tracks = self.tracks_of(&view);
         match action {
             "play" => self.play_list(tracks, 0, false),
@@ -7464,9 +7984,12 @@ impl App {
                 None if !remote_pl.name.trim().is_empty() => {
                     let id = playlists::next_id(&self.playlists);
                     self.playlists.push(Playlist {
+                        pinned: None,
+                        renamed: false,
                         id,
                         name: remote_pl.name.trim().to_string(),
                         items: Vec::new(),
+                        origin: remote_pl.origin.clone(),
                     });
                     counts.playlists += 1;
                     self.playlists.len() - 1
@@ -8002,7 +8525,17 @@ impl App {
             });
         }
         self.remote_queue_art_keys = q_keys;
-        self.queue_entries.set_vec(q_entries);
+        // Polled every 800 ms: replacing the model would rebuild every row (and close a row's
+        // open menu), so rows only change where the PC's queue did.
+        if self.queue_entries.row_count() == q_entries.len() {
+            for (row, entry) in q_entries.into_iter().enumerate() {
+                if self.queue_entries.row_data(row).as_ref() != Some(&entry) {
+                    self.queue_entries.set_row_data(row, entry);
+                }
+            }
+        } else {
+            self.queue_entries.set_vec(q_entries);
+        }
 
         let cover_changed = st.cover_url != self.connect_cover_url || st.cover_key != self.connect_cover_key;
         if cover_changed {
@@ -8041,6 +8574,10 @@ impl App {
 
     fn export_current_playlist_m3u8(&mut self) {
         let View::Playlist(id) = self.view else { return };
+        self.export_playlist_m3u8(id);
+    }
+
+    fn export_playlist_m3u8(&mut self, id: u64) {
         let Some(pl) = self.playlists.iter().find(|p| p.id == id).cloned() else { return };
         let m3u8 = playlists::export_m3u8(&pl);
         #[cfg(feature = "desktop")]
@@ -8112,7 +8649,7 @@ impl App {
                     yt => yt,
                 })
                 .collect();
-            self.playlists.push(Playlist { id, name: name.clone(), items: resolved });
+            self.playlists.push(Playlist { pinned: None, renamed: false, id, name: name.clone(), items: resolved, origin: None });
             self.save_playlists();
             let idx = self.playlists.len() - 1;
             self.open_playlist(idx);
@@ -8169,7 +8706,7 @@ impl App {
                                 .collect();
                             let n = items.len();
                             let id = playlists::next_id(&app.playlists);
-                            app.playlists.push(Playlist { id, name: name.clone(), items });
+                            app.playlists.push(Playlist { pinned: None, renamed: false, id, name: name.clone(), items, origin: None });
                             app.save_playlists();
                             if let Some(ui) = app.ui() {
                                 ui.set_import_url_input(SharedString::new());
@@ -8717,6 +9254,10 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             update_info: None,
             update_staged: None,
             update_busy: false,
+            ytm_busy: false,
+            ytm_connected: false,
+            ytm_problem: None,
+            ytm_cache: Vec::new(),
             update_manual: false,
             connect_store: connect::ConnectStore::load(),
             connect_server: None,
@@ -8754,6 +9295,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
         let view = match page.as_str() {
             "home" => View::Home,
             "albums" => View::Albums,
+            "playlists" => View::Playlists,
             "artists" => View::Artists,
             "genres" => View::Genres,
             "youtube" => View::YouTube,
@@ -8869,6 +9411,10 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     }));
     ui.on_clear_cache(|| with_app(App::clear_cache));
     ui.on_check_updates(|| with_app(|app| app.check_updates(false)));
+    ui.on_ytm_connect(|| with_app(App::ytm_connect));
+    ui.on_ytm_disconnect(|| with_app(App::ytm_disconnect));
+    ui.on_ytm_sync(|| with_app(|app| app.ytm_sync(true)));
+    ui.on_ytm_list_toggled(|id, on| with_app(|app| app.ytm_list_toggled(id.to_string(), on)));
     ui.on_download_update(|| with_app(App::download_update));
     ui.on_install_update(|| with_app(App::install_update));
     ui.on_skip_update(|ver| with_app(|app| app.skip_update(ver.to_string())));
@@ -8902,6 +9448,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     }));
     ui.on_rename_playlist(|name| with_app(|app| app.rename_playlist(name.to_string())));
     ui.on_delete_playlist(|| with_app(App::delete_playlist));
+    ui.on_nav_action(|target, action| with_app(|app| app.nav_action(&target, &action)));
     ui.on_row_action(|row, action| with_app(|app| app.row_action(row as usize, &action)));
     ui.on_row_to_playlist(|row, list| with_app(|app| {
         let tracks = app.row_track(row as usize).into_iter().collect();
@@ -9227,6 +9774,19 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
         if app.settings.update_auto && due {
             Timer::single_shot(Duration::from_secs(3), || with_app(|app| app.check_updates(true)));
         }
+        #[cfg(all(windows, feature = "desktop"))]
+        std::thread::spawn(google_login::remove_stale_profiles);
+        // A connected YouTube Music account brings its lists in again twice a day.
+        Timer::single_shot(Duration::from_secs(6), || {
+            with_app(|app| {
+                app.ytm_connected = ytm::connected();
+                app.ytm_push();
+                let now = unix_now();
+                if app.ytm_connected && now.saturating_sub(app.settings.ytm_last_sync) >= 12 * 3600 {
+                    app.ytm_sync(false);
+                }
+            })
+        });
         #[cfg(target_os = "android")]
         {
             android::request_insets_refresh();
@@ -9303,7 +9863,22 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
         app.settings.save();
         app.engine.send(Command::Stop);
     });
+    // Android: the activity is gone and the music with it; so is its notification.
+    #[cfg(target_os = "android")]
+    android::stop_playback_service();
     result
+}
+
+#[cfg(test)]
+mod ago_tests {
+    #[test]
+    fn times_read_naturally() {
+        assert_eq!(super::ago(5), "hace un momento");
+        assert_eq!(super::ago(300), "hace 5 min");
+        assert_eq!(super::ago(7200), "hace 2 h");
+        assert_eq!(super::ago(90_000), "ayer");
+        assert_eq!(super::ago(3 * 86_400), "hace 3 días");
+    }
 }
 
 #[cfg(test)]

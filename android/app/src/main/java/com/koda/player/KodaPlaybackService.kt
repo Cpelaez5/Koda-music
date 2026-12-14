@@ -220,14 +220,19 @@ class KodaPlaybackService : Service() {
 
     /// Koda swiped away from the recent apps while paused: nothing to keep alive, so the service and
     /// its notification go. (While playing, music goes on in the background as before.)
+    /// Koda swiped away from the recent apps. Its interface goes with the task, and the player
+    /// and the remote control live in it, so the music stops: the notification goes too, rather
+    /// than staying with buttons that no longer reach anything.
     override fun onTaskRemoved(rootIntent: Intent?) {
-        if (!currentPlaying && !KodaBridge.isRemoteControlActive()) {
-            stopForegroundCompat(remove = true)
-            // Paused, the notification is no longer the service's own: remove it explicitly.
-            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIF_ID)
-            stopSelf()
-        }
+        clearNotification()
+        stopSelf()
         super.onTaskRemoved(rootIntent)
+    }
+
+    private fun clearNotification() {
+        stopForegroundCompat(remove = true)
+        // Paused, the notification is not the service's own: remove it explicitly too.
+        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIF_ID)
     }
 
     private fun stopForegroundCompat(remove: Boolean) {
@@ -240,6 +245,7 @@ class KodaPlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        clearNotification()
         runCatching { unregisterReceiver(noisyReceiver) }
         abandonAudioFocus()
         artExecutor.shutdownNow()

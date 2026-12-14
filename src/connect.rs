@@ -1706,7 +1706,10 @@ mod tests {
     fn bundle_sanitizer_strips_local_paths_and_unc_shares() {
         let dirty = SyncBundle {
             playlists: vec![Playlist {
+                pinned: None,
+                renamed: false,
                 id: 1,
+                origin: None,
                 name: "Mix\u{0007}".into(),
                 items: vec![
                     Item::Local {

@@ -112,6 +112,18 @@ class MainActivity : NativeActivity() {
                 }
                 return true
             }
+            // The native activity takes every key, so Android would never see these: move the
+            // music volume here, with the system's own volume panel.
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                val audio = getSystemService(AUDIO_SERVICE) as android.media.AudioManager
+                val direction = if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+                    android.media.AudioManager.ADJUST_RAISE
+                } else {
+                    android.media.AudioManager.ADJUST_LOWER
+                }
+                audio.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, direction, android.media.AudioManager.FLAG_SHOW_UI)
+            }
+            return true
         }
         if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
             handleBackPress()

@@ -45,11 +45,36 @@ pub(crate) fn get() -> Result<&'static YouTube, String> {
             .map_err(|e| e.to_string())?;
         let storage = crate::paths::cache().join("rustypipe");
         let _ = std::fs::create_dir_all(&storage);
-        let client = RustyPipe::builder().storage_dir(storage).no_botguard().build().map_err(|e| e.to_string())?;
+        // RustyPipe's cache holds the YouTube Music session once the user connects an account:
+        // sealed by the OS (see `vault`), never as the plain JSON file RustyPipe writes by default.
+        let _ = std::fs::remove_file(storage.join("rustypipe_cache.json"));
+        let sealed = Box::new(VaultStorage(storage.join("rustypipe_cache.vault")));
+        let client = RustyPipe::builder()
+            .storage_dir(storage)
+            .storage(sealed)
+            // RustyPipe's error reports are plain JSON files: once signed in they could hold the
+            // user's library. Koda doesn't send them anywhere, so they are not written at all.
+            .no_reporter()
+            .no_botguard()
+            .build()
+            .map_err(|e| e.to_string())?;
         Ok(YouTube { runtime, client })
     })
     .as_ref()
     .map_err(Clone::clone)
+}
+
+/// RustyPipe's cache, sealed at rest (it carries the account session).
+struct VaultStorage(PathBuf);
+
+impl rustypipe::cache::CacheStorage for VaultStorage {
+    fn write(&self, data: &str) {
+        crate::vault::write_file(&self.0, data.as_bytes());
+    }
+
+    fn read(&self) -> Option<String> {
+        String::from_utf8(crate::vault::read_file(&self.0)?).ok()
+    }
 }
 
 /// Music thumbnails are resizable via the URL: ask for one big enough for the grid.

@@ -65,7 +65,7 @@ pub struct OnlineList {
     pub tracks: Vec<YtTrack>,
 }
 
-fn best(thumbnails: &[Thumbnail]) -> Option<String> {
+pub(crate) fn best(thumbnails: &[Thumbnail]) -> Option<String> {
     thumbnails.iter().max_by_key(|t| t.width).map(|t| youtube::upscale(&t.url))
 }
 
@@ -119,7 +119,7 @@ pub fn followers(count: u64) -> String {
 }
 
 /// Runs a query on the YouTube runtime; a panic inside RustyPipe becomes an error.
-fn run<T: Send + 'static>(
+pub(crate) fn run<T: Send + 'static>(
     work: impl std::future::Future<Output = Result<T, String>> + Send + 'static,
     done: impl FnOnce(Result<T, String>) + Send + 'static,
 ) {

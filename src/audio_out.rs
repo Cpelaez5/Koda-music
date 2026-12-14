@@ -646,7 +646,19 @@ mod platform_out {
         format: AtomicU32,
         rate: AtomicU32,
         disconnected: AtomicBool,
+        /// When the data callback last ran (`now_ms`): a stream Android stopped asking for audio
+        /// without reporting an error (an exclusive DAC stream another app took) is reopened.
+        last_callback_ms: AtomicU64,
     }
+
+    /// Milliseconds on a monotonic clock, cheap enough for the audio callback.
+    fn now_ms() -> u64 {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    }
+
+    /// A running stream gets a callback every few milliseconds; this long without one is stuck.
+    const STALL_MS: u64 = 900;
 
     unsafe extern "C" fn on_aaudio_data(
         _stream: AAudioStream,
@@ -658,6 +670,7 @@ mod platform_out {
             return AAUDIO_CALLBACK_RESULT_CONTINUE;
         }
         let ctx = &mut *(user_data as *mut AndroidCallbackCtx);
+        ctx.last_callback_ms.store(now_ms(), Ordering::Relaxed);
         if ctx.disconnected.load(Ordering::Relaxed)
             || ctx.consumer.shared.stopped.load(Ordering::Relaxed)
         {
@@ -757,29 +770,38 @@ mod platform_out {
         };
 
         let req_rate = desired_rate.clamp(8_000, 192_000) as i32;
-        let stream = (if bit_perfect {
-            try_open(req_rate, AAUDIO_FORMAT_PCM_FLOAT, true)
-        } else {
-            None
-        })
-        .or_else(|| try_open(req_rate, AAUDIO_FORMAT_PCM_FLOAT, false))
-        .or_else(|| try_open(0, AAUDIO_FORMAT_PCM_FLOAT, false))
-        .or_else(|| try_open(0, AAUDIO_FORMAT_PCM_I16, false))
-        .ok_or_else(|| "AAudio no pudo abrir la salida de audio".to_string())?;
-
-        let actual_rate = (a.get_sample_rate)(stream).max(8_000) as u32;
-        let actual_fmt = (a.get_format)(stream);
-        (*ctx_ptr).rate.store(actual_rate, Ordering::Release);
-        (*ctx_ptr).format.store(actual_fmt as u32, Ordering::Release);
-
-        let rc = (a.request_start)(stream);
-        if rc != AAUDIO_OK {
-            (*ctx_ptr).disconnected.store(true, Ordering::Release);
-            (a.close_stream)(stream);
-            return Err(format!("AAudio no pudo iniciar flujo ({rc})"));
+        // Opens and starts one configuration; a stream that opens but won't start (the DAC busy
+        // with another app in exclusive mode) is closed and the next one is tried.
+        let start = |stream: AAudioStream| -> Option<(AAudioStream, u32, i32)> {
+            let actual_rate = (a.get_sample_rate)(stream).max(8_000) as u32;
+            let actual_fmt = (a.get_format)(stream);
+            (*ctx_ptr).rate.store(actual_rate, Ordering::Release);
+            (*ctx_ptr).format.store(actual_fmt as u32, Ordering::Release);
+            (*ctx_ptr).disconnected.store(false, Ordering::Release);
+            (*ctx_ptr).last_callback_ms.store(now_ms(), Ordering::Release);
+            if (a.request_start)(stream) == AAUDIO_OK {
+                Some((stream, actual_rate, actual_fmt))
+            } else {
+                (a.close_stream)(stream);
+                None
+            }
+        };
+        let attempts: [(i32, i32, bool); 4] = [
+            (req_rate, AAUDIO_FORMAT_PCM_FLOAT, true),
+            (req_rate, AAUDIO_FORMAT_PCM_FLOAT, false),
+            (0, AAUDIO_FORMAT_PCM_FLOAT, false),
+            (0, AAUDIO_FORMAT_PCM_I16, false),
+        ];
+        for (rate, fmt, exclusive) in attempts {
+            if exclusive && !bit_perfect {
+                continue;
+            }
+            if let Some(started) = try_open(rate, fmt, exclusive).and_then(|s| start(s)) {
+                return Ok(started);
+            }
         }
-        (*ctx_ptr).disconnected.store(false, Ordering::Release);
-        Ok((stream, actual_rate, actual_fmt))
+        (*ctx_ptr).disconnected.store(true, Ordering::Release);
+        Err("AAudio no pudo abrir la salida de audio".to_string())
     }
 
     pub fn enumerate_output_devices() -> Vec<(String, String)> {
@@ -794,6 +816,7 @@ mod platform_out {
             format: AtomicU32::new(AAUDIO_FORMAT_PCM_FLOAT as u32),
             rate: AtomicU32::new(desired_rate.max(48_000)),
             disconnected: AtomicBool::new(false),
+            last_callback_ms: AtomicU64::new(now_ms()),
         });
         let ctx_ptr: *mut AndroidCallbackCtx = &mut *boxed_ctx;
 
@@ -815,6 +838,12 @@ mod platform_out {
                 let mut current_stream = initial_stream_addr as AAudioStream;
 
                 while !stop_flag.load(Ordering::Acquire) && !shared.stopped.load(Ordering::Acquire) {
+                    // Android stopped asking for audio without an error: treat it as a disconnect.
+                    if !current_stream.is_null()
+                        && now_ms().saturating_sub((*ctx_ptr).last_callback_ms.load(Ordering::Acquire)) > STALL_MS
+                    {
+                        (*ctx_ptr).disconnected.store(true, Ordering::Release);
+                    }
                     if (*ctx_ptr).disconnected.load(Ordering::Acquire) {
                         if !current_stream.is_null() {
                             let _ = (a.request_stop)(current_stream);

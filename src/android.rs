@@ -144,6 +144,27 @@ fn with_bridge<T>(
     }
 }
 
+/// Seals (`seal`) or opens bytes with the Android Keystore key (see `vault`). Base64 across JNI.
+pub fn vault(input: &[u8], seal: bool) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let encoded = b64.encode(input);
+    let out = with_bridge(|env, bridge, _| {
+        let arg = JString::from_str(env, &encoded).map_err(|e| e.to_string())?;
+        let val = env
+            .call_static_method(
+                bridge,
+                if seal { jni_str!("vaultSeal") } else { jni_str!("vaultOpen") },
+                jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
+                &[JValue::Object(arg.as_ref())],
+            )
+            .map_err(|e| e.to_string())?;
+        jstring_from_val(env, val)
+    })
+    .ok()?;
+    (!out.is_empty()).then(|| b64.decode(out).ok()).flatten()
+}
+
 /// Resolves a YouTube audio `(user_agent, stream_url)` pair through Kotlin's `NewPipeExtractor`.
 pub fn resolve_youtube_audio(video_id: &str, prefer_opus: bool) -> Result<(String, String), String> {
     with_bridge(|env, bridge, _| {
@@ -622,6 +643,40 @@ pub extern "system" fn Java_com_koda_player_KodaBridge_nativeOnLibraryPermission
                 }
                 app.rescan();
             });
+        });
+        Ok(())
+    });
+}
+
+/// The interface ended (see `KodaBridge.stopPlaybackService`).
+pub fn stop_playback_service() {
+    let _ = with_bridge(|env, bridge, _| {
+        env.call_static_method(bridge, jni_str!("stopPlaybackService"), jni_sig!("()V"), &[]).map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
+/// Opens Google's sign-in page for YouTube Music; the answer comes back through
+/// `nativeOnGoogleSignIn`.
+pub fn start_google_sign_in() {
+    let _ = with_bridge(|env, bridge, _| {
+        env.call_static_method(bridge, jni_str!("startGoogleSignIn"), jni_sig!("()V"), &[]).map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
+/// The session cookies of a finished sign-in ("" when it was cancelled). They go straight on to
+/// be checked and sealed; they are never logged.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_koda_player_KodaBridge_nativeOnGoogleSignIn<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    cookie: JString<'caller>,
+) {
+    let _ = unowned_env.with_env(|env| -> Result<(), jni::errors::Error> {
+        let cookie = cookie.try_to_string(env).unwrap_or_default();
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(|app| app.ytm_signed_in(Ok(Some(cookie).filter(|c| !c.is_empty()))));
         });
         Ok(())
     });

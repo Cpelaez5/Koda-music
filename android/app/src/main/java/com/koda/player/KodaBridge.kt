@@ -182,6 +182,76 @@ object KodaBridge {
         KodaPlaybackService.update(ctx, title, artist, album, durationMs, positionMs, playing, art)
     }
 
+    /// Koda's interface ended (the activity is gone): stop the playback service and its
+    /// notification, whose buttons would otherwise point at nothing.
+    @JvmStatic
+    fun stopPlaybackService() {
+        val ctx = appContext ?: return
+        runCatching { ctx.stopService(android.content.Intent(ctx, KodaPlaybackService::class.java)) }
+    }
+
+    /// Opens Google's sign-in page for YouTube Music (see `GoogleLoginActivity`).
+    @JvmStatic
+    fun startGoogleSignIn() {
+        val activity = activityRef?.get() ?: run { onGoogleSignIn(""); return }
+        activity.runOnUiThread {
+            activity.startActivity(android.content.Intent(activity, GoogleLoginActivity::class.java))
+        }
+    }
+
+    /// The sign-in's session cookies, or "" when it was cancelled.
+    @JvmStatic
+    fun onGoogleSignIn(cookie: String) {
+        runCatching { nativeOnGoogleSignIn(cookie) }
+    }
+
+    external fun nativeOnGoogleSignIn(cookie: String)
+
+    /// Account sessions at rest (see `vault.rs`): AES-256-GCM with a key generated inside the
+    /// Android Keystore, which never leaves it. In and out as base64; "" when anything fails.
+    @JvmStatic
+    fun vaultSeal(plainB64: String): String = runCatching {
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, vaultKey())
+        val sealed = cipher.iv + cipher.doFinal(android.util.Base64.decode(plainB64, android.util.Base64.NO_WRAP))
+        android.util.Base64.encodeToString(sealed, android.util.Base64.NO_WRAP)
+    }.getOrDefault("")
+
+    @JvmStatic
+    fun vaultOpen(sealedB64: String): String = runCatching {
+        val sealed = android.util.Base64.decode(sealedB64, android.util.Base64.NO_WRAP)
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            javax.crypto.Cipher.DECRYPT_MODE,
+            vaultKey(),
+            javax.crypto.spec.GCMParameterSpec(128, sealed, 0, 12),
+        )
+        val plain = cipher.doFinal(sealed, 12, sealed.size - 12)
+        android.util.Base64.encodeToString(plain, android.util.Base64.NO_WRAP)
+    }.getOrDefault("")
+
+    private fun vaultKey(): javax.crypto.SecretKey {
+        val alias = "koda_vault_v1"
+        val store = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (store.getKey(alias, null) as? javax.crypto.SecretKey)?.let { return it }
+        val generator = javax.crypto.KeyGenerator.getInstance(
+            android.security.keystore.KeyProperties.KEY_ALGORITHM_AES,
+            "AndroidKeyStore",
+        )
+        generator.init(
+            android.security.keystore.KeyGenParameterSpec.Builder(
+                alias,
+                android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or
+                    android.security.keystore.KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build(),
+        )
+        return generator.generateKey()
+    }
+
     /// The fast-scroll handle's band on the right edge (window px): Android's back gesture leaves
     /// it alone, like a native list's fast scroller. `bottom <= top` clears it.
     @JvmStatic
