@@ -1105,6 +1105,8 @@ struct App {
     /// with `GetCover`, its JPEG.
     connect_cover_key: Option<String>,
     connect_cover_jpeg: Option<Vec<u8>>,
+    /// That cover as shown, for the accent colour.
+    connect_cover_image: Option<Image>,
     /// PC side: the last cover served to the phone (key, base64 JPEG), so polls don't re-encode.
     served_cover: Option<(String, String)>,
     remote_effects_edited_at: Option<Instant>,
@@ -1499,6 +1501,7 @@ impl App {
                 ui.set_now_cover(image.clone());
                 ui.set_has_now_cover(true);
             }
+            self.apply_accent();
         }
         for (row, row_key) in self.row_art.iter().enumerate() {
             if row_key.as_deref() == Some(key.as_str()) {
@@ -2751,8 +2754,16 @@ impl App {
         let chosen = parse_hex(&self.settings.accent_color).unwrap_or((0x2d, 0xd4, 0xbf));
         let base = art::readable(if self.settings.windows_accent { platform::windows_accent().unwrap_or(chosen) } else { chosen });
         let cover_colour = || {
-            let track = self.index.and_then(|i| self.queue.get(i))?;
-            let image = self.art.get(&track.art_key)?.as_ref()?;
+            // Remote control: the cover of what plays on the PC, not the phone's own song.
+            let image = if self.connect_remote_active {
+                match &self.connect_cover_url {
+                    Some(url) => self.art.get(&format!("remote:{url}"))?.clone()?,
+                    None => self.connect_cover_image.clone()?,
+                }
+            } else {
+                let track = self.index.and_then(|i| self.queue.get(i))?;
+                self.art.get(&track.art_key)?.clone()?
+            };
             let pixels = image.to_rgba8()?;
             art::vibrant_color(pixels.as_bytes())
         };
@@ -6237,6 +6248,9 @@ impl App {
         if !shown {
             return;
         }
+        if self.connect_remote_active {
+            return self.ensure_remote_lyrics();
+        }
         let Some(track) = self.index.and_then(|i| self.queue.get(i)).cloned() else {
             if let Some(ui) = self.ui() {
                 ui.set_lyrics_lines(ModelRc::default());
@@ -6276,6 +6290,46 @@ impl App {
                 with_app(|app| {
                     if app.lyrics_for.as_deref() != Some(key.as_str()) {
                         return; // the song changed meanwhile
+                    }
+                    app.show_lyrics(found);
+                })
+            });
+        });
+    }
+
+    /// Remote control: the lyrics of what plays on the PC (looked up here, like any song).
+    fn ensure_remote_lyrics(&mut self) {
+        let Some(st) = self.last_remote_state.clone().filter(|st| st.duration > 0.0) else {
+            if let Some(ui) = self.ui() {
+                ui.set_lyrics_lines(ModelRc::default());
+                ui.set_lyrics_status("Reproduce algo en tu PC para ver su letra.".into());
+                ui.set_lyrics_source(SharedString::new());
+                ui.set_lyrics_synced(false);
+            }
+            return;
+        };
+        // The PC sends "Artist  ·  Album" as the artist line.
+        let artist = st.artist.split("  ·  ").next().unwrap_or_default().to_string();
+        let key = format!("remote:{}\u{1f}{}", st.title, artist);
+        if self.lyrics_for.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.lyrics_for = Some(key.clone());
+        self.lyrics = None;
+        self.lyrics_line = None;
+        if let Some(ui) = self.ui() {
+            ui.set_lyrics_lines(ModelRc::default());
+            ui.set_lyrics_current(-1);
+            ui.set_lyrics_synced(false);
+            ui.set_lyrics_source(SharedString::new());
+            ui.set_lyrics_status("Buscando la letra…".into());
+        }
+        let query = lyrics::Query { title: st.title, artist, album: st.album, duration: st.duration, file: None, key: key.clone() };
+        lyrics::fetch(query, move |found| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    if app.lyrics_for.as_deref() != Some(key.as_str()) {
+                        return;
                     }
                     app.show_lyrics(found);
                 })
@@ -8193,7 +8247,9 @@ impl App {
             self.connect_cover_url = None;
             self.connect_cover_key = None;
             self.connect_cover_jpeg = None;
+            self.connect_cover_image = None;
             self.last_remote_state = None;
+            self.lyrics_for = None;
             self.remote_eq_custom = None;
             self.remote_queue_art_keys.clear();
             #[cfg(target_os = "android")]
@@ -8363,11 +8419,14 @@ impl App {
                         return;
                     }
                     app.connect_cover_jpeg = Some(jpeg);
+                    let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(thumb.as_raw(), thumb.width(), thumb.height());
+                    let image = Image::from_rgba8(buf);
+                    app.connect_cover_image = Some(image.clone());
                     if let Some(ui) = app.ui() {
-                        let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(thumb.as_raw(), thumb.width(), thumb.height());
-                        ui.set_now_cover(Image::from_rgba8(buf));
+                        ui.set_now_cover(image);
                         ui.set_has_now_cover(true);
                     }
+                    app.apply_accent();
                     if app.big_picture {
                         app.load_large_art();
                     }
@@ -8411,6 +8470,7 @@ impl App {
         let (Some(pos), Some(ui)) = (self.remote_position_now(), self.ui()) else { return };
         ui.set_position(pos as f32);
         ui.set_position_text(library::format_time(pos).into());
+        self.lyrics_progress(pos);
     }
 
     fn apply_remote_state(&mut self, st: connect::RemoteState) {
@@ -8542,6 +8602,7 @@ impl App {
             self.connect_cover_url = st.cover_url.clone();
             self.connect_cover_key = st.cover_key.clone();
             self.connect_cover_jpeg = None;
+            self.connect_cover_image = None;
             if let Some(key) = st.cover_key.clone().filter(|_| st.cover_url.is_none()) {
                 ui.set_has_now_cover(false);
                 self.fetch_remote_cover(key);
@@ -8563,7 +8624,15 @@ impl App {
                 ui.set_has_now_cover(true);
             }
         }
+        let song_changed = self
+            .last_remote_state
+            .as_ref()
+            .is_none_or(|old| old.title != st.title || old.artist != st.artist);
         self.last_remote_state = Some(st);
+        if song_changed {
+            self.ensure_lyrics();
+            self.apply_accent();
+        }
         if self.big_picture {
             if cover_changed {
                 self.load_large_art();
@@ -9275,6 +9344,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             connect_cover_url: None,
             connect_cover_key: None,
             connect_cover_jpeg: None,
+            connect_cover_image: None,
             served_cover: None,
             remote_effects_edited_at: None,
             remote_volume: 100.0,

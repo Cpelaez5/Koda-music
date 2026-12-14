@@ -45,6 +45,8 @@ macro_rules! debug {
 pub(crate) use debug;
 
 const TICK: Duration = Duration::from_millis(100);
+/// How long a pause keeps the audio output open (a quick pause resumes instantly).
+const RELEASE_OUTPUT_AFTER: Duration = Duration::from_secs(10);
 const FADE_STEP: Duration = Duration::from_millis(20);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -139,6 +141,8 @@ struct Engine {
     playing: bool,
     /// Whether the user wants sound: survives a load in flight, which `playing` cannot.
     want_play: bool,
+    /// When playback was paused, to let go of the audio output after `RELEASE_OUTPUT_AFTER`.
+    paused_at: Option<Instant>,
     volume: f32,
     rate: f32,
     effects: Effects,
@@ -158,6 +162,7 @@ impl Engine {
             generation: [0; 2],
             playing: false,
             want_play: false,
+            paused_at: None,
             volume: 1.0,
             rate: 1.0,
             effects: Effects::default(),
@@ -371,6 +376,7 @@ impl Engine {
     }
 
     fn pause(&mut self) {
+        self.paused_at = Some(Instant::now());
         if let Some(deck) = &self.active {
             deck.player.set_paused(true);
         }
@@ -425,6 +431,15 @@ impl Engine {
     }
 
     fn tick(&mut self) {
+        // Paused a while (or the phone is controlling the PC): let go of the audio output. It costs
+        // battery while it plays silence and, with the DAC in exclusive mode, keeps it from other
+        // apps. Playing again reopens it (`Player::set_paused`).
+        if !self.playing && self.paused_at.is_some_and(|at| at.elapsed() >= RELEASE_OUTPUT_AFTER) {
+            self.paused_at = None;
+            if let Some(deck) = &self.active {
+                deck.player.close_audio_sink();
+            }
+        }
         let Some(deck) = &mut self.active else { return };
         let state = deck.player.state();
         if deck.duration <= 0.0 {
