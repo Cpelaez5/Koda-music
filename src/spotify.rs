@@ -152,6 +152,18 @@ struct Entity {
     name: String,
     #[serde(default, rename = "trackList")]
     track_list: Vec<Track>,
+    /// Who made a song (`artists`) or an album (`subtitle`).
+    #[serde(default)]
+    artists: Vec<Named>,
+    #[serde(default)]
+    subtitle: String,
+    #[serde(default)]
+    duration: u64,
+}
+#[derive(Deserialize)]
+struct Named {
+    #[serde(default)]
+    name: String,
 }
 #[derive(Deserialize)]
 struct Track {
@@ -163,13 +175,36 @@ struct Track {
     duration: u64,
 }
 
-/// The playlist in an embed page's HTML, and the page's anonymous token ("" if it has none).
-fn parse_embed(html: &str) -> Option<(List, String)> {
+fn page_state(html: &str) -> Option<State> {
     const OPEN: &str = r#"<script id="__NEXT_DATA__" type="application/json">"#;
     let start = html.find(OPEN)? + OPEN.len();
     let end = start + html[start..].find("</script>")?;
     let data: NextData = serde_json::from_str(&html[start..end]).ok()?;
-    let state = data.props.page_props.state;
+    Some(data.props.page_props.state)
+}
+
+/// Name, artists and length of a song, album or artist (`kind` is Spotify's own word). Blocking.
+pub fn describe(kind: &str, id: &str) -> Result<Song, String> {
+    let html = ureq::get(format!("https://open.spotify.com/embed/{kind}/{id}"))
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|e| e.to_string())?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    let entity = page_state(&html).ok_or("Spotify no respondió lo esperado")?.data.entity;
+    let artists = if entity.artists.is_empty() { artist_names(&entity.subtitle) } else { entity.artists.into_iter().map(|a| a.name).collect() };
+    Ok(Song { title: entity.name.trim().to_string(), artists, duration: entity.duration as f64 / 1000.0 })
+}
+
+/// "Don Toliver,\u{a0}Tame Impala": the embed separates artists with a no-break space.
+fn artist_names(text: &str) -> Vec<String> {
+    text.split(',').map(|a| a.replace('\u{a0}', " ").trim().to_string()).filter(|a| !a.is_empty()).collect()
+}
+
+/// The playlist in an embed page's HTML, and the page's anonymous token ("" if it has none).
+fn parse_embed(html: &str) -> Option<(List, String)> {
+    let state = page_state(html)?;
     let entity = state.data.entity;
     let songs: Vec<Song> = entity
         .track_list
@@ -177,8 +212,7 @@ fn parse_embed(html: &str) -> Option<(List, String)> {
         .filter(|t| !t.title.trim().is_empty())
         .map(|t| Song {
             title: t.title.trim().to_string(),
-            // "Don Toliver,\u{a0}Tame Impala": the embed separates artists with a no-break space.
-            artists: t.subtitle.split(',').map(|a| a.replace('\u{a0}', " ").trim().to_string()).filter(|a| !a.is_empty()).collect(),
+            artists: artist_names(&t.subtitle),
             duration: t.duration as f64 / 1000.0,
         })
         .collect();

@@ -353,6 +353,38 @@ object KodaBridge {
         }.getOrDefault(false)
     }
 
+    /** Copies a PNG into the gallery (Pictures/Koda). Returns "OK" or what went wrong. */
+    @JvmStatic
+    fun savePicture(stagedPath: String, displayName: String): String {
+        val ctx = appContext ?: return "Contexto Android no disponible"
+        val source = File(stagedPath)
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = ctx.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Koda/")
+                }
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: return "El sistema no permitió crear la imagen"
+                try {
+                    resolver.openOutputStream(uri)!!.use { out -> source.inputStream().use { it.copyTo(out) } }
+                } catch (t: Throwable) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw t
+                }
+            } else {
+                val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Koda")
+                dir.mkdirs()
+                val target = File(dir, displayName)
+                source.copyTo(target, overwrite = true)
+                MediaScannerConnection.scanFile(ctx, arrayOf(target.absolutePath), arrayOf("image/png"), null)
+            }
+            "OK"
+        }.getOrElse { e -> e.message ?: "No se pudo guardar la imagen" }
+    }
+
     @JvmStatic
     fun saveToMusicLibrary(stagedPath: String, displayName: String, mimeType: String): String {
         val ctx = appContext ?: return "ERR:Contexto Android no disponible"
@@ -458,6 +490,23 @@ object KodaBridge {
 
     @JvmStatic
     fun visualizerWaveform(): ByteArray? = KodaVisualizer.waveform()
+
+    /** "OK", "PERMISSION" (and it asks for it) or why the microphone can't be used. */
+    @JvmStatic
+    fun micStart(): String {
+        val ctx = appContext ?: return "Contexto Android no disponible"
+        val result = KodaMic.start(ctx)
+        if (result == "PERMISSION") {
+            activityRef?.get()?.let { activity -> activity.runOnUiThread { activity.requestRecordAudio() } }
+        }
+        return result
+    }
+
+    @JvmStatic
+    fun micRead(): ByteArray? = KodaMic.read()
+
+    @JvmStatic
+    fun micStop() = KodaMic.stop()
 
     fun safeOnVisualizerPermission() {
         ensureNativeLoaded()

@@ -8,6 +8,8 @@
 //! The library is read, not written: the account's playlists and liked songs become Koda
 //! playlists that follow the account ("linked" lists, `playlists::Origin`).
 
+use std::collections::HashMap;
+
 use crate::online;
 use crate::youtube::{self, YtTrack};
 
@@ -76,6 +78,55 @@ pub fn disconnect(done: impl FnOnce(Result<(), String>) + Send + 'static) {
         },
         done,
     );
+}
+
+/// Of songs the account stopped listing, whether each is gone from YouTube (`true`) or still there,
+/// so the user removed it (`false`). Ids that couldn't be checked are left out.
+pub fn check_gone(ids: Vec<String>, done: impl FnOnce(Result<HashMap<String, bool>, String>) + Send + 'static) {
+    online::run(
+        async move {
+            let yt = youtube::get()?;
+            let mut found = HashMap::new();
+            // A few at a time: many at once look like a robot to YouTube.
+            for chunk in ids.chunks(4) {
+                let checks: Vec<_> = chunk
+                    .iter()
+                    .cloned()
+                    .map(|id| {
+                        let query = yt.client.query();
+                        tokio::spawn(async move {
+                            let gone = is_gone(&query.player(&id).await.map(|_| ()));
+                            (id, gone)
+                        })
+                    })
+                    .collect();
+                for check in checks {
+                    if let Ok((id, Some(gone))) = check.await {
+                        found.insert(id, gone);
+                    }
+                }
+            }
+            Ok(found)
+        },
+        done,
+    );
+}
+
+fn is_gone(played: &Result<(), rustypipe::error::Error>) -> Option<bool> {
+    use rustypipe::error::{Error, ExtractionError, UnavailabilityReason as Why};
+    match played {
+        Ok(()) => Some(false),
+        Err(Error::Extraction(ExtractionError::Unavailable { reason, .. })) => match reason {
+            Why::Deleted | Why::Geoblocked | Why::Private | Why::Unplayable => Some(true),
+            Why::AgeRestricted | Why::Paid | Why::Premium | Why::MembersOnly => Some(false),
+            // About this connection, not about the song.
+            _ => None,
+        },
+        Err(Error::Extraction(ExtractionError::NotFound { .. })) => Some(true),
+        // It answered with a player RustyPipe can't read further: the song is there.
+        Err(Error::Extraction(ExtractionError::Deobfuscation(_))) => Some(false),
+        Err(_) => None,
+    }
 }
 
 /// Reads the account's liked songs and its playlists, with their songs.
@@ -331,6 +382,19 @@ mod tests {
         let mut album_song = with_channel(video("DtMF", "Bad Bunny", 4.0));
         album_song.album = "DeBÍ TiRAR MáS FOToS".into();
         assert!(super::looks_like_music(&[album_song.clone(), album_song], true), "songs have albums");
+    }
+
+    /// `KODA_IDS=a,b,c cargo test --lib gone_from -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn gone_from_youtube() {
+        let ids = std::env::var("KODA_IDS").unwrap().split(',').map(str::to_string).collect::<Vec<_>>();
+        let total = ids.len();
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::check_gone(ids, move |r| tx.send(r).unwrap());
+        let found = rx.recv().unwrap().unwrap();
+        println!("{total} asked: {} gone, {} there, {} unknown", found.values().filter(|g| **g).count(), found.values().filter(|g| !**g).count(), total - found.len());
+        println!("{found:?}");
     }
 }
 

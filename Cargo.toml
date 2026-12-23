@@ -1,6 +1,6 @@
 [package]
 name = "zuno-vlc"
-version = "0.3.10"
+version = "0.4.0"
 edition = "2021"
 description = "Reproductor de música nativo y local-first en Rust para Windows y Android"
 license = "GPL-3.0-only"
@@ -28,7 +28,7 @@ dirs = "6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 walkdir = "2"
 rustypipe = { version = "0.11", default-features = false, features = ["rustls-tls-webpki-roots", "userdata"] }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 ureq = "3"
 arboard = { version = "3", default-features = false, optional = true }
 cpal = { version = "0.18", optional = true }
@@ -36,6 +36,8 @@ realfft = { version = "3.5", optional = true }
 souvlaki = { version = "0.9.3", optional = true }
 # OpenGL for the visualizer scenes, in the context Slint already draws with (the version Slint uses).
 glow = "0.18"
+# Draws the picture of «Tu año en Koda» (the same version Slint already brings for its icons).
+resvg = { version = "0.48", default-features = false, features = ["text", "raster-images", "system-fonts"] }
 # Voice assistant: Whisper (whisper.cpp) writes requests down; archives of the downloaded models.
 whisper-rs = { version = "0.16", optional = true }
 zip = { version = "9", default-features = false, features = ["deflate"] }
@@ -45,13 +47,14 @@ base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 # Work area (to place the Dynamic Island) and the tool-window style (keeps it off the taskbar).
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi", "Win32_System_Registry", "Win32_Media", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_Time", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Pipes", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_IO"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_Registry", "Win32_Media", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_Time", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Pipes", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_IO", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 # YouTube Music sign-in window (Google's page in WebView2, in a helper process: see google_login.rs).
 wry = { version = "0.58", optional = true }
 tao = { version = "0.38", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
 jni = { version = "0.22", optional = true }
 ndk = { version = "0.9", optional = true }
 rquickjs-sys = { version = "0.9", features = ["bindgen"], optional = true }

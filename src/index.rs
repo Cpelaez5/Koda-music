@@ -61,6 +61,11 @@ impl Song {
         song
     }
 
+    /// A letter was lost when its tags were written (see `youtube::repair_tags`).
+    pub fn is_damaged(&self) -> bool {
+        [&self.title, &self.artist, &self.album, &self.album_artist, &self.genre].iter().any(|t| t.contains('\u{fffd}'))
+    }
+
     pub fn display_title(&self) -> String {
         if self.title.is_empty() {
             self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()

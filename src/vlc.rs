@@ -480,6 +480,7 @@ impl Vlc {
                 applied: None,
                 callbacks,
                 audio_bridge: Some(bridge),
+                clock: std::cell::RefCell::new(crate::audio_out::HeardClock::new()),
             };
             Ok(player)
         }
@@ -569,6 +570,7 @@ pub struct Player {
     callbacks: Option<Box<CallbackCtx>>,
     /// Pure-Rust Koda DeepSound DSP & native Float32 output sink (`AAudio` / `WASAPI`).
     audio_bridge: Option<Box<crate::audio_out::DeckAudioBridge>>,
+    clock: std::cell::RefCell<crate::audio_out::HeardClock>,
 }
 
 unsafe impl Send for Player {}
@@ -630,12 +632,16 @@ impl Player {
             _ => State::Idle,
         }
     }
-    /// What is being heard now: VLC's clock (which has decoded ahead) minus the audio queued in
-    /// Koda's output and the DSP delay. Lyrics and the progress bar follow this.
+    /// What is being heard now, by the audio that came out (see `HeardClock`). Lyrics and the
+    /// progress bar follow this.
     pub fn time_sec(&self) -> f64 {
         let decoded = unsafe { (self.vlc.api.libvlc_media_player_get_time)(self.mp).max(0) as f64 / 1000.0 };
-        let ahead = self.audio_bridge.as_ref().map_or(0.0, |b| b.shared.buffered_seconds());
-        (decoded - ahead).max(0.0)
+        let Some(bridge) = &self.audio_bridge else { return decoded };
+        let reported = (decoded - bridge.shared.buffered_seconds()).max(0.0);
+        let (heard, flushed) = bridge.shared.heard_seconds();
+        let here = self.clock.borrow_mut().at(heard, flushed, reported);
+        crate::engine::debug!("CLK {reported:.3} {here:.3}");
+        here
     }
     pub fn length_sec(&self) -> f64 {
         unsafe { (self.vlc.api.libvlc_media_player_get_length)(self.mp).max(0) as f64 / 1000.0 }
@@ -643,10 +649,16 @@ impl Player {
     pub fn seek(&self, seconds: f64) {
         if let Some(bridge) = &self.audio_bridge {
             bridge.shared.request_flush();
+            self.clock.borrow_mut().jumped(seconds.max(0.0));
         }
         unsafe { (self.vlc.api.libvlc_media_player_set_time)(self.mp, (seconds.max(0.0) * 1000.0) as i64) }
     }
     pub fn set_rate(&self, rate: f32) {
+        /// Audio VLC holds between its speed filter and Koda's output (measured).
+        const VLC_QUEUE: f64 = 0.07;
+        if let Some(bridge) = &self.audio_bridge {
+            self.clock.borrow_mut().set_rate(rate as f64, bridge.shared.heard_seconds().0, bridge.shared.buffered_seconds() + VLC_QUEUE);
+        }
         #[cfg(target_os = "android")]
         if let Some(core) = &self.vlc.core_api {
             unsafe {
@@ -1016,6 +1028,70 @@ mod tests {
 
     /// Hypothesis check: does a second player's volume leak into the first one?
     /// `cargo test -- --ignored volume_isolation --nocapture`
+    /// Songs with a beep each second (tone 400 + 50 Hz per second, KODA_BEEPS=folder): what is
+    /// heard against what the clock says, from the start and after each jump.
+    #[test]
+    #[ignore = "plays sound"]
+    fn the_clock_matches_what_is_heard() {
+        let mut worst = 0.0f64;
+        let mut files: Vec<_> = std::fs::read_dir(std::env::var("KODA_BEEPS").unwrap()).unwrap().map(|f| f.unwrap().path()).collect();
+        files.sort();
+        for file in files {
+            let vlc = get().unwrap();
+            let player = vlc.player(&MediaSource::File(file.clone()), false).unwrap();
+            player.set_volume(0.0);
+            player.open(false, Duration::from_secs(10)).unwrap();
+            let shared = player.audio_bridge.as_ref().unwrap().shared.clone();
+            for (part, (jump, rate)) in [(None, 1.0), (Some(33.4), 1.0), (Some(12.7), 1.0), (None, 1.5), (Some(40.2), 1.0)].into_iter().enumerate() {
+                crate::audio_out::TAP.lock().unwrap().clear();
+                if rate != 1.0 || part == 4 {
+                    player.set_rate(rate);
+                }
+                if let Some(to) = jump {
+                    player.seek(to);
+                }
+                let mut clock = Vec::new();
+                for _ in 0..50 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let here = player.time_sec();
+                    clock.push((shared.heard_seconds().0, here));
+                }
+                // Beeps heard: when each one started, and which second its tone says it is.
+                let pieces = std::mem::take(&mut *crate::audio_out::TAP.lock().unwrap());
+                let sound: Vec<(f64, f32)> = pieces.iter().flat_map(|(at, r, s)| s.iter().enumerate().map(move |(i, v)| (at + i as f64 / *r as f64, *v))).collect();
+                let hz = pieces.last().map_or(48_000, |p| p.1) as usize;
+                let (mut i, mut gaps) = (0, Vec::new());
+                while i + hz / 10 < sound.len() {
+                    if sound[i].1.abs() < 0.05 {
+                        i += 1;
+                        continue;
+                    }
+                    let beep = &sound[i..i + hz / 20];
+                    let turns = beep.windows(2).filter(|w| (w[0].1 < 0.0) != (w[1].1 < 0.0)).count();
+                    let second = ((turns as f64 * 10.0 - 400.0) / 50.0).round();
+                    let at = sound[i].0;
+                    // What the clock said around then.
+                    if let Some(near) = clock.iter().min_by(|a, b| (a.0 - at).abs().total_cmp(&(b.0 - at).abs())).filter(|n| (n.0 - at).abs() < 0.2) {
+                        gaps.push(((near.1 + (at - near.0) * rate as f64 - second) * 1000.0).round());
+                    }
+                    i += hz / 2;
+                }
+                let kept = gaps.iter().skip(1).fold(0.0f64, |m, g| m.max(g.abs()));
+                // A FLAC without a seek table may land up to half a second off. In an Ogg Opus file VLC
+                // is a steady 73 ms ahead from the first second (the same audio in WebM is not), and
+                // the speed change adds its own.
+                let limit = match file.extension().and_then(|e| e.to_str()) {
+                    Some("flac") => 500.0,
+                    Some("opus") => 150.0,
+                    _ => 100.0,
+                };
+                worst = worst.max(kept / limit);
+                println!("{} part {part}: clock minus heard, ms: {gaps:?}", file.file_name().unwrap().to_string_lossy());
+            }
+        }
+        assert!(worst < 1.0, "worst: {worst} times its limit");
+    }
+
     #[test]
     #[ignore]
     fn volume_isolation() {

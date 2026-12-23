@@ -31,7 +31,7 @@ change there restyles the whole app.
 | `line` | `#2a2a31` | Hairlines, slider tracks, inactive switch |
 | `text` | `#ececef` | Primary text, icons |
 | `muted` | `#9a9aa3` | Secondary text (artist, hints) |
-| `faint` | `#63636b` | Tertiary text (times, labels) |
+| `faint` | `#7d7d87` | Tertiary text (labels, counts); 4.4:1 on `surface` |
 | `danger` | `#f07a6a` | Errors, storage nearly full |
 | `island` | `#050506` | Dynamic Island body |
 | `island-edge` | `#ffffff17` | Island hairline |
@@ -92,7 +92,7 @@ entrances; pressable things scale to 0.9-0.97; nothing starts from scale 0. Cont
 
 | Width | Layout |
 | --- | --- |
-| < 600 (`phone`) | Bottom tab bar (Inicio, Canciones, Artistas, Más), mini player with a seekable progress line, "Más" sheet for the rest, queue and effects as full screens |
+| < 600 (`phone`) | Bottom tab bar (Inicio, Biblioteca, Listas, Más), mini player as a card with a seekable progress line, "Más" sheet for the rest, queue and effects as full screens |
 | 600-900 (`tablet`) | Icon sidebar, full player bar, icon-only action button |
 | ≥ 900 | Labelled sidebar, side panels for queue and effects |
 
@@ -100,12 +100,58 @@ entrances; pressable things scale to 0.9-0.97; nothing starts from scale 0. Cont
 
 - **IconButton / Button / Pill / Switch / KSlider**: one height per kind (36 / 36 / 32 / 22 / 22 desktop · 32 touch),
   pill-shaped, accent only when active or primary.
+- **Field / Picker** (`ui/controls.slint`): text field and option list in pill shape. Never the
+  system's `LineEdit` / `ComboBox`, which are square.
+- **Toast**: what just happened, in a light pill over the page. Nothing moves to make room.
 - **Cover**: rounded square; a disc (with optional spindle hole) when "Carátula giratoria" is on.
 - **Marquee**: one line that pauses, scrolls to the end, pauses, and returns. Never wraps.
 - **TabItem**: icon over a micro label, accent when selected, slight press scale.
 - **Sheet** (phone "Más"): slides up on `morph`, grabber on top, `xl` top corners, scrim behind;
   tapping the scrim closes it.
 - **Dynamic Island**: see below.
+
+## Navigation
+
+Few entries, each with one meaning: **Inicio** (what to play), **Biblioteca** (your music, five
+views as pills: Canciones, Álbumes, Artistas, Géneros, Carpetas; it reopens on the last one),
+**Listas**, and Estadísticas and Ajustes at the bottom. Efectos, Cola and Letra belong to what is
+playing, so they live in the player bar. The room this frees goes to the user's pinned lists.
+
+## Pages
+
+- Page titles use `display`; an album, artist or list uses `hero` and a 196 px cover, over a wash
+  of the cover's own colour (`header-tint`) that fades into `surface` within 420 px.
+- No labels in capitals above a title, no coloured side bars on tiles.
+- Inicio opens with one filled button, «Sorpréndeme», and then the moods: whoever does not want
+  to choose has one tap, whoever does has a row.
+
+## Loading, feedback and space
+
+- **Volume is always one gesture away**: slider when there is room, otherwise `VolumeButton` (popup
+  slider, wheel over it); Ctrl+↑/↓ and M everywhere. All of them share the `Sound` global.
+- **`Skeleton`** draws the shape of what is coming (rows, cards, shelves, lyrics). Never a spinner
+  over an empty page. Covers fade in; ones already in memory just show.
+- **Folding header**: scrolling a list down turns its header into a cover, title, shuffle and play in
+  the top bar. It gives a small window twice the rows.
+- **`CardGrid`** scrolls its strip (Automáticas, Tus artistas) with the grid. Nothing above a list may
+  change height while it scrolls: it fights the wheel and flickers.
+- **Dropping on the queue**: closed, its place at the right edge offers «A continuación» and «Al
+  final»; compact, it takes and reorders songs like the full one.
+- **`HearCard`** (¿Qué está sonando?): rings that open with the sound prove it hears something. The
+  name shows as soon as it is known; the buttons wait for the song.
+
+## Player bar
+
+92 px. The transport sits over its progress in the middle (36 % of the width, 300-600 px); the
+song is on the left and queue, lyrics, effects, Big Picture, mini player and volume on the right,
+which leave in that order of importance when there is no room.
+
+## Tu año en Koda (`ui/recap.slint`)
+
+The one place where Koda performs. Full window, one idea per scene, type up to 112 px, the colour
+of the cover that sounds (`tint`, its most vivid colour lifted to be readable). It moves on by
+itself; a tap goes on, a tap on the left third goes back, holding pauses, and questions wait.
+Contents rise 14 px and fade in with 60-90 ms between them. Text always sits on the dark scrim.
 
 ## Dynamic Island
 

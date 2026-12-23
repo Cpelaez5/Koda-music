@@ -96,9 +96,95 @@ impl PcmRing {
         n
     }
 
-    fn clear_consumer(&self) {
-        let w = self.write.load(Ordering::Acquire);
-        self.read.store(w, Ordering::Release);
+    /// Drops what was queued before `mark` (a `write` cursor) and keeps what came after.
+    fn skip_to(&self, mark: usize) {
+        let r = self.read.load(Ordering::Acquire);
+        if mark.wrapping_sub(r) <= RING_SAMPLES {
+            self.read.store(mark, Ordering::Release);
+        }
+    }
+}
+
+/// Tests listen to what comes out (left channel), with the seconds heard before each piece.
+#[cfg(test)]
+pub static TAP: Mutex<Vec<(f64, u32, Vec<f32>)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn tap(played_ns: u64, rate: u32, samples: &[f32]) {
+    let left = samples.iter().step_by(2).copied().collect();
+    TAP.lock().unwrap().push((played_ns as f64 / 1e9, rate, left));
+}
+
+/// Where the song is, from the audio that really came out of the speaker. VLC refreshes its own
+/// clock only now and then (it lags up to a second, then jumps back into place), which made the
+/// synced lyrics step back and forth; here it only corrects a lasting difference.
+pub struct HeardClock {
+    /// The song's position when nothing had been heard yet.
+    base: f64,
+    rate: f64,
+    /// The speed changed, but until this much was heard the sound is still at the old one.
+    turning: Option<(f64, f64)>,
+    /// Just asked to jump there: counts from the last flush.
+    jump: Option<(f64, u32)>,
+    /// How far VLC's clock was from this one in the last readings.
+    gaps: std::collections::VecDeque<f64>,
+}
+
+impl HeardClock {
+    /// Readings (one every 100 ms) in which VLC's clock is surely fresh at least once.
+    const WINDOW: usize = 30;
+    /// Readings after a jump during which VLC may still flush its own audio.
+    const SETTLING: u32 = 10;
+
+    pub fn new() -> Self {
+        Self { base: 0.0, rate: 1.0, turning: None, jump: None, gaps: std::collections::VecDeque::new() }
+    }
+
+    pub fn jumped(&mut self, to: f64) {
+        self.turning = None;
+        self.jump = Some((to, 0));
+        self.gaps.clear();
+    }
+
+    /// `queued`: seconds of audio already made at the old speed, here and inside VLC.
+    pub fn set_rate(&mut self, rate: f64, heard: f64, queued: f64) {
+        if rate == self.rate {
+            return;
+        }
+        let at = if heard > 0.0 { heard + queued } else { 0.0 };
+        self.turning = (at > 0.0).then_some((at, self.rate));
+        self.base += at * (self.rate - rate);
+        self.rate = rate;
+        self.gaps.clear();
+    }
+
+    /// `heard` and `flushed`: seconds of audio (see `heard_seconds`); `reported`: VLC's position.
+    pub fn at(&mut self, heard: f64, flushed: f64, reported: f64) -> f64 {
+        if let Some((to, readings)) = self.jump {
+            self.base = to - flushed * self.rate;
+            self.jump = (readings < Self::SETTLING).then_some((to, readings + 1));
+            return (self.base + heard * self.rate).max(to);
+        }
+        let mut here = self.base + heard * self.rate;
+        if let Some((at, before)) = self.turning {
+            if heard < at {
+                here += (at - heard) * (self.rate - before);
+            } else {
+                self.turning = None;
+            }
+        }
+        if self.gaps.len() == Self::WINDOW {
+            self.gaps.pop_front();
+        }
+        self.gaps.push_back(reported - here);
+        // VLC only ever lags: the freshest reading of the window is the good one.
+        let gap = self.gaps.iter().copied().fold(f64::MIN, f64::max);
+        if self.gaps.len() == Self::WINDOW && !(-1.6..0.35).contains(&gap) {
+            self.base += gap;
+            self.gaps.clear();
+            return (here + gap).max(0.0);
+        }
+        here.max(0.0)
     }
 }
 
@@ -108,6 +194,10 @@ pub struct SharedAudioState {
     pub stopped: AtomicBool,
     pub setup_ready: AtomicBool,
     pub flush_epoch: AtomicUsize,
+    /// End of the audio the last flush throws away. VLC sends the new position's audio at once,
+    /// often before the speaker gets to the flush: emptying the queue then ate up to half a second
+    /// of it, and the lyrics stayed behind from there on.
+    flush_mark: AtomicUsize,
     pub volume_bits: AtomicU32,
     pub bit_perfect: AtomicBool,
     pub source_rate: AtomicU32,
@@ -116,6 +206,10 @@ pub struct SharedAudioState {
     pub effects_gen: AtomicU64,
     /// Delay added by the DSP chain right now (pitch shifter), in output frames.
     pub dsp_latency_frames: AtomicUsize,
+    /// Song audio handed to the speaker so far, in nanoseconds (silence doesn't count).
+    played_ns: AtomicU64,
+    /// `played_ns` at the last flush: what comes after it is the new position.
+    flushed_at_ns: AtomicU64,
     pub device_name: Mutex<Option<String>>,
     /// Input conversion scratch + SRC resampler owned solely by VLC's single `amem` producer thread.
     producer_scratch: Mutex<ProducerState>,
@@ -138,6 +232,7 @@ impl SharedAudioState {
             stopped: AtomicBool::new(false),
             setup_ready: AtomicBool::new(false),
             flush_epoch: AtomicUsize::new(0),
+            flush_mark: AtomicUsize::new(0),
             volume_bits: AtomicU32::new(volume.clamp(0.0, 2.0).to_bits()),
             bit_perfect: AtomicBool::new(bit_perfect),
             source_rate: AtomicU32::new(48_000),
@@ -145,6 +240,8 @@ impl SharedAudioState {
             effects: Mutex::new(initial_effects),
             effects_gen: AtomicU64::new(1),
             dsp_latency_frames: AtomicUsize::new(0),
+            played_ns: AtomicU64::new(0),
+            flushed_at_ns: AtomicU64::new(0),
             device_name: Mutex::new(device),
             producer_scratch: Mutex::new(ProducerState {
                 resampler: SincResampler::new(),
@@ -241,7 +338,17 @@ impl SharedAudioState {
         (queued + dsp) / rate
     }
 
+    /// Song audio heard so far, and up to the last flush, in seconds.
+    pub fn heard_seconds(&self) -> (f64, f64) {
+        let rate = self.output_rate.load(Ordering::Relaxed).max(8_000) as f64;
+        let dsp = self.dsp_latency_frames.load(Ordering::Relaxed) as f64 / rate;
+        let played = self.played_ns.load(Ordering::Acquire) as f64 / 1e9;
+        (played - dsp, self.flushed_at_ns.load(Ordering::Acquire) as f64 / 1e9)
+    }
+
     pub fn request_flush(&self) {
+        self.flushed_at_ns.store(self.played_ns.load(Ordering::Acquire), Ordering::Release);
+        self.flush_mark.store(self.ring.write.load(Ordering::Acquire), Ordering::Release);
         let next = self.flush_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         if let Ok(mut prod) = self.producer_scratch.try_lock() {
             prod.resampler.reset();
@@ -303,7 +410,7 @@ impl CallbackConsumer {
         let cur_flush = self.shared.flush_epoch.load(Ordering::Acquire);
         if cur_flush != self.seen_flush_epoch {
             self.seen_flush_epoch = cur_flush;
-            self.shared.ring.clear_consumer();
+            self.shared.ring.skip_to(self.shared.flush_mark.load(Ordering::Acquire));
             self.dsp.reset();
         }
 
@@ -335,6 +442,9 @@ impl CallbackConsumer {
             }
             return;
         }
+        #[cfg(test)]
+        tap(self.shared.played_ns.load(Ordering::Acquire), out_rate, &out[..popped]);
+        self.shared.played_ns.fetch_add((popped / 2) as u64 * 1_000_000_000 / out_rate.max(1) as u64, Ordering::AcqRel);
 
         let vol = f32::from_bits(self.shared.volume_bits.load(Ordering::Relaxed));
         let bit_perfect = self.shared.bit_perfect.load(Ordering::Relaxed);
@@ -396,6 +506,12 @@ mod platform_out {
             }
         }
         out
+    }
+
+    /// The device the system plays through right now.
+    pub fn default_output_name() -> Option<String> {
+        let name = cpal::default_host().default_output_device()?.description().ok()?.name().trim().to_string();
+        (!name.is_empty()).then_some(name)
     }
 
     pub fn open_sink(shared: Arc<SharedAudioState>, desired_rate: u32) -> Result<PlatformSink, String> {
@@ -895,6 +1011,8 @@ mod platform_out {
 }
 
 pub use platform_out::enumerate_output_devices;
+#[cfg(feature = "desktop")]
+pub use platform_out::default_output_name;
 
 /// Active audio pipeline bound to one `vlc::Player` deck.
 pub struct DeckAudioBridge {
@@ -992,5 +1110,62 @@ impl DeckAudioBridge {
 impl Drop for DeckAudioBridge {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clock_ignores_vlcs_late_readings() {
+        let mut clock = HeardClock::new();
+        for tick in 0..200 {
+            let heard = tick as f64 * 0.1;
+            // VLC refreshes once a second and says the same in between.
+            let here = clock.at(heard, 0.0, heard.floor());
+            assert!((here - heard).abs() < 1e-9, "{here} at {heard}");
+        }
+    }
+
+    #[test]
+    fn the_clock_follows_jumps_and_speed() {
+        let mut clock = HeardClock::new();
+        clock.at(5.0, 0.0, 5.0);
+        clock.jumped(60.0);
+        assert_eq!(clock.at(5.0, 5.0, 5.0), 60.0);
+        assert!((clock.at(6.0, 5.0, 60.2) - 61.0).abs() < 1e-9);
+        for tick in 0..20 {
+            clock.at(6.0 + tick as f64 * 0.1, 5.0, 61.0);
+        }
+        // Half a second more at the old speed, then double.
+        clock.set_rate(2.0, 8.0, 0.5);
+        assert!((clock.at(8.2, 5.0, 63.0) - 63.2).abs() < 1e-9);
+        assert!((clock.at(9.5, 5.0, 64.0) - 65.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_flush_keeps_the_audio_that_came_after_it() {
+        let shared = SharedAudioState::new(Effects::default(), 1.0, true, None);
+        let mut speaker = CallbackConsumer::new(shared.clone(), 48_000);
+        shared.push_s16_stereo(&[1000; 960]);
+        shared.request_flush();
+        shared.push_s16_stereo(&[8000; 480]);
+        let mut out = vec![0.0; 960];
+        assert_eq!(shared.ring.available_samples(), 1440);
+        speaker.render_stereo_f32(&mut out, 48_000);
+        assert_eq!(shared.played_ns.load(Ordering::Acquire), 5_000_000, "only the new 5 ms");
+        assert_eq!(shared.ring.available_samples(), 0);
+    }
+
+    #[test]
+    fn a_lasting_difference_is_corrected() {
+        let mut clock = HeardClock::new();
+        let mut here = 0.0;
+        for tick in 0..60 {
+            let heard = tick as f64 * 0.1;
+            here = clock.at(heard, 0.0, heard + 3.0);
+        }
+        assert!((here - 8.9).abs() < 1e-6, "{here}");
     }
 }

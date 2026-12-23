@@ -611,6 +611,57 @@ fn write_tags(path: &std::path::Path, id: &str, meta: &SaveMeta, details: &Detai
     tag.save_to_path(path, WriteOptions::default()).map_err(|e| e.to_string())
 }
 
+/// Whether `text` is `damaged` with its lost letters (one U+FFFD each) back in place.
+fn heals(damaged: &str, text: &str) -> bool {
+    damaged.chars().count() == text.chars().count() && damaged.chars().zip(text.chars()).all(|(d, t)| d == '\u{fffd}' || d == t)
+}
+
+/// Koda before 0.3.2 lost accents when tagging what it saved ("DeB\u{fffd} TiRAR"). Asks YouTube
+/// Music for the real names and rewrites those tags. Only touches files Koda saved itself (they
+/// carry their YouTube id) and only the damaged fields. `false`: nothing changed.
+pub fn repair_tags(path: &std::path::Path) -> bool {
+    use lofty::config::WriteOptions;
+    use lofty::file::TaggedFileExt;
+    use lofty::prelude::{Accessor, ItemKey, TagExt};
+
+    let Ok(mut file) = lofty::read_from_path(path) else { return false };
+    let Some(tag) = file.primary_tag_mut() else { return false };
+    let Some(id) = tag.comment().and_then(|c| c.strip_prefix("youtube:").map(|id| id.trim().to_string())) else { return false };
+    let Ok(yt) = get() else { return false };
+    let Ok(details) = yt.runtime.block_on(yt.client.query().music_details(&id)) else { return false };
+    let real = crate::online::track(details.track);
+
+    let lost = |text: Option<&str>| text.filter(|t| t.contains('\u{fffd}')).map(str::to_string);
+    let mut changed = false;
+    if lost(tag.title().as_deref()).is_some_and(|t| heals(&t, &real.title)) {
+        tag.set_title(real.title.clone());
+        changed = true;
+    }
+    if lost(tag.artist().as_deref()).is_some() && !real.artist.is_empty() {
+        tag.set_artist(real.artist.clone());
+        changed = true;
+    }
+    if lost(tag.album().as_deref()).is_some_and(|t| heals(&t, &real.album)) {
+        tag.set_album(real.album.clone());
+        changed = true;
+    }
+    if lost(tag.get_string(ItemKey::AlbumArtist)).is_some() && !real.artist.is_empty() {
+        tag.insert_text(ItemKey::AlbumArtist, real.artist.clone());
+        changed = true;
+    }
+    if !changed {
+        return false;
+    }
+    // Written to a copy that then takes the file's place: a failure never damages the song.
+    let Some(name) = path.file_name() else { return false };
+    let copy = path.with_file_name(format!(".{}.tmp", name.to_string_lossy()));
+    let done = std::fs::copy(path, &copy).is_ok() && tag.save_to_path(&copy, WriteOptions::default()).is_ok() && std::fs::rename(&copy, path).is_ok();
+    if !done {
+        let _ = std::fs::remove_file(&copy);
+    }
+    done
+}
+
 // ---------------------------------------------------------------------------------------------
 // What Koda already saved: YouTube id -> file, so a search can mark (and play) local copies
 // ---------------------------------------------------------------------------------------------
@@ -635,6 +686,9 @@ pub fn save_downloads(map: &std::collections::HashMap<String, PathBuf>) {
 
 /// Starts streaming audio into a growing buffer VLC can read while it fills.
 pub fn open(id: &str, prefer_opus: bool) -> Result<Arc<StreamBuffer>, String> {
+    if let Some(head) = Head::open(id, prefer_opus) {
+        return quick_open(id, prefer_opus, head);
+    }
     #[cfg(target_os = "android")]
     {
         android_open(id, prefer_opus)
@@ -644,6 +698,139 @@ pub fn open(id: &str, prefer_opus: bool) -> Result<Arc<StreamBuffer>, String> {
         Err(error) if is_bot_check(&error) => stream(id, prefer_opus, Some(FALLBACK_CLIENTS)).map_err(|e| explain(&e)),
         other => other.map_err(|e| explain(&e)),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Quick start: the first minute straight from YouTube, the rest behind it
+// ---------------------------------------------------------------------------------------------
+
+/// YouTube gives the first ~1 MB of a song (45-65 s) to a plain request, in under a second; past
+/// that it wants a token only yt-dlp / NewPipe know how to get, and they take 4 to 20 s. So the
+/// music starts with that head while they fetch the rest. Both serve the same file (same format,
+/// same size), and the bytes that overlap are compared before joining them.
+struct Head {
+    agent: ureq::Agent,
+    url: String,
+    user_agent: String,
+    itag: u32,
+    size: u64,
+    first: ureq::BodyReader<'static>,
+}
+
+/// Size of each request of the head.
+const HEAD_CHUNK: u64 = 256 << 10;
+
+/// One `Range` request; only a real partial answer counts.
+fn head_range(agent: &ureq::Agent, url: &str, user_agent: &str, start: u64, end: u64) -> Result<ureq::BodyReader<'static>, String> {
+    let response = agent
+        .get(url)
+        .header("User-Agent", user_agent)
+        .header("Range", &format!("bytes={start}-{end}"))
+        .call()
+        .map_err(|e| e.to_string())?;
+    if response.status().as_u16() != 206 {
+        return Err(format!("HTTP {}", response.status().as_u16()));
+    }
+    Ok(response.into_body().into_reader())
+}
+
+impl Head {
+    /// `None` when YouTube doesn't offer it: the song then opens the slow way.
+    fn open(id: &str, prefer_opus: bool) -> Option<Self> {
+        use rustypipe::client::ClientType;
+        let started = Instant::now();
+        let yt = get().ok()?;
+        let query = yt.client.query();
+        let user_agent = query.user_agent(ClientType::Ios).into_owned();
+        let player = yt
+            .runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), query.player_from_client(id, ClientType::Ios)).await })
+            .ok()?
+            .map_err(|e| crate::engine::debug!("yt quick start unavailable for {id}: {e}"))
+            .ok()?;
+        let itag = if prefer_opus { 251 } else { 140 };
+        let mut streams = player.audio_streams.iter().filter(|s| s.itag == itag);
+        // Several of the same format are dubs: which one is the original is for yt-dlp to say.
+        let (Some(stream), None) = (streams.next(), streams.next()) else { return None };
+        if stream.drm_track_type.is_some() || stream.size == 0 {
+            return None;
+        }
+        let agent: ureq::Agent = ureq::config::Config::builder()
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_global(Some(Duration::from_secs(20)))
+            .build()
+            .into();
+        let first = head_range(&agent, &stream.url, &user_agent, 0, HEAD_CHUNK.min(stream.size) - 1)
+            .map_err(|e| crate::engine::debug!("yt quick start refused for {id}: {e}"))
+            .ok()?;
+        crate::engine::debug!("yt quick start for {id} in {} ms", started.elapsed().as_millis());
+        Some(Self { agent, url: stream.url.clone(), user_agent, itag, size: stream.size, first })
+    }
+}
+
+/// The head, then whatever `rest` opens. `rest` receives the bytes already served and returns a
+/// reader placed right after them.
+struct Spliced<F> {
+    head: Option<Head>,
+    served: Vec<u8>,
+    rest: Option<F>,
+    tail: Option<Box<dyn Read + Send>>,
+    size: u64,
+}
+
+impl<F: FnOnce(&[u8]) -> Result<Box<dyn Read + Send>, String>> Read for Spliced<F> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while let Some(head) = &mut self.head {
+            // A dropped connection leaves off where it was: the next range starts there.
+            if let Ok(n @ 1..) = head.first.read(buf) {
+                self.served.extend_from_slice(&buf[..n]);
+                return Ok(n);
+            }
+            let next = self.served.len() as u64;
+            if next >= self.size {
+                return Ok(0);
+            }
+            match head_range(&head.agent, &head.url, &head.user_agent, next, (next + HEAD_CHUNK).min(self.size) - 1) {
+                Ok(body) => head.first = body,
+                Err(_) => self.head = None,
+            }
+        }
+        if let Some(rest) = self.rest.take() {
+            crate::engine::debug!("yt head ends at {} KB of {} KB", self.served.len() >> 10, self.size >> 10);
+            self.tail = Some(rest(&self.served).map_err(std::io::Error::other)?);
+            self.served = Vec::new();
+        }
+        self.tail.as_mut().map_or(Ok(0), |tail| tail.read(buf))
+    }
+}
+
+/// Reads past the bytes already served, making sure they are the same ones.
+#[cfg(not(target_os = "android"))]
+fn skip_served(source: &mut impl Read, served: &[u8]) -> Result<(), String> {
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut at = 0;
+    while at < served.len() {
+        let want = chunk.len().min(served.len() - at);
+        source.read_exact(&mut chunk[..want]).map_err(|e| e.to_string())?;
+        if chunk[..want] != served[at..at + want] {
+            return Err("the rest is another file".into());
+        }
+        at += want;
+    }
+    Ok(())
+}
+
+fn quick_open(id: &str, prefer_opus: bool, head: Head) -> Result<Arc<StreamBuffer>, String> {
+    let (size, itag) = (head.size, head.itag);
+    let buffer = StreamBuffer::new(size, None, Some(cache_file(id, prefer_opus)));
+    let (writer, owner, id) = (buffer.clone(), buffer.clone(), id.to_string());
+    let rest = move |served: &[u8]| owner.open_rest(&id, itag, prefer_opus, served);
+    let source = Spliced { head: Some(head), served: Vec::new(), rest: Some(rest), tail: None, size };
+    std::thread::Builder::new()
+        .name("zuno-yt-quick".into())
+        .spawn(move || writer.fill_from(source))
+        .map_err(|e| e.to_string())?;
+    Ok(buffer)
 }
 
 /// Size of each HTTP `Range` request while streaming on Android. YouTube serves small ranges at
@@ -834,6 +1021,14 @@ fn stream(id: &str, prefer_opus: bool, clients: Option<&str>) -> Result<Arc<Stre
 // Growing buffer read by VLC
 // ---------------------------------------------------------------------------------------------
 
+/// A song stopped arriving halfway: it will end early.
+static STREAM_CUT: AtomicBool = AtomicBool::new(false);
+
+/// Whether a song was cut short since the last time this was asked.
+pub fn take_stream_cut() -> bool {
+    STREAM_CUT.swap(false, Ordering::Relaxed)
+}
+
 pub struct StreamBuffer {
     size: u64,
     state: Mutex<Body>,
@@ -860,6 +1055,81 @@ impl StreamBuffer {
             child: Mutex::new(child),
             cache_to,
         })
+    }
+
+    /// What follows the head, through yt-dlp.
+    #[cfg(not(target_os = "android"))]
+    fn open_rest(&self, id: &str, itag: u32, prefer_opus: bool, served: &[u8]) -> Result<Box<dyn Read + Send>, String> {
+        let mut last = String::new();
+        for clients in [None, Some(FALLBACK_CLIENTS)] {
+            let mut command = ytdlp_command()?;
+            if let Some(clients) = clients {
+                command.arg("--extractor-args").arg(clients);
+            }
+            let mut child = command
+                .args(["--no-part", "-f", &format!("{itag}/{}", format_selector(prefer_opus)), "-o", "-"])
+                .arg(format!("https://music.youtube.com/watch?v={id}"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("No se pudo iniciar yt-dlp: {e}"))?;
+            let mut stdout = child.stdout.take().ok_or("yt-dlp sin salida")?;
+            // Where `cancel` finds it. It may have run while this one was starting.
+            if let Some(mut old) = self.child.lock().ok().and_then(|mut slot| slot.replace(child)) {
+                let _ = old.kill();
+                let _ = old.wait();
+            }
+            if self.cancelled.load(Ordering::Relaxed) {
+                self.cancel();
+                return Err("cancelled".into());
+            }
+            match skip_served(&mut stdout, served) {
+                Ok(()) => return Ok(Box::new(stdout)),
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
+    }
+
+    /// What follows the head, through NewPipe's links.
+    #[cfg(target_os = "android")]
+    fn open_rest(&self, id: &str, itag: u32, prefer_opus: bool, served: &[u8]) -> Result<Box<dyn Read + Send>, String> {
+        let agent: ureq::Agent = ureq::config::Config::builder()
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_global(Some(Duration::from_secs(90)))
+            .build()
+            .into();
+        // The last bytes served are asked for again, to see that this is the same file.
+        let from = served.len().saturating_sub(4096);
+        let mut last = String::from("the rest is another file");
+        for attempt in 0..3 {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            std::thread::sleep(Duration::from_millis(700 * attempt));
+            let streams = match crate::android::resolve_youtube_audio(id, prefer_opus) {
+                Ok(streams) => streams,
+                Err(error) => {
+                    last = error;
+                    continue;
+                }
+            };
+            for (user_agent, url) in streams.into_iter().filter(|(_, url)| url.contains(&format!("itag={itag}&")) || url.ends_with(&format!("itag={itag}"))) {
+                match open_range(&agent, &url, &user_agent, from as u64, (from as u64 + RANGE_CHUNK).min(self.size) - 1) {
+                    Ok((mut body, Some(total))) if total == self.size => {
+                        let mut again = vec![0u8; served.len() - from];
+                        if body.read_exact(&mut again).is_ok() && again == served[from..] {
+                            let next = served.len() as u64;
+                            return Ok(Box::new(RangeReader { agent, url, user_agent, next, total, current: Some(body) }));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => last = error,
+                }
+            }
+        }
+        Err(last)
     }
 
     fn fill_from(&self, mut source: impl Read) {
@@ -892,6 +1162,9 @@ impl StreamBuffer {
             crate::engine::debug!("yt download finished: {} of {} bytes", body.bytes.len(), self.size);
         }
         self.ready.notify_all();
+        if read_failed && !self.cancelled.load(Ordering::Relaxed) {
+            STREAM_CUT.store(true, Ordering::Relaxed);
+        }
         let finished = !read_failed
             && match self.child.lock().ok().and_then(|mut c| c.take()) {
                 Some(mut child) => child.wait().is_ok_and(|status| status.success()),
@@ -963,6 +1236,25 @@ impl RandomAccess for StreamBuffer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lost_letters_match_the_real_name() {
+        assert!(super::heals("DeB\u{fffd} TiRAR M\u{fffd}S FOToS", "DeBÍ TiRAR MáS FOToS"));
+        assert!(!super::heals("DeB\u{fffd} TiRAR", "DeBÍ TiRAR MáS FOToS"));
+        assert!(!super::heals("Caf\u{fffd}", "Cafe con leche"));
+    }
+
+    /// Repairs a copy of a damaged file: `KODA_FILE=<copy> cargo test --lib repairs_a -- --ignored`.
+    #[test]
+    #[ignore]
+    fn repairs_a_damaged_file() {
+        let path = std::path::PathBuf::from(std::env::var("KODA_FILE").unwrap());
+        println!("before {:?}", crate::index::Song::read(&path));
+        assert!(super::repair_tags(&path));
+        let after = crate::index::Song::read(&path);
+        println!("after {after:?}");
+        assert!(!after.is_damaged());
+    }
+
     /// Can RustyPipe get the audio when yt-dlp is bot-checked?
     /// `KODA_YT_ID=<id> cargo test --lib -- --ignored rustypipe_player --nocapture`
     #[test]
@@ -982,6 +1274,37 @@ mod tests {
             }
             Err(e) => println!("player error: {e}"),
         }
+    }
+
+    /// The quick start joins into the same file yt-dlp gives:
+    /// `KODA_IDS=a,b cargo test --lib quick_start -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn quick_start_gives_the_whole_file() {
+        use crate::vlc::RandomAccess;
+        for id in std::env::var("KODA_IDS").unwrap().split(',') {
+            let started = std::time::Instant::now();
+            let head = super::Head::open(id, true).expect("no head");
+            let buffer = super::quick_open(id, true, head).unwrap();
+            let mut byte = [0u8; 4096];
+            assert!(buffer.read_at(0, &mut byte).unwrap() > 0);
+            let first = started.elapsed();
+            while !buffer.state.lock().unwrap().done {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let bytes = buffer.complete_bytes().unwrap();
+            println!("{id}: first byte {:.1}s, whole {:.1}s, {} of {} bytes", first.as_secs_f32(), started.elapsed().as_secs_f32(), bytes.len(), buffer.size());
+            assert_eq!(bytes.len() as u64, buffer.size());
+        }
+    }
+
+    #[test]
+    fn the_rest_must_be_the_same_file() {
+        let mut source: &[u8] = b"abcdef";
+        assert!(super::skip_served(&mut source, b"abc").is_ok());
+        assert_eq!(source, b"def");
+        assert!(super::skip_served(&mut &b"abXdef"[..], b"abc").is_err());
+        assert!(super::skip_served(&mut &b"ab"[..], b"abc").is_err());
     }
 
     /// Live network check: `cargo test -- --ignored youtube_live --nocapture`.

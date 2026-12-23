@@ -23,13 +23,17 @@ pub enum Action {
 
 pub struct SystemMedia {
     controls: MediaControls,
+    #[cfg(windows)]
+    thumbs: Option<crate::taskbar::Thumbs>,
 }
 
 impl SystemMedia {
     /// Registers Koda with the system. `on_action` is called from a system thread.
-    pub fn new(window: &slint::Window, on_action: impl Fn(Action) + Send + 'static) -> Result<Self, String> {
+    pub fn new(window: &slint::Window, on_action: impl Fn(Action) + Clone + Send + Sync + 'static) -> Result<Self, String> {
         let hwnd = crate::platform::hwnd(window).ok_or("la ventana aún no existe")?;
         let config = PlatformConfig { display_name: "Koda", dbus_name: "koda", hwnd: Some(hwnd) };
+        #[cfg(windows)]
+        let thumbs = crate::taskbar::Thumbs::new(hwnd, on_action.clone());
         let mut controls = MediaControls::new(config).map_err(|e| format!("{e:?}"))?;
         controls
             .attach(move |event| {
@@ -38,7 +42,11 @@ impl SystemMedia {
                 }
             })
             .map_err(|e| format!("{e:?}"))?;
-        Ok(Self { controls })
+        Ok(Self {
+            controls,
+            #[cfg(windows)]
+            thumbs,
+        })
     }
 
     /// The song shown in the flyout. `cover` is a `file://` path or an http(s) URL.
@@ -56,6 +64,10 @@ impl SystemMedia {
     }
 
     pub fn playback(&mut self, playing: bool, position: f64) {
+        #[cfg(windows)]
+        if let Some(thumbs) = &mut self.thumbs {
+            thumbs.show(playing);
+        }
         let progress = Some(MediaPosition(Duration::from_secs_f64(position.max(0.0))));
         let state = if playing { MediaPlayback::Playing { progress } } else { MediaPlayback::Paused { progress } };
         if let Err(error) = self.controls.set_playback(state) {

@@ -1,0 +1,182 @@
+import { ListView } from "std-widgets.slint";
+import { Theme, Space, Radius, Font, Motion } from "design.slint";
+
+// Text field and option picker in Koda's own shape (pills, like every one-line control), instead
+// of the square ones of the system style. Same properties as LineEdit and ComboBox.
+
+export component Field inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder-text;
+    in property <image> icon;
+    in property <bool> has-icon;
+    in property <bool> enabled: true;
+    in property <InputType> input-type: InputType.text;
+    in property <bool> touch;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(string);
+    callback accepted(string);
+    forward-focus: input;
+
+    height: root.touch ? 44px : 36px;
+    min-width: 96px;
+    border-radius: self.height / 2;
+    background: input.has-focus ? Theme.hover : over.has-hover ? Theme.hover : Theme.raised;
+    border-width: 1.5px;
+    border-color: input.has-focus ? Theme.accent : transparent;
+    animate background, border-color { duration: Motion.fast; easing: Motion.ease-out; }
+    opacity: root.enabled ? 1 : 0.5;
+
+    // The whole pill puts the cursor in the field, not only the text.
+    over := TouchArea { mouse-cursor: MouseCursor.text; clicked => { input.focus(); } }
+    if root.has-icon: Image {
+        x: 13px;
+        width: 17px;
+        height: 17px;
+        source: root.icon;
+        colorize: input.has-focus ? Theme.text : Theme.muted;
+    }
+    view := Rectangle {
+        x: root.has-icon ? 40px : 16px;
+        width: parent.width - self.x - (root.text != "" ? 38px : 16px);
+        clip: true;
+        Text {
+            x: 0;
+            width: parent.width;
+            height: parent.height;
+            vertical-alignment: center;
+            text: root.placeholder-text;
+            color: Theme.muted;
+            font-size: Font.body;
+            overflow: elide;
+            visible: root.text == "" && input.preedit-text == "";
+        }
+        input := TextInput {
+            property <length> shift;
+            x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.shift));
+            width: max(parent.width - self.text-cursor-width, self.preferred-width);
+            height: parent.height;
+            enabled: root.enabled;
+            input-type: root.input-type;
+            single-line: true;
+            vertical-alignment: center;
+            color: Theme.text;
+            font-size: Font.body;
+            selection-background-color: Theme.accent.with-alpha(0.45);
+            selection-foreground-color: Theme.text;
+            edited => { root.edited(self.text); }
+            accepted => { root.accepted(self.text); }
+            // Long text scrolls so the cursor is always in view.
+            cursor-position-changed(at) => {
+                if (at.x + self.shift < 0px) { self.shift = -at.x; }
+                else if (at.x + self.shift > parent.width - 2px) { self.shift = parent.width - at.x - 2px; }
+            }
+        }
+    }
+    if root.text != "" && root.enabled: Rectangle {
+        x: parent.width - self.width - 4px;
+        width: 30px;
+        height: 30px;
+        border-radius: 15px;
+        background: wipe.has-hover ? Theme.line : transparent;
+        Image { width: 14px; height: 14px; source: @image-url("icons/x.svg"); colorize: Theme.muted; }
+        wipe := TouchArea { clicked => { input.text = ""; root.edited(""); input.focus(); } }
+    }
+}
+
+export component Picker inherits Rectangle {
+    in property <[string]> model;
+    in-out property <int> current-index;
+    in property <bool> enabled: true;
+    /// Opens upwards (at the bottom of a panel).
+    in property <bool> above;
+    callback selected(string);
+
+    height: 36px;
+    min-width: 96px;
+    preferred-width: 180px;
+    border-radius: self.height / 2;
+    background: touch.pressed ? Theme.line : touch.has-hover ? Theme.hover : Theme.raised;
+    border-width: 1.5px;
+    border-color: keys.has-focus ? Theme.accent : transparent;
+    animate background { duration: Motion.fast; easing: Motion.ease-out; }
+    opacity: root.enabled ? 1 : 0.5;
+
+    function choose(i: int) {
+        if (i >= 0 && i < root.model.length && i != root.current-index) {
+            root.current-index = i;
+            root.selected(root.model[i]);
+        }
+    }
+    keys := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.UpArrow) { root.choose(root.current-index - 1); return accept; }
+            if (e.text == Key.DownArrow) { root.choose(root.current-index + 1); return accept; }
+            if (e.text == Key.Return || e.text == " ") { popup.show(); return accept; }
+            reject
+        }
+    }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 12px;
+        spacing: Space.sm;
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.model[root.current-index];
+            color: Theme.text;
+            font-size: Font.body;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        VerticalLayout {
+            alignment: center;
+            Image {
+                width: 12px;
+                height: 12px;
+                source: @image-url("icons/caret-right.svg");
+                colorize: Theme.muted;
+                transform-rotation: 90deg;
+            }
+        }
+    }
+    touch := TouchArea { enabled: root.enabled; clicked => { popup.show(); } }
+
+    popup := PopupWindow {
+        x: 0;
+        y: root.above ? -self.height - 4px : root.height + 4px;
+        width: max(root.width, 180px);
+        height: min(8, root.model.length) * 38px + 12px;
+        Rectangle {
+            background: Theme.raised;
+            border-radius: Radius.lg;
+            border-width: 1px;
+            border-color: Theme.line;
+            clip: true;
+            ListView {
+                x: 6px;
+                y: 6px;
+                width: parent.width - 12px;
+                height: parent.height - 12px;
+                for option[i] in root.model: Rectangle {
+                    height: 38px;
+                    border-radius: Radius.md;
+                    background: pick.has-hover ? Theme.hover : transparent;
+                    Text {
+                        x: 12px;
+                        width: parent.width - 24px;
+                        height: parent.height;
+                        text: option;
+                        color: i == root.current-index ? Theme.accent : Theme.text;
+                        font-weight: i == root.current-index ? 600 : 400;
+                        font-size: Font.body;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    pick := TouchArea { clicked => { root.choose(i); popup.close(); } }
+                }
+            }
+        }
+    }
+}

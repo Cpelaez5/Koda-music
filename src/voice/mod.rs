@@ -314,6 +314,29 @@ fn open(device: &cpal::Device, loopback: bool, feed: Arc<Feed>) -> Result<cpal::
     Ok(stream)
 }
 
+/// A few seconds of listening for `recognize`: the microphone, or what the PC plays.
+pub struct Ear {
+    _stream: cpal::Stream,
+    feed: Arc<Feed>,
+}
+
+impl Ear {
+    pub fn open(mic: bool, name: &str) -> Result<Self, String> {
+        let device = if mic { microphone(name) } else { cpal::default_host().default_output_device() };
+        let device = device.ok_or(if mic { "No encuentro ningún micrófono." } else { "No encuentro la salida de audio." })?;
+        let feed = Feed::new();
+        let stream = open(&device, !mic, feed.clone())
+            .map_err(|_| if mic { "Windows no me deja usar el micrófono." } else { "No puedo oír lo que suena en este equipo." })?;
+        Ok(Self { _stream: stream, feed })
+    }
+
+    pub fn read(&mut self, into: &mut Vec<f32>) {
+        if let Ok(mut samples) = self.feed.samples.lock() {
+            into.extend(samples.drain(..));
+        }
+    }
+}
+
 /// The microphones Windows offers (for Ajustes).
 pub fn microphones() -> Vec<String> {
     cpal::default_host().input_devices().map(|list| list.filter_map(|d| d.description().ok().map(|d| d.name().to_string())).collect()).unwrap_or_default()

@@ -373,7 +373,17 @@ pub fn utc_offset() -> i64 {
     -(bias as i64) * 60
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
+pub fn utc_offset() -> i64 {
+    // SAFETY: `localtime_r` only writes to the struct it is given.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut local: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut local).is_null() { 0 } else { local.tm_gmtoff as i64 }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
 pub fn utc_offset() -> i64 {
     0
 }
@@ -519,6 +529,25 @@ pub fn dark_menus() {
         }
     }
 }
+
+/// Paints the window's title bar in Koda's background, so the window reads as one piece
+/// (Windows 11; older systems keep a plain dark bar or ignore it).
+#[cfg(windows)]
+pub fn blend_title_bar(window: &slint::Window, (r, g, b): (u8, u8, u8)) {
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    let Some(hwnd) = hwnd(window) else { return };
+    let color = u32::from_le_bytes([r, g, b, 0]);
+    let dark = 1i32;
+    unsafe {
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, (&dark as *const i32).cast(), 4);
+        for what in [DWMWA_CAPTION_COLOR, DWMWA_BORDER_COLOR] {
+            DwmSetWindowAttribute(hwnd, what as u32, (&color as *const u32).cast(), 4);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn blend_title_bar(_window: &slint::Window, _color: (u8, u8, u8)) {}
 
 #[cfg(not(windows))]
 pub fn dark_menus() {}
@@ -811,4 +840,26 @@ pub fn register_file_types() {}
 /// Settings › Default apps, on Koda's page (Windows 11), where the user makes it the default.
 pub fn open_default_apps() {
     let _ = std::process::Command::new("explorer").arg("ms-settings:defaultapps?registeredAppUser=Koda").spawn();
+}
+
+/// Little memory or very few cores: Koda starts in "Modo rendimiento".
+pub fn modest_device() -> bool {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    cores <= 2 || memory_kb().is_some_and(|kb| kb < 4_300_000)
+}
+
+#[cfg(windows)]
+fn memory_kb() -> Option<u64> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetPhysicallyInstalledSystemMemory(kilobytes: *mut u64) -> i32;
+    }
+    let mut kb = 0;
+    (unsafe { GetPhysicallyInstalledSystemMemory(&mut kb) } != 0).then_some(kb)
+}
+
+#[cfg(not(windows))]
+fn memory_kb() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    info.lines().find_map(|line| line.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse().ok())
 }

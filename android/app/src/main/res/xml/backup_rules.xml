@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Android 11 and older (fullBackupContent). The WebView's data (the Google sign-in page) never
      goes into a backup; the sealed YouTube Music session lives in the cache, which is never
-     backed up either, and its Keystore key can't be restored on another device anyway. -->
+     backed up either, and its Keystore key can't be restored on another device anyway.
+     connect.json holds the keys of the paired devices. -->
 <full-backup-content>
     <exclude domain="root" path="app_webview/" />
+    <exclude domain="file" path="connect.json" />
+    <exclude domain="file" path="connect.json.tmp" />
 </full-backup-content>

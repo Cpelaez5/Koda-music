@@ -23,9 +23,39 @@ pub struct Lyrics {
     pub synced: bool,
     /// Where they came from, for the panel ("LRCLIB", "Archivo .lrc", "Etiquetas del archivo").
     pub source: String,
+    /// When each word of each line is sung (as many as `lines`), or empty when nobody timed them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<Vec<Word>>,
+    /// Word timing was asked for: lyrics cached before Koda knew about it are looked up again.
+    #[serde(default)]
+    pub asked_words: bool,
+}
+
+/// A sung word: when it starts and ends, and how much of its line (0-1) is sung by its end.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Word {
+    pub start: f64,
+    pub end: f64,
+    pub upto: f32,
 }
 
 impl Lyrics {
+    /// How much of a line (0-1) has been sung at `time`; `None` without word timing.
+    pub fn sung(&self, line: usize, time: f64) -> Option<f32> {
+        let words = self.words.get(line).filter(|w| !w.is_empty())?;
+        let mut done = 0.0;
+        for word in words {
+            if time < word.start {
+                break;
+            }
+            if time < word.end {
+                return Some(done + (word.upto - done) * ((time - word.start) / (word.end - word.start)) as f32);
+            }
+            done = word.upto;
+        }
+        Some(done)
+    }
+
     /// The line sounding at `time` (synced lyrics only).
     pub fn line_at(&self, time: f64) -> Option<usize> {
         if !self.synced || self.lines.is_empty() {
@@ -85,14 +115,102 @@ pub fn parse(text: &str) -> Lyrics {
         while plain.last().is_some_and(|l| l.is_empty()) {
             plain.pop();
         }
-        return Lyrics { lines: plain.into_iter().map(|l| (0.0, l)).collect(), synced: false, source: String::new() };
+        return Lyrics { lines: plain.into_iter().map(|l| (0.0, l)).collect(), ..Default::default() };
     }
     // A positive offset means the lyrics come earlier.
     for line in &mut lines {
         line.0 = (line.0 - offset).max(0.0);
     }
     lines.sort_by(|a, b| a.0.total_cmp(&b.0));
-    Lyrics { lines, synced: true, source: String::new() }
+    Lyrics { lines, synced: true, ..Default::default() }
+}
+
+/// LRCLIB's `lyricsfile` (YAML) when it times every word. Only its small, regular shape is read:
+/// `lines:` of `text`, `start_ms`, `end_ms` and `words:`, themselves `text` and `start_ms`.
+pub fn parse_words(file: &str) -> Option<Lyrics> {
+    /// (text, start, end) in milliseconds, and its words.
+    #[derive(Default)]
+    struct Line {
+        text: String,
+        start: f64,
+        end: f64,
+        words: Vec<(String, f64)>,
+    }
+    let mut lines: Vec<Line> = Vec::new();
+    let mut inside = false;
+    // Where a long text continues on the next row of the file.
+    let mut open = false;
+    for raw in file.lines() {
+        let trimmed = raw.trim();
+        if !raw.starts_with([' ', '-']) && !trimmed.is_empty() {
+            inside = trimmed == "lines:";
+            continue;
+        }
+        if !inside || trimmed.is_empty() {
+            continue;
+        }
+        let word = raw.starts_with(' ');
+        if let Some(text) = trimmed.strip_prefix("- text:") {
+            let text = scalar(text.trim());
+            if word {
+                lines.last_mut()?.words.push((text, 0.0));
+            } else {
+                lines.push(Line { text, ..Default::default() });
+            }
+            open = true;
+            continue;
+        }
+        let line = lines.last_mut()?;
+        let number = |key: &str| trimmed.strip_prefix(key).and_then(|v| v.trim().parse::<f64>().ok());
+        if let Some(ms) = number("start_ms:") {
+            match line.words.last_mut() {
+                Some(last) => last.1 = ms,
+                None => line.start = ms,
+            }
+        } else if let Some(ms) = number("end_ms:") {
+            // Of the line, unless a word already came (words only need their start).
+            if line.words.is_empty() {
+                line.end = ms;
+            }
+        } else if open && !trimmed.ends_with(':') {
+            // A folded text: the words carry it whole anyway.
+            line.text = format!("{} {}", line.text, scalar(trimmed));
+            continue;
+        }
+        open = false;
+    }
+    lines.retain(|l| l.start > 0.0 || !l.text.is_empty());
+    if !lines.iter().any(|l| l.words.len() > 1) {
+        return None;
+    }
+    let mut lyrics = Lyrics { synced: true, ..Default::default() };
+    for line in lines {
+        let text = if line.words.is_empty() { line.text } else { line.words.iter().map(|w| w.0.as_str()).collect::<String>().trim_end().to_string() };
+        let total = text.chars().count().max(1) as f32;
+        let mut sung = 0;
+        let mut words = Vec::with_capacity(line.words.len());
+        for (i, (word, start)) in line.words.iter().enumerate() {
+            sung += word.chars().count();
+            let next = line.words.get(i + 1).map_or(line.end, |w| w.1);
+            let start = start / 1000.0;
+            words.push(Word { start, end: (next / 1000.0).max(start + 0.05), upto: (sung as f32 / total).min(1.0) });
+        }
+        lyrics.lines.push((line.start / 1000.0, text));
+        lyrics.words.push(words);
+    }
+    Some(lyrics)
+}
+
+/// A YAML text: plain, 'single' or "double" quoted.
+fn scalar(text: &str) -> String {
+    if let Some(inner) = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
+        return inner.replace("''", "'");
+    }
+    if text.starts_with('"') && text.ends_with('"') && text.len() > 1 {
+        // The same escapes as JSON, as LRCLIB writes them.
+        return serde_json::from_str(text).unwrap_or_else(|_| text.trim_matches('"').to_string());
+    }
+    text.to_string()
 }
 
 /// "mm:ss", "mm:ss.xx" or "mm:ss:xx" to seconds.
@@ -159,16 +277,20 @@ fn now_secs() -> u64 {
 /// The disk cache, then LRCLIB. Only real answers are cached (see the module notes).
 fn online(query: &Query) -> Option<Lyrics> {
     let cache = cache_file(&query.key);
+    let mut old = None;
     // Older Koda versions stored `null` for any miss, network failures included: those are
     // simply looked up again.
     match std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice::<Cached>(&b).ok()) {
-        Some(Cached::Found(lyrics)) => return Some(lyrics),
+        Some(Cached::Found(lyrics)) if lyrics.asked_words || !lyrics.synced => return Some(lyrics),
+        // From before word timing: asked again once, and kept if there is no answer.
+        Some(Cached::Found(lyrics)) => old = Some(lyrics),
         Some(Cached::Missing { missing_since }) if now_secs().saturating_sub(missing_since) < MISS_DAYS * 86_400 => return None,
         _ => {}
     }
     let Ok(found) = lrclib(query) else {
-        return None; // offline or no answer: try again next time
+        return old; // offline or no answer: try again next time
     };
+    let found = found.or(old).map(|lyrics| Lyrics { asked_words: true, ..lyrics });
     let entry = match &found {
         Some(lyrics) => Cached::Found(lyrics.clone()),
         None => Cached::Missing { missing_since: now_secs() },
@@ -208,6 +330,10 @@ struct Record {
     synced: Option<String>,
     #[serde(rename = "plainLyrics", default)]
     plain: Option<String>,
+    #[serde(rename = "hasWordSync", default)]
+    timed_words: bool,
+    #[serde(rename = "lyricsfile", default)]
+    file: Option<String>,
 }
 
 const AGENT: &str = "Koda (reproductor de musica de escritorio)";
@@ -239,6 +365,10 @@ fn lrclib(query: &Query) -> Result<Option<Lyrics>, Unreachable> {
         }
     };
     let to_lyrics = |record: Record| -> Option<Lyrics> {
+        if let Some(mut lyrics) = record.file.filter(|_| record.timed_words).as_deref().and_then(parse_words) {
+            lyrics.source = "LRCLIB".into();
+            return Some(lyrics);
+        }
         let (text, synced) = match (record.synced.filter(|s| !s.trim().is_empty()), record.plain.filter(|s| !s.trim().is_empty())) {
             (Some(s), _) => (s, true),
             (None, Some(p)) => (p, false),
@@ -260,7 +390,8 @@ fn lrclib(query: &Query) -> Result<Option<Lyrics>, Unreachable> {
         ];
         let exact = get("https://lrclib.net/api/get", &params)?;
         match exact.and_then(|b| serde_json::from_str::<Record>(&b).ok()).and_then(to_lyrics) {
-            Some(found) if found.synced => return Ok(Some(found)),
+            Some(found) if !found.words.is_empty() => return Ok(Some(found)),
+            // Another entry of the same song may time the words.
             found => plain = found,
         }
     }
@@ -278,11 +409,12 @@ fn lrclib(query: &Query) -> Result<Option<Lyrics>, Unreachable> {
     records.retain(|r| delta(r) <= 2.0);
     records.sort_by(|a, b| {
         let synced = |r: &Record| r.synced.as_ref().is_some_and(|s| !s.trim().is_empty());
-        synced(b).cmp(&synced(a)).then(delta(a).total_cmp(&delta(b)))
+        synced(b).cmp(&synced(a)).then(b.timed_words.cmp(&a.timed_words)).then(delta(a).total_cmp(&delta(b)))
     });
     let best = records.into_iter().find_map(to_lyrics);
     Ok(match best {
-        Some(found) if found.synced || plain.is_none() => Some(found),
+        // The exact match stays unless the other one knows more: words, or at least lines.
+        Some(found) if plain.as_ref().is_none_or(|p| !found.words.is_empty() || (found.synced && !p.synced)) => Some(found),
         _ => plain,
     })
 }
@@ -317,6 +449,19 @@ mod tests {
         assert_eq!(lyrics.line_at(3.0), None);
         assert_eq!(lyrics.line_at(11.0), Some(1));
         assert_eq!(lyrics.line_at(99.0), Some(2));
+    }
+
+    #[test]
+    fn words_fill_the_line_as_they_are_sung() {
+        let file = "version: '1.0'\nmetadata:\n  title: X\nlines:\n- text: Look at stars\n  start_ms: 1000\n  end_ms: 4000\n  words:\n  - text: 'Look '\n    start_ms: 1000\n  - text: 'at '\n    start_ms: 2000\n  - text: stars\n    start_ms: 3000\n- text: ''\n  start_ms: 5000\n  end_ms: 6000\n- text: 'It''s true'\n  start_ms: 7000\n  end_ms: 8000\nplain: |\n  Look at stars\n";
+        let lyrics = parse_words(file).expect("timed words");
+        assert_eq!(lyrics.lines.iter().map(|l| (l.0, l.1.as_str())).collect::<Vec<_>>(), [(1.0, "Look at stars"), (5.0, ""), (7.0, "It's true")]);
+        assert_eq!(lyrics.sung(0, 0.5), Some(0.0));
+        assert!((lyrics.sung(0, 1.5).unwrap() - 2.5 / 13.0).abs() < 1e-3);
+        assert!((lyrics.sung(0, 2.0).unwrap() - 5.0 / 13.0).abs() < 1e-3);
+        assert_eq!(lyrics.sung(0, 9.0), Some(1.0));
+        assert_eq!(lyrics.sung(2, 7.5), None, "a line without words fills at its own pace");
+        assert!(parse_words("lines:\n- text: Only lines\n  start_ms: 10\n  end_ms: 20\n").is_none());
     }
 
     #[test]

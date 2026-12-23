@@ -15,7 +15,7 @@ Este aviso legal forma parte de la documentación oficial de **Koda** y se aplic
 
 ## 2. Ausencia de afiliación y marcas registradas
 
-Koda es un proyecto independiente y **no está afiliado, asociado, autorizado, respaldado, patrocinado ni conectado oficialmente** con **Google LLC**, **YouTube**, **YouTube Music**, **VideoLAN (VLC)**, ni con ninguna plataforma de streaming, discográfica, distribuidora o entidad titular de derechos.
+Koda es un proyecto independiente y **no está afiliado, asociado, autorizado, respaldado, patrocinado ni conectado oficialmente** con **Google LLC**, **YouTube**, **YouTube Music**, **VideoLAN (VLC)**, **Shazam**, **Apple Inc.**, ni con ninguna plataforma de streaming, discográfica, distribuidora o entidad titular de derechos.
 
 Todos los nombres de productos, servicios, logotipos, marcas comerciales y marcas registradas mencionados en el código o en la documentación pertenecen exclusivamente a sus respectivos propietarios y se emplean únicamente con fines descriptivos de interoperabilidad técnica.
 

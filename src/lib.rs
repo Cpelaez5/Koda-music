@@ -3,6 +3,7 @@ mod android;
 mod art;
 mod audio_out;
 #[cfg(feature = "desktop")]
+mod backup;
 mod brand;
 mod connect;
 mod dsp;
@@ -13,6 +14,7 @@ mod intent;
 #[cfg(feature = "desktop")]
 mod island;
 mod library;
+mod links;
 mod lyrics;
 #[cfg(feature = "voice")]
 mod voice;
@@ -23,14 +25,24 @@ mod spotify;
 // Only Android saves through it (Windows has ffmpeg); built everywhere so it is tested.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod opus_remux;
+mod palette;
 mod paths;
 mod platform;
+mod recap;
+mod recognize;
+mod recap_ui;
 mod playlists;
 mod scenes;
 mod spectrum;
+mod skip;
+mod smart;
+mod sleep;
 mod stats;
+mod surprise;
 #[cfg(feature = "desktop")]
 mod system_media;
+#[cfg(all(windows, feature = "desktop"))]
+mod taskbar;
 #[cfg(feature = "desktop")]
 mod usb_bridge;
 #[cfg(all(windows, feature = "desktop"))]
@@ -113,6 +125,15 @@ struct Settings {
     big_hide_controls: bool,
     /// ...and the cover and the title too: only the visualizer (and the lyrics) stay.
     big_hide_all: bool,
+    /// Opening Koda: 0 offers «Sorpréndeme», 1 plays it right away, 2 neither.
+    start_music: i32,
+    /// Jump over the parts of a video that are not music (SponsorBlock).
+    skip_talk: bool,
+    /// Each output (speakers, headphones) keeps its own effects.
+    sound_per_output: bool,
+    output_sounds: HashMap<String, EffectProfile>,
+    /// The output `effects` belongs to.
+    last_output: String,
     /// Big Picture without the cover.
     big_hide_cover: bool,
     /// Keep a listening history (statistics and recommendations).
@@ -135,6 +156,8 @@ struct Settings {
     voice_hotkey: bool,
     /// The microphone (empty: Windows' default).
     voice_mic: String,
+    /// «¿Qué está sonando?» listens to the microphone (else to what the PC plays).
+    recognize_mic: bool,
     /// Big Picture was on the last time: files opened from Explorer show in it again.
     last_big_picture: bool,
     /// Lyrics timing nudges, per song key (seconds; positive = the lyrics come earlier).
@@ -235,6 +258,11 @@ impl Default for Settings {
             orbit: false,
             big_hide_controls: false,
             big_hide_all: false,
+            start_music: 0,
+            skip_talk: true,
+            sound_per_output: false,
+            output_sounds: HashMap::new(),
+            last_output: String::new(),
             big_hide_cover: false,
             stats: true,
             queue_compact: false,
@@ -246,6 +274,7 @@ impl Default for Settings {
             voice_duck: true,
             voice_hotkey: true,
             voice_mic: String::new(),
+            recognize_mic: cfg!(target_os = "android"),
             last_big_picture: false,
             lyrics_offsets: HashMap::new(),
             visualizer: 0,
@@ -258,7 +287,8 @@ impl Default for Settings {
             spin_covers: false,
             spin_hole: true,
             adaptive_accent: false,
-            performance_mode: false,
+            // A modest PC or phone starts light; Ajustes can change it.
+            performance_mode: platform::modest_device(),
             windows_accent: false,
             accent_color: "#2dd4bf".into(),
             auto_save_youtube: false,
@@ -774,6 +804,7 @@ impl Track {
             downloaded: self.downloaded,
             favorite: false,
             stats: SharedString::new(),
+            unavailable: false,
         }
     }
 }
@@ -814,6 +845,8 @@ enum View {
     Playlist(u64),
     /// "Tus listas": every playlist as a grid, where lists are pinned to the side bar.
     Playlists,
+    /// A list that makes itself ("Más escuchadas").
+    Smart(smart::Kind),
     Stats,
     /// YouTube Music pages.
     OnlineArtist(String),
@@ -836,6 +869,7 @@ impl View {
             View::Stats => "stats",
             View::Playlist(_) => "playlist",
             View::Playlists => "playlists",
+            View::Smart(_) => "smart-list",
             View::OnlineArtist(_) => "online-artist",
             View::OnlineList(_) => "online-list",
             View::Mood(..) => "mood",
@@ -862,7 +896,7 @@ impl View {
     }
 
     fn is_detail(&self) -> bool {
-        matches!(self, View::Album(_) | View::Artist(_) | View::Genre(_) | View::Playlist(_) | View::OnlineArtist(_) | View::OnlineList(_))
+        matches!(self, View::Album(_) | View::Artist(_) | View::Genre(_) | View::Playlist(_) | View::Smart(_) | View::OnlineArtist(_) | View::OnlineList(_))
     }
 
     fn sortable(&self) -> bool {
@@ -915,6 +949,10 @@ struct App {
     notice_timer: Timer,
     #[cfg(feature = "desktop")]
     island_timer: Timer,
+    /// Repaints a resting island now and then: with the music paused nothing else would, and
+    /// whatever another window left on it stayed there.
+    #[cfg(feature = "desktop")]
+    island_heal: Timer,
     storage: StorageUsage,
     storage_busy: bool,
     /// The accent the window/tray icons were last drawn in.
@@ -992,6 +1030,18 @@ struct App {
     duck_level: f32,
     duck_fade: Option<(f32, f32, Instant, Duration)>,
     duck_timer: Timer,
+    /// Sleep timer (src/sleep.rs).
+    sleep: Option<sleep::Sleep>,
+    sleep_timer: Timer,
+    /// Parts without music of the videos played (src/skip.rs), by YouTube id.
+    skip_parts: HashMap<String, Vec<skip::Part>>,
+    /// The user went back into a part: it plays this time.
+    skip_allowed: Option<f64>,
+    /// The stretch of the song that repeats: its start, and its end once marked.
+    stretch: Option<(f64, Option<f64>)>,
+    /// What each row of the Ctrl+K palette does.
+    palette: Vec<palette::Do>,
+    recognizer: recognize::Recognizer,
     /// Files from Explorer gathering into one list (see `open_paths`).
     pending_open: Vec<PathBuf>,
     pending_enqueue: bool,
@@ -1009,8 +1059,14 @@ struct App {
     // listening statistics
     listening: Option<Listening>,
     song_stats: HashMap<String, stats::SongStats>,
+    smart_lists: Vec<(smart::Kind, Vec<Item>)>,
+    /// Something was heard or added since they were worked out.
+    smart_stale: bool,
     utc_offset: i64,
     stats_period: usize,
+    /// «Tu año en Koda»: what can be told, and the show while it is on.
+    recap_periods: Vec<recap::Period>,
+    recap: Option<recap_ui::Show>,
     stats_tracks: Vec<Track>,
     stats_artist_names: Vec<String>,
     stats_songs: Rc<VecModel<StatRow>>,
@@ -1053,6 +1109,14 @@ struct App {
     home_top_artists: Vec<String>,
     artist_channels: HashMap<String, String>,
     home_models: Vec<Rc<VecModel<Card>>>,
+    /// Inicio's rows on screen, and what each one shows: only the ones that change are touched.
+    home_rows: Rc<VecModel<HomeShelf>>,
+    home_marks: Vec<String>,
+    home_timer: Timer,
+    /// The recap's music: the pause between two songs, and the one that is to rise from silence.
+    recap_timer: Timer,
+    rising: Option<TrackId>,
+    recap_left: Option<TrackId>,
     home_targets: Vec<Vec<HomeTarget>>,
     home_cards: Vec<Vec<online::Card>>,
     home_more: Vec<Option<View>>,
@@ -1116,6 +1180,8 @@ struct App {
     /// Remote control: the PC's cover id for a song file of its own (no URL) and, once fetched
     /// with `GetCover`, its JPEG.
     connect_cover_key: Option<String>,
+    /// A queue thumbnail is on its way (see `fetch_queue_cover`).
+    queue_cover_busy: bool,
     connect_cover_jpeg: Option<Vec<u8>>,
     /// That cover as shown, for the accent colour.
     connect_cover_image: Option<Image>,
@@ -1131,6 +1197,8 @@ struct App {
     remote_queue_art_keys: Vec<Option<String>>,
     import_busy: bool,
     /// The Spotify list coming in, and which run of the import its answers belong to.
+    /// The pasted link being looked up.
+    link_busy: Option<links::Link>,
     spotify_job: Option<spotify::Job>,
     spotify_run: u64,
     spotify_failures: u32,
@@ -1141,6 +1209,9 @@ struct App {
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// The lyrics on screen when their words are timed. Apart from `APP`: the window asks for them
+    /// while it draws, which can happen in the middle of an app update.
+    static TIMED_LYRICS: RefCell<Option<lyrics::Lyrics>> = const { RefCell::new(None) };
 }
 
 static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -1221,9 +1292,6 @@ macro_rules! trace {
     };
 }
 
-/// Runs `f` on the app state. With `ZUNO_UI_DEBUG` set, anything that holds the UI thread longer
-/// than a frame (16 ms) is reported with the line that called it.
-#[track_caller]
 /// The id the remote control uses for a PC-local cover: a hash of its art key, so the song's path
 /// never leaves the PC.
 fn remote_cover_key(art_key: &str) -> String {
@@ -1231,6 +1299,21 @@ fn remote_cover_key(art_key: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// The action of something dropped on the queue: "enqueue-at:<row>".
+const DROP_AT: &str = "enqueue-at:";
+
+fn drop_place(action: &str) -> usize {
+    action.strip_prefix(DROP_AT).and_then(|at| at.parse().ok()).unwrap_or(usize::MAX)
+}
+
+/// Where the phone keeps the thumbnail for a `connect::RemoteQueueEntry::cover_key`.
+fn queue_cover_art_key(key: &str) -> String {
+    format!("remote-queue:{key}")
+}
+
+/// Runs `f` on the app state. With `ZUNO_UI_DEBUG` set, anything that holds the UI thread longer
+/// than a frame (16 ms) is reported with the line that called it.
+#[track_caller]
 fn with_app(f: impl FnOnce(&mut App)) {
     let caller = std::panic::Location::caller();
     let started = std::time::Instant::now();
@@ -1410,6 +1493,12 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// The colour an album or artist page takes from its cover (grey when the cover has none).
+fn header_tint(cover: &Image) -> slint::Color {
+    let (r, g, b) = cover.to_rgba8().and_then(|p| art::vibrant_color(p.as_bytes())).unwrap_or((90, 90, 98));
+    slint::Color::from_rgb_u8(r, g, b)
+}
+
 fn random_seed() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64) | 1
 }
@@ -1509,6 +1598,8 @@ impl App {
         }
         self.art.insert(key.clone(), image.clone());
         let Some(image) = image else { return };
+        self.recap_art(&key, &image);
+        self.recognizer_art(&key, Some(&image));
         if self.connect_remote_active
             && self
                 .connect_cover_url
@@ -1609,6 +1700,7 @@ impl App {
         }
         if let Some(ui) = self.ui() {
             if self.view.is_detail() && self.header_key.as_deref() == Some(key.as_str()) {
+                ui.set_header_tint(header_tint(&image));
                 ui.set_header_cover(image);
                 ui.set_has_header_cover(true);
             }
@@ -1748,6 +1840,43 @@ impl App {
         }
         self.persist_soon();
         self.push_effect_choices();
+    }
+
+    /// Asks which output is in use, off the UI thread, for the sound of each one.
+    fn check_output(&self) {
+        #[cfg(feature = "desktop")]
+        if self.settings.sound_per_output {
+            let chosen = self.settings.output_device.clone();
+            std::thread::spawn(move || {
+                let now = if chosen.is_empty() { audio_out::default_output_name() } else { Some(chosen) };
+                let Some(now) = now else { return };
+                let _ = slint::invoke_from_event_loop(move || with_app(|app| app.output_is(now)));
+            });
+        }
+    }
+
+    /// Another output took over: the effects stay with the one left, and the new one brings its own.
+    #[cfg(feature = "desktop")]
+    fn output_is(&mut self, now: String) {
+        // While controlling another device, the effects on screen are that device's.
+        if !self.settings.sound_per_output || self.settings.last_output == now || self.connect_remote_active {
+            return;
+        }
+        let before = std::mem::replace(&mut self.settings.last_output, now.clone());
+        if !before.is_empty() {
+            let sound = EffectProfile { name: before.clone(), effects: self.settings.effects.clone(), rate: self.settings.rate };
+            self.settings.output_sounds.insert(before, sound);
+        }
+        if let Some(sound) = self.settings.output_sounds.get(&now).cloned() {
+            if sound.effects != self.settings.effects || sound.rate != self.settings.rate {
+                self.draft = sound.effects;
+                self.draft_rate = sound.rate;
+                self.commit_effects();
+                self.push_effect_models();
+                self.notify(format!("Sonido de «{now}»"));
+            }
+        }
+        self.persist_soon();
     }
 
     fn effect_toggled(&mut self, group: &str, on: bool) {
@@ -2051,6 +2180,8 @@ impl App {
         ui.set_set_crossfade(s.crossfade);
         ui.set_prefer_opus(s.prefer_opus);
         ui.set_open_online(s.open_online);
+        ui.set_set_skip_talk(s.skip_talk);
+        ui.set_set_sound_per_output(s.sound_per_output);
         ui.set_shuffle(s.shuffle);
         ui.set_repeat_mode(s.repeat);
         ui.set_sort_index(s.sort_key);
@@ -2078,6 +2209,8 @@ impl App {
         ui.set_set_spectrum_soft(s.spectrum_soft);
         ui.set_set_spin_big(s.spin_big);
         ui.set_set_orbit(s.orbit);
+        ui.set_set_start_music(s.start_music);
+        ui.set_home_surprise(s.start_music != 2);
         ui.set_set_big_rest(if s.big_hide_all { 2 } else { i32::from(s.big_hide_controls) });
         ui.set_set_big_cover(!s.big_hide_cover);
         ui.set_set_stats(s.stats);
@@ -2263,6 +2396,17 @@ impl App {
                     "Modo Bit-Perfect desactivado".into()
                 });
             }
+            "sound-per-output" => {
+                self.settings.sound_per_output = value;
+                self.settings.last_output.clear();
+                self.check_output();
+            }
+            "skip-talk" => {
+                self.settings.skip_talk = value;
+                if let Some(track) = self.index.and_then(|i| self.queue.get(i)).cloned() {
+                    self.ask_skip_parts(&track);
+                }
+            }
             "open-online" => {
                 self.settings.open_online = value;
                 self.persist_soon();
@@ -2332,6 +2476,12 @@ impl App {
             self.push_settings();
             return;
         }
+        if key == "start-music" {
+            self.settings.start_music = value.clamp(0, 2);
+            self.persist_soon();
+            self.push_settings();
+            return;
+        }
         if key == "big-rest" {
             self.settings.big_hide_controls = value >= 1;
             self.settings.big_hide_all = value >= 2;
@@ -2364,6 +2514,7 @@ impl App {
             };
             self.settings.output_device = chosen.clone().unwrap_or_default();
             self.engine.send(Command::Device(chosen.clone()));
+            self.check_output();
             self.persist_soon();
             self.push_settings();
             let label = chosen.unwrap_or_else(|| "Predeterminado del sistema".into());
@@ -2504,7 +2655,7 @@ impl App {
                     .into_iter()
                     .map(|t| Item::YouTube { id: t.id, title: t.title, artist: t.artist, album: t.album, duration: t.duration, thumbnail: t.thumbnail })
                     .collect();
-                playlists::merge_linked(&mut self.playlists, vec![playlists::LinkedList { origin, name: list.name, items }]);
+                playlists::merge_linked(&mut self.playlists, vec![playlists::LinkedList { origin, name: list.name, items, unavailable: Vec::new() }]);
                 self.save_playlists();
                 self.notify(format!("«{name}» ya está en tus listas"));
             } else {
@@ -2601,6 +2752,7 @@ impl App {
                     origin: playlists::Origin::YouTubeMusic { id: ytm::LIKED_ID.into() },
                     name: "Me gusta en YouTube Music".into(),
                     items: to_items(liked),
+                    unavailable: Vec::new(),
                 });
             }
         }
@@ -2609,7 +2761,45 @@ impl App {
                 origin: playlists::Origin::YouTubeMusic { id: list.id },
                 name: list.name,
                 items: to_items(list.tracks),
+                unavailable: Vec::new(),
             });
+        }
+        // YouTube Music leaves songs it took down out of what it lists. Ask which of the missing
+        // ones are gone (they stay, marked) and which the user removed (they leave).
+        const MAX_CHECKS: usize = 120;
+        let mut unknown: Vec<String> = Vec::new();
+        for list in &linked {
+            if let Some(ours) = self.playlists.iter().find(|p| p.origin.as_ref() == Some(&list.origin)) {
+                unknown.extend(playlists::missing_ids(&ours.items, &list.items).into_iter().filter(|id| !ours.unavailable.contains(id)));
+            }
+        }
+        unknown.sort_unstable();
+        unknown.dedup();
+        unknown.truncate(MAX_CHECKS);
+        if unknown.is_empty() {
+            return self.ytm_merge(linked, HashMap::new(), loud);
+        }
+        self.ytm_busy = true;
+        self.ytm_push();
+        ytm::check_gone(unknown, move |checked| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.ytm_busy = false;
+                    app.ytm_merge(linked, checked.unwrap_or_default(), loud);
+                })
+            });
+        });
+    }
+
+    /// Puts the account's lists in Koda. `gone`: what `ytm::check_gone` found about missing songs;
+    /// one it couldn't check stays, and is asked about again on the next sync.
+    fn ytm_merge(&mut self, mut linked: Vec<playlists::LinkedList>, gone: HashMap<String, bool>, loud: bool) {
+        for list in &mut linked {
+            if let Some(ours) = self.playlists.iter().find(|p| p.origin.as_ref() == Some(&list.origin)) {
+                let missing = playlists::missing_ids(&ours.items, &list.items);
+                list.unavailable = missing.into_iter().filter(|id| ours.unavailable.contains(id) || gone.get(id) == Some(&true)).collect();
+                list.items = playlists::with_kept(&ours.items, std::mem::take(&mut list.items), |id| gone.get(id) != Some(&false));
+            }
         }
         let changes = playlists::merge_linked(&mut self.playlists, linked);
         self.settings.ytm_last_sync = unix_now();
@@ -2977,7 +3167,19 @@ impl App {
         }
     }
 
+    /// Android's Back button. Whatever covers the page closes first: a new screen of that kind has
+    /// to be here too, or Back leaves Koda with it open.
     fn system_back(&mut self) -> bool {
+        if self.recap.is_some() {
+            self.close_recap();
+            return true;
+        }
+        if let Some(ui) = self.ui() {
+            if ui.global::<Hear>().get_state() != 0 {
+                self.recognize_close();
+                return true;
+            }
+        }
         // A panel opened from Big Picture shows over it: Back closes the panel first.
         if let Some(ui) = self.ui() {
             if self.big_picture && (ui.get_effects_open() || ui.get_queue_open()) {
@@ -3347,6 +3549,9 @@ impl App {
         self.mini_open = true;
         self.load_large_art();
         self.mini.set_side(self.settings.mini_side);
+        if let Some(ui) = self.ui() {
+            self.mini.set_volume(ui.get_volume());
+        }
         let _ = self.mini.show();
         mini::place(&self.mini, self.settings.mini_position);
         // Again once the window has its final DPI (see island placement).
@@ -3559,38 +3764,94 @@ impl App {
                 self.playlists
                     .iter()
                     .find(|p| p.id == *id)
-                    .map(|p| {
-                        p.items
-                            .iter()
-                            .map(|item| {
-                                // A YouTube song the user already has plays from their file (and
-                                // shows as saved) instead of being fetched again.
-                                if let Item::YouTube { id, artist, title, duration, .. } = item {
-                                    if let Some(path) = self.local_copy(id, artist, title, *duration) {
-                                        if let Some(song) = library.get(&path) {
-                                            let mut track = Track::from_song(song);
-                                            track.downloaded = true;
-                                            return track;
-                                        }
-                                        let mut track = Track::from_item(item, self.settings.prefer_opus, &library);
-                                        track.source = Source::File(path);
-                                        track.downloaded = true;
-                                        return track;
-                                    }
-                                }
-                                let mut track = Track::from_item(item, self.settings.prefer_opus, &library);
-                                // A file the user saved from YouTube shows as saved (✓) too.
-                                if let Item::Local { path, .. } = item {
-                                    track.downloaded = self.yt_ids.contains_key(path) || self.downloads.values().any(|p| p == path);
-                                }
-                                track
-                            })
-                            .collect()
-                    })
+                    .map(|p| p.items.iter().map(|item| self.track_for(item, &library)).collect())
                     .unwrap_or_default()
+            }
+            View::Smart(kind) => {
+                let library = self.library_map();
+                self.smart_items(*kind).iter().map(|item| self.track_for(item, &library)).collect()
             }
             _ => Vec::new(),
         }
+    }
+
+    /// How a song of a list plays here.
+    fn track_for(&self, item: &Item, library: &HashMap<PathBuf, &Song>) -> Track {
+        // A YouTube song the user already has plays from their file (and shows as saved) instead
+        // of being fetched again.
+        if let Item::YouTube { id, artist, title, duration, .. } = item {
+            if let Some(path) = self.local_copy(id, artist, title, *duration) {
+                let mut track = match library.get(&path) {
+                    Some(song) => Track::from_song(song),
+                    None => {
+                        let mut track = Track::from_item(item, self.settings.prefer_opus, library);
+                        track.source = Source::File(path);
+                        track
+                    }
+                };
+                track.downloaded = true;
+                return track;
+            }
+        }
+        let mut track = Track::from_item(item, self.settings.prefer_opus, library);
+        // A file the user saved from YouTube shows as saved (✓) too.
+        if let Item::Local { path, .. } = item {
+            track.downloaded = self.yt_ids.contains_key(path) || self.downloads.values().any(|p| p == path);
+        }
+        track
+    }
+
+    // ---- lists that make themselves --------------------------------------------------------
+
+    fn smart_items(&self, kind: smart::Kind) -> &[Item] {
+        self.smart_lists.iter().find(|(k, _)| *k == kind).map_or(&[], |(_, items)| items)
+    }
+
+    /// Works them out again off the UI thread, if something was heard or added since.
+    fn refresh_smart(&mut self) {
+        if !std::mem::take(&mut self.smart_stale) {
+            return;
+        }
+        let library: Vec<(PathBuf, u64, String, Item)> = self
+            .songs
+            .iter()
+            .map(|song| {
+                let track = Track::from_song(song);
+                (song.path.clone(), song.mtime, self.song_key(&track.source), track.to_item())
+            })
+            .collect();
+        std::thread::spawn(move || {
+            let library = library
+                .into_iter()
+                .map(|(path, changed, key, item)| {
+                    // When the file got here: copying a song keeps its old date of change.
+                    let created = std::fs::metadata(&path).and_then(|m| m.created()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                    smart::Owned { key, added: created.map_or(changed, |d| d.as_secs()), item }
+                })
+                .collect();
+            let lists = smart::build(&stats::load(), library, stats::now());
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.smart_lists = lists;
+                    if matches!(app.view, View::Playlists | View::Smart(_)) {
+                        app.render();
+                    }
+                })
+            });
+        });
+    }
+
+    /// Keeps one of them as it is now, as a list of the user's.
+    fn save_smart(&mut self, kind: smart::Kind) {
+        let items = self.smart_items(kind).to_vec();
+        if items.is_empty() {
+            return;
+        }
+        let name = kind.name().to_string();
+        self.playlists.push(Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: playlists::next_id(&self.playlists), name: name.clone(), items, origin: None });
+        self.save_playlists();
+        self.notify(format!("Copia de «{name}» guardada en tus listas"));
+        self.render();
     }
 
     /// Rebuilds the visible list or grid for the current view.
@@ -3661,14 +3922,14 @@ impl App {
                 }
                 if let View::Album(_) = self.view {
                     let minutes = 0.0 + self.tracks.iter().map(|t| t.duration).sum::<f64>() / 60.0; // 0.0 +: an empty sum is -0
-                    subtitle = format!("{subtitle}  ·  {}  ·  {} min", count(self.tracks.len(), "canción", "canciones"), minutes.round());
+                    subtitle = format!("{subtitle}  ·  {}  ·  {}", count(self.tracks.len(), "canción", "canciones"), stats::duration(minutes as f64 * 60.0));
                 }
             }
             View::Playlist(id) => {
                 self.tracks = self.tracks_of(&self.view);
                 title = self.playlists.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
                 let minutes = 0.0 + self.tracks.iter().map(|t| t.duration).sum::<f64>() / 60.0; // 0.0 +: an empty sum is -0
-                subtitle = format!("{}  ·  {} min", count(self.tracks.len(), "canción", "canciones"), minutes.round());
+                subtitle = format!("{}  ·  {}", count(self.tracks.len(), "canción", "canciones"), stats::duration(minutes as f64 * 60.0));
                 if self.playlists.iter().any(|p| p.id == id && p.origin.is_some()) {
                     subtitle.push_str("  ·  De YouTube Music");
                 }
@@ -3680,7 +3941,16 @@ impl App {
                 }
                 .into();
             }
+            View::Smart(kind) => {
+                self.refresh_smart();
+                self.tracks = self.tracks_of(&self.view);
+                title = kind.name().into();
+                subtitle = format!("{}  ·  {}", count(self.tracks.len(), "canción", "canciones"), kind.about());
+                empty_title = "Todavía no hay canciones aquí".into();
+                empty_hint = "Esta lista se llena sola mientras escuchas música.".into();
+            }
             View::Playlists => {
+                self.refresh_smart();
                 title = "Tus listas".into();
                 let needle = self.search.to_lowercase();
                 let prefer_opus = self.settings.prefer_opus;
@@ -3795,6 +4065,7 @@ impl App {
             View::Stats => {
                 title = "Estadísticas".into();
                 self.refresh_stats();
+                self.refresh_recap_periods();
             }
             View::Home => {
                 title = self.greeting().into();
@@ -3815,6 +4086,10 @@ impl App {
         let mut entries = Vec::with_capacity(self.rows.len());
         let mut row_art = Vec::with_capacity(self.rows.len());
         let rows = std::mem::take(&mut self.rows);
+        let unavailable: HashSet<String> = match self.view {
+            View::Playlist(id) => self.playlists.iter().find(|p| p.id == id).map(|p| p.unavailable.iter().cloned().collect()).unwrap_or_default(),
+            _ => HashSet::new(),
+        };
         for row in &rows {
             match row {
                 Row::Dir(path) => {
@@ -3829,6 +4104,10 @@ impl App {
                     let mut entry = track.entry(is_playing, art, show_album);
                     entry.favorite = self.is_favorite(&track);
                     entry.stats = self.stats_line(&track).into();
+                    if matches!(&track.source, Source::YouTube { id, .. } if unavailable.contains(id)) {
+                        entry.unavailable = true;
+                        entry.detail = format!("No disponible en YouTube  ·  {}", entry.detail).into();
+                    }
                     entries.push(entry);
                     row_art.push(Some(track.art_key.clone()));
                 }
@@ -3899,6 +4178,9 @@ impl App {
             };
             self.header_key = key;
             ui.set_has_header_cover(art.is_some());
+            if let Some(art) = &art {
+                ui.set_header_tint(header_tint(art));
+            }
             ui.set_header_cover(art.unwrap_or_default());
             ui.set_header_round(matches!(self.view, View::Artist(_) | View::OnlineArtist(_)));
         }
@@ -3986,7 +4268,49 @@ impl App {
         }
     }
 
+    /// A link pasted in a search box: goes to what it points to; a song starts playing.
+    fn open_link(&mut self, link: links::Link) {
+        match link {
+            links::Link::Unknown => return self.notify("No reconozco ese enlace. Valen los de YouTube, Spotify, Apple Music y Deezer".into()),
+            links::Link::SpotifyList(id) => {
+                self.go(View::Playlists);
+                return self.import_spotify(id);
+            }
+            _ => {}
+        }
+        // Text filters run at every key: the same link is not opened twice at once.
+        if self.link_busy.as_ref() == Some(&link) {
+            return;
+        }
+        self.link_busy = Some(link.clone());
+        self.notify("Buscando ese enlace…".into());
+        links::resolve(link.clone(), move |found| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    // Another link, or a search, came after it.
+                    if app.link_busy.as_ref() != Some(&link) {
+                        return;
+                    }
+                    app.link_busy = None;
+                    match found {
+                        Ok(links::Found::Page(target)) => app.go(View::OnlineList(target)),
+                        Ok(links::Found::Song(track)) => {
+                            let library = app.library_map();
+                            let item = Item::YouTube { id: track.id, title: track.title, artist: track.artist, album: track.album, duration: track.duration, thumbnail: track.thumbnail };
+                            app.play_list(vec![Track::from_item(&item, app.settings.prefer_opus, &library)], 0, false);
+                        }
+                        Err(error) => app.notify(format!("No pude abrir el enlace: {error}")),
+                    }
+                })
+            });
+        });
+    }
+
     fn search(&mut self, text: String) {
+        if let Some(link) = links::parse(&text) {
+            return self.open_link(link);
+        }
+        self.link_busy = None;
         // Inicio's search box: YouTube Music (and back to Inicio with the arrow).
         if self.view == View::Home {
             if text.trim().is_empty() {
@@ -4043,19 +4367,32 @@ impl App {
         let roots = self.settings.library_roots.clone();
         let known = self.songs.clone();
         std::thread::spawn(move || {
-            let songs = index::scan(&roots, &known);
+            let mut songs = index::scan(&roots, &known);
             index::save_cache(&songs);
-            let _ = slint::invoke_from_event_loop(move || {
-                with_app(|app| {
-                    app.songs = songs;
-                    app.scanning = false;
-                    app.rebuild_fingerprints();
-                    if !matches!(app.view, View::Folders | View::YouTube | View::Settings | View::Stats) {
-                        app.render();
-                    }
-                })
-            });
+            let damaged: Vec<PathBuf> = songs.iter().filter(|s| s.is_damaged()).map(|s| s.path.clone()).collect();
+            let scanned = songs.clone();
+            let _ = slint::invoke_from_event_loop(move || with_app(|app| app.library_scanned(scanned)));
+            // Songs saved by Koda before 0.3.2 may have broken accents in their tags.
+            let repaired: Vec<PathBuf> = damaged.into_iter().filter(|path| youtube::repair_tags(path)).collect();
+            if repaired.is_empty() {
+                return;
+            }
+            for song in songs.iter_mut().filter(|s| repaired.contains(&s.path)) {
+                *song = Song::read(&song.path);
+            }
+            index::save_cache(&songs);
+            let _ = slint::invoke_from_event_loop(move || with_app(|app| app.library_scanned(songs)));
         });
+    }
+
+    fn library_scanned(&mut self, songs: Vec<Song>) {
+        self.songs = songs;
+        self.smart_stale = true;
+        self.scanning = false;
+        self.rebuild_fingerprints();
+        if !matches!(self.view, View::Folders | View::YouTube | View::Settings | View::Stats) {
+            self.render();
+        }
     }
 
     fn scan_folder_tags(&mut self) {
@@ -4112,7 +4449,7 @@ impl App {
     }
 
     fn new_playlist(&mut self, items: Vec<Item>) -> usize {
-        let playlist = Playlist { pinned: None, renamed: false, id: playlists::next_id(&self.playlists), name: playlists::next_name(&self.playlists), items, origin: None };
+        let playlist = Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: playlists::next_id(&self.playlists), name: playlists::next_name(&self.playlists), items, origin: None };
         self.playlists.push(playlist);
         self.save_playlists();
         self.playlists.len() - 1
@@ -4215,6 +4552,13 @@ impl App {
     fn playlist_command(&mut self, id: u64, action: &str) {
         let Some(name) = self.playlists.iter().find(|p| p.id == id).map(|p| p.name.clone()) else { return };
         match action {
+            drop if drop.starts_with(DROP_AT) => {
+                let tracks = self.tracks_of(&View::Playlist(id));
+                if tracks.is_empty() {
+                    return self.notify(format!("«{name}» está vacía"));
+                }
+                self.append_at(tracks, drop_place(drop));
+            }
             "play" | "shuffle" | "play-next" | "enqueue" => {
                 let tracks = self.tracks_of(&View::Playlist(id));
                 if tracks.is_empty() {
@@ -4441,16 +4785,8 @@ impl App {
             "play-next" => self.insert_next(vec![track]),
             "enqueue" => self.append(vec![track]),
             // Dropped on the queue (desktop drag and drop): appended, then moved where it landed.
-            other if other.starts_with("enqueue-at:") => {
-                let at = other["enqueue-at:".len()..].parse::<usize>().unwrap_or(usize::MAX);
-                let had_queue = self.index.is_some();
-                self.append(vec![track]);
-                if had_queue && !self.connect_remote_active {
-                    let last = self.order.len().saturating_sub(1);
-                    if at < last {
-                        self.queue_move(last, at);
-                    }
-                }
+            other if other.starts_with(DROP_AT) => {
+                self.append_at(vec![track], drop_place(other));
             }
             "go-album" => {
                 // Songs that came from YouTube Music have no library album link even when they play
@@ -4546,11 +4882,23 @@ impl App {
                     drop(library);
                     app.home_recent = tracks;
                     app.home_top_artists = top;
-                    if app.view == View::Home {
-                        app.render();
-                    }
+                    app.home_soon();
                 })
             });
+        });
+    }
+
+    /// Something Inicio was waiting for arrived. Answers come in bursts: one rebuild for all.
+    fn home_soon(&mut self) {
+        if self.view != View::Home || self.home_timer.running() {
+            return;
+        }
+        self.home_timer.start(TimerMode::SingleShot, Duration::from_millis(120), || {
+            with_app(|app| {
+                if app.view == View::Home {
+                    app.render();
+                }
+            })
         });
     }
 
@@ -4590,9 +4938,7 @@ impl App {
                     let Ok(found) = result else { return };
                     app.artist_channels.insert(normalize(&name), found.map(|(id, _)| id).unwrap_or_default());
                     follow::save_channels(&app.artist_channels);
-                    if app.view == View::Home {
-                        app.render();
-                    }
+                    app.home_soon();
                 })
             });
         });
@@ -4605,7 +4951,7 @@ impl App {
             return;
         }
         let id = id.to_string();
-        online::artist(id.clone(), move |result| {
+        online::artist_for_home(id.clone(), move |result| {
             let _ = slint::invoke_from_event_loop(move || {
                 with_app(|app| {
                     app.online_pending.remove(&key);
@@ -4617,9 +4963,7 @@ impl App {
                             app.online_failed.insert(key);
                         }
                     }
-                    if app.view == View::Home {
-                        app.render();
-                    }
+                    app.home_soon();
                 })
             });
         });
@@ -4781,8 +5125,9 @@ impl App {
     /// Shelves of cards to the screen (Inicio, a mood's page): covers come from the cache (or
     /// arrive later).
     fn show_home_rows(&mut self, rows: Vec<HomeRow>, hint: &str) {
-        let mut shelves = Vec::with_capacity(rows.len());
-        self.home_models.clear();
+        let count = rows.len();
+        let before = std::mem::take(&mut self.home_models);
+        self.home_marks.resize(before.len(), String::new());
         self.home_targets.clear();
         self.home_cards.clear();
         self.home_more.clear();
@@ -4829,14 +5174,31 @@ impl App {
                 targets.push(target);
                 infos.push(card);
             }
-            let model = Rc::new(VecModel::from(models));
-            shelves.push(HomeShelf {
-                title: title.into(),
-                subtitle: subtitle.into(),
-                cards: ModelRc::from(model.clone()),
-                style,
-                more: more.is_some(),
-            });
+            // The same row as before stays as it is: building its cards again is what costs.
+            let mark = format!("{title}|{subtitle}|{style}|{}|{}", more.is_some(), models.iter().map(|m| format!("{}|{}|{}|{}|", m.title, m.subtitle, m.kind, m.on)).collect::<String>());
+            let same = before.get(s).filter(|_| self.home_marks[s] == mark);
+            let model = match same {
+                Some(model) => {
+                    for (i, card) in models.into_iter().enumerate() {
+                        if card.has_cover && model.row_data(i).is_some_and(|old| !old.has_cover) {
+                            model.set_row_data(i, card);
+                        }
+                    }
+                    model.clone()
+                }
+                None => {
+                    let model = Rc::new(VecModel::from(models));
+                    let shelf = HomeShelf { title: title.into(), subtitle: subtitle.into(), cards: ModelRc::from(model.clone()), style, more: more.is_some() };
+                    if s < self.home_rows.row_count() {
+                        self.home_rows.set_row_data(s, shelf);
+                        self.home_marks[s] = mark;
+                    } else {
+                        self.home_rows.push(shelf);
+                        self.home_marks.push(mark);
+                    }
+                    model
+                }
+            };
             self.home_models.push(model);
             self.home_targets.push(targets);
             self.home_cards.push(infos);
@@ -4844,7 +5206,10 @@ impl App {
         }
         let Some(ui) = self.ui() else { return };
         ui.set_home_hint(hint.into());
-        ui.set_home_shelves(ModelRc::new(VecModel::from(shelves)));
+        while self.home_rows.row_count() > count {
+            self.home_rows.remove(self.home_rows.row_count() - 1);
+        }
+        self.home_marks.truncate(count);
     }
 
     /// Moods, genres, new releases and charts: from the disk at once, then fresh when stale.
@@ -4869,9 +5234,7 @@ impl App {
                     app.explore_loading = false;
                     if let Ok(explore) = result {
                         app.explore = Some(explore);
-                        if app.view == View::Home {
-                            app.render();
-                        }
+                        app.home_soon();
                     }
                 })
             });
@@ -4884,16 +5247,14 @@ impl App {
         if self.online_failed.contains(&key) || !self.online_pending.insert(key.clone()) {
             return;
         }
-        online::list(target.clone(), move |result| {
+        online::list_for_home(target.clone(), move |result| {
             let _ = slint::invoke_from_event_loop(move || {
                 with_app(|app| {
                     app.online_pending.remove(&key);
                     match result {
                         Ok(list) => {
                             app.online_lists.insert(target, list);
-                            if app.view == View::Home {
-                                app.render();
-                            }
+                            app.home_soon();
                         }
                         Err(_) => {
                             app.online_failed.insert(key);
@@ -4994,6 +5355,19 @@ impl App {
     // ---- actions on online cards ------------------------------------------------------------
 
     fn shelf_action(&mut self, index: usize, action: &str) {
+        if let Some(View::Smart(kind)) = self.shelf_views.get(index).cloned() {
+            let tracks = self.tracks_of(&View::Smart(kind));
+            return match action {
+                "open" => self.go(View::Smart(kind)),
+                "play" => self.play_list(tracks, 0, false),
+                "shuffle" => self.play_list(tracks, 0, true),
+                "play-next" => self.insert_next(tracks),
+                "enqueue" => self.append(tracks),
+                "save" => self.save_smart(kind),
+                other if other.starts_with(DROP_AT) => self.append_at(tracks, drop_place(other)),
+                _ => {}
+            };
+        }
         let Some(card) = self.shelf_cards.get(index).cloned() else { return };
         self.card_target_action(card.target.clone(), Some(card), action);
     }
@@ -5094,6 +5468,7 @@ impl App {
                 "shuffle" => self.play_list(tracks, 0, true),
                 "play-next" => self.insert_next(tracks),
                 "enqueue" => self.append(tracks),
+                other if other.starts_with(DROP_AT) => self.append_at(tracks, drop_place(other)),
                 "save" => self.save_online_list(&target),
                 _ => {}
             }
@@ -5161,6 +5536,36 @@ impl App {
     }
 
     /// "Buenos días" / "Buenas tardes" / "Buenas noches", by the local clock.
+    /// Plays something that fits the hour, without asking anything.
+    fn surprise(&mut self) {
+        let favorites: Vec<Track> = self.tracks_of(&View::Playlist(playlists::FAVORITES));
+        let library: Vec<Track> = self.songs.iter().map(Track::from_song).collect();
+        let keyed = |tracks: &[Track]| -> Vec<surprise::Keyed> { tracks.iter().map(|t| (self.song_key(&t.source), t.artist.clone(), t.to_item())).collect() };
+        let (favorites, library) = (keyed(&favorites), keyed(&library));
+        let offset = self.utc_offset;
+        std::thread::spawn(move || {
+            let mut seed = random_seed() | 1;
+            let rank = move || {
+                // xorshift64*
+                seed ^= seed >> 12;
+                seed ^= seed << 25;
+                seed ^= seed >> 27;
+                (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+            };
+            let items = surprise::pick(&stats::load(), favorites, library, stats::now(), offset, rank);
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    if items.is_empty() {
+                        return app.notify("Aún no hay música para elegir. Busca una canción o añade una carpeta".into());
+                    }
+                    let library = app.library_map();
+                    let tracks = items.iter().map(|i| Track::from_item(i, app.settings.prefer_opus, &library)).collect();
+                    app.play_list(tracks, 0, false);
+                })
+            });
+        });
+    }
+
     fn greeting(&self) -> &'static str {
         let hour = ((stats::now() as i64 + self.utc_offset).rem_euclid(86_400)) / 3600;
         match hour {
@@ -5226,6 +5631,7 @@ impl App {
         };
         self.song_stats.entry(listen.key).or_default().add(&record);
         self.home_stamp = None;
+        self.smart_stale = true;
         stats::record(record, wait);
     }
 
@@ -6234,7 +6640,18 @@ impl App {
         }
         let item = self.order.remove(from);
         self.order.insert(to, item);
-        self.queue_changed();
+        // Only that row moves: a new model would shift the list under the pointer.
+        if self.queue_entries.row_count() == self.order.len() {
+            let entry = self.queue_entries.remove(from);
+            self.queue_entries.insert(to, entry);
+            self.push_queue_at();
+            self.push_up_next();
+        } else {
+            self.render_queue();
+        }
+        if let Some(current) = self.index {
+            self.preload_after(current);
+        }
     }
 
     fn queue_clear(&mut self) {
@@ -6408,6 +6825,7 @@ impl App {
                 ui.set_lyrics_status("No encontré la letra de esta canción.".into());
             }
         }
+        TIMED_LYRICS.with(|timed| *timed.borrow_mut() = found.clone().filter(|l| !l.words.is_empty()));
         self.lyrics = found;
         self.lyrics_line = None;
         self.push_lyrics_offset();
@@ -6459,6 +6877,7 @@ impl App {
             View::Artist(k) => format!("artist:{k}"),
             View::Genre(k) => format!("genre:{k}"),
             View::Playlist(id) => format!("playlist:{id}"),
+            View::Smart(kind) => format!("smart:{kind:?}"),
             View::OnlineArtist(id) => format!("online-artist:{id}"),
             View::OnlineList(target) => format!("online-list:{target:?}"),
             View::Folders => format!("folders:{}", self.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default()),
@@ -6542,6 +6961,9 @@ impl App {
     /// Fills the shelf row with the selected tab's cards (only that row is ever built).
     fn push_shelf(&mut self) {
         let Some(ui) = self.ui() else { return };
+        if self.view == View::Playlists {
+            return self.push_smart_shelf(&ui);
+        }
         let tab = self.shelf_tab.min(self.shelves.len().saturating_sub(1));
         ui.set_shelf_tabs(strings(self.shelves.iter().map(|(name, _)| name.clone())));
         ui.set_shelf_tab(tab as i32);
@@ -6579,6 +7001,40 @@ impl App {
                 target => View::OnlineList(target),
             });
         }
+        self.shelf.set_vec(models);
+    }
+
+    /// The automatic lists, above the user's own.
+    fn push_smart_shelf(&mut self, ui: &AppWindow) {
+        self.shelf_art.clear();
+        self.shelf_views.clear();
+        self.shelf_cards.clear();
+        let needle = self.search.to_lowercase();
+        let lists: Vec<(smart::Kind, usize, Option<Track>)> = {
+            let library = self.library_map();
+            self.smart_lists
+                .iter()
+                .filter(|(kind, _)| kind.name().to_lowercase().contains(&needle))
+                .map(|(kind, items)| (*kind, items.len(), items.first().map(|item| self.track_for(item, &library))))
+                .collect()
+        };
+        let mut models = Vec::with_capacity(lists.len());
+        for (kind, songs, first) in lists {
+            let art = first.as_ref().and_then(|t| self.art_for(&t.art_key, &t.art));
+            models.push(Card {
+                title: kind.name().into(),
+                subtitle: count(songs, "canción", "canciones").into(),
+                has_cover: art.is_some(),
+                cover: art.unwrap_or_default(),
+                round: false,
+                kind: "list".into(),
+                on: false,
+            });
+            self.shelf_art.push(first.map(|t| t.art_key));
+            self.shelf_views.push(View::Smart(kind));
+        }
+        ui.set_shelf_tabs(strings(["Automáticas".to_string()].into_iter()));
+        ui.set_shelf_tab(0);
         self.shelf.set_vec(models);
     }
 
@@ -6822,6 +7278,7 @@ impl App {
                 }
             }
             ("save", View::OnlineList(target)) => self.save_online_list(&target),
+            ("save", View::Smart(kind)) => self.save_smart(kind),
             ("download-all", View::OnlineList(target)) => self.download_online_list(&target),
             ("follow", _) => self.toggle_follow(),
             ("artist-online", local @ View::Artist(_)) | ("album-online", local @ View::Album(_)) => {
@@ -6929,7 +7386,7 @@ impl App {
         }
         let prefer_opus = self.settings.prefer_opus;
         let items: Vec<Item> = list.tracks.iter().map(|t| Track::from_yt(t, prefer_opus).to_item()).collect();
-        self.playlists.push(Playlist { pinned: None, renamed: false, id: playlists::next_id(&self.playlists), name: list.name.clone(), items, origin: None });
+        self.playlists.push(Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: playlists::next_id(&self.playlists), name: list.name.clone(), items, origin: None });
         self.save_playlists();
         self.notify(format!("«{}» guardada en tus listas", list.name));
     }
@@ -6945,6 +7402,7 @@ impl App {
             "shuffle" => self.play_list(tracks, 0, true),
             "play-next" => self.insert_next(tracks),
             "enqueue" => self.append(tracks),
+            other if other.starts_with(DROP_AT) => self.append_at(tracks, drop_place(other)),
             _ => {}
         }
     }
@@ -7199,7 +7657,16 @@ impl App {
             entries.push(track.entry(current == Some(index), art, true));
         }
         self.queue_entries.set_vec(entries);
+        self.push_queue_at();
         self.push_up_next();
+    }
+
+    /// Tells the queue panel which row is playing (it opens there).
+    fn push_queue_at(&self) {
+        let row = self.queue_entries.iter().position(|entry| entry.playing);
+        if let Some(ui) = self.ui() {
+            ui.set_queue_at(row.map_or(-1, |row| row as i32));
+        }
     }
 
     /// The track after `index` in play order. `user` skips ignore "repeat one".
@@ -7345,6 +7812,18 @@ impl App {
         self.render_queue();
         self.preload_after(current);
         self.notify(format!("{} a continuación", count(n, "canción", "canciones")));
+    }
+
+    /// Adds songs dropped on the queue at the place they were dropped.
+    fn append_at(&mut self, tracks: Vec<Track>, at: usize) {
+        let before = self.order.len();
+        let had_queue = self.index.is_some();
+        self.append(tracks);
+        if had_queue && !self.connect_remote_active && at < before {
+            let dropped = self.order.split_off(before);
+            self.order.splice(at..at, dropped);
+            self.queue_changed();
+        }
     }
 
     fn append(&mut self, tracks: Vec<Track>) {
@@ -7520,9 +7999,13 @@ impl App {
                 }
             }
         }
+        self.push_queue_at();
     }
 
     fn preload_after(&mut self, index: usize) {
+        if self.sleeps_after_song() {
+            return self.engine.send(Command::ClearPreload);
+        }
         match self.after(index, false).and_then(|next| self.queue.get(next).cloned().map(|t| (next, t))) {
             Some((next, track)) => {
                 self.engine.send(Command::ClearPreload);
@@ -7534,6 +8017,9 @@ impl App {
     }
 
     fn on_event(&mut self, event: Event) {
+        if self.recap_takes(&event) {
+            return;
+        }
         let Some(ui) = self.ui() else { return };
         match event {
             Event::Started { id, duration } => {
@@ -7547,6 +8033,7 @@ impl App {
                     if let Some(track) = self.queue.get(index).cloned() {
                         ui.set_now_artist(track.byline().into());
                         self.auto_save(&track);
+                        self.ask_skip_parts(&track);
                     }
                     self.preload_after(index);
                 }
@@ -7563,20 +8050,32 @@ impl App {
             }
             Event::Position { id, position, duration } => {
                 self.listen_progress(id, position, duration);
+                self.skip_talk(position);
+                self.repeat_stretch(position);
                 self.lyrics_progress(position);
                 self.position = position;
-                ui.set_position(position as f32);
+                // Each change draws the window again. Nobody sees it while it is hidden, and only
+                // the lyrics and Big Picture need more than a few a second.
+                let closely = ui.get_lyrics_open() || self.big_picture;
+                let shown = ui.get_position() as f64;
+                if ui.get_awake() && (closely || (position - shown).abs() >= 0.25 || duration as f32 != ui.get_duration()) {
+                    ui.set_position(position as f32);
+                    ui.set_position_text(library::format_time(position).into());
+                }
                 if duration > 0.0 {
                     self.duration = duration;
                     ui.set_duration(duration as f32);
                     ui.set_duration_text(library::format_time(duration).into());
                 }
-                ui.set_position_text(library::format_time(position).into());
                 if self.duration > 0.0 {
                     #[cfg(feature = "desktop")]
                     {
-                        self.island.set_progress((position / self.duration) as f32);
-                        self.mini.set_progress((position / self.duration) as f32);
+                        if self.island.get_open() {
+                            self.island.set_progress((position / self.duration) as f32);
+                        }
+                        if self.mini_open {
+                            self.mini.set_progress((position / self.duration) as f32);
+                        }
                         // The flyout's timeline: now and then, and after a jump.
                         if (position - self.system_media_position).abs() > 5.0 {
                             self.system_media_position = position;
@@ -7618,16 +8117,23 @@ impl App {
             }
             Event::Finished { .. } => {
                 self.end_listen(false);
+                if youtube::take_stream_cut() {
+                    self.notify("YouTube cortó la canción antes de terminar. Vuelve a intentarlo en un momento".into());
+                }
                 ui.set_position(0.0);
+                if self.sleeps_after_song() {
+                    return self.sleep_now();
+                }
                 // Nothing was preloaded (e.g. the next one failed): continue if the order allows.
                 if let Some(next) = self.index.and_then(|i| self.after(i, false)) {
                     self.play_index(next);
                 }
             }
             Event::Error { id, message } => {
-                ui.set_error_text(message.as_str().into());
                 if let Some(&index) = self.ids.get(&id) {
+                    // (The next song failing to get ready says nothing about this one.)
                     if Some(index) == self.index {
+                        ui.set_error_text(message.as_str().into());
                         // Skip a song that fails, but not a whole mix in a row: when YouTube is
                         // blocking, every skip asks again and keeps the block going.
                         self.failures_in_row += 1;
@@ -7639,6 +8145,85 @@ impl App {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Looks up the parts without music of a video, once each.
+    fn ask_skip_parts(&mut self, track: &Track) {
+        self.skip_allowed = None;
+        self.stretch = None;
+        self.push_stretch();
+        let Source::YouTube { id, .. } = &track.source else { return };
+        if !self.settings.skip_talk || self.skip_parts.contains_key(id) {
+            return;
+        }
+        let (id, duration) = (id.clone(), track.duration);
+        std::thread::spawn(move || {
+            let Some(parts) = skip::fetch(&id, duration) else { return };
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.skip_parts.insert(id, parts);
+                })
+            });
+        });
+    }
+
+    fn skip_talk(&mut self, position: f64) {
+        if !self.settings.skip_talk {
+            return;
+        }
+        let Some(Source::YouTube { id, .. }) = self.index.and_then(|i| self.queue.get(i)).map(|t| &t.source) else { return };
+        let Some(to) = self.skip_parts.get(id).and_then(|parts| skip::jump(parts, position)) else { return };
+        // Dragged back into it on purpose: let it play until it is over.
+        if self.skip_allowed == Some(to) || (position + 1.5 < self.position) {
+            self.skip_allowed = Some(to);
+            return;
+        }
+        self.skip_allowed = Some(to);
+        // An ending without music: straight to the next song.
+        match self.index.and_then(|i| self.after(i, false)) {
+            Some(next) if to >= self.duration - 1.0 && !self.sleeps_after_song() => self.play_index(next),
+            _ => self.engine.send(Command::Seek(to.min((self.duration - 0.2).max(0.0)))),
+        }
+    }
+
+    /// One button, three presses: here it starts, here it ends, enough.
+    fn mark_stretch(&mut self) {
+        if self.index.is_none() || self.connect_remote_active {
+            return;
+        }
+        self.stretch = match self.stretch {
+            None => Some((self.position, None)),
+            // Too short to be on purpose (or marked backwards): the start moves here.
+            Some((start, None)) if self.position < start + 1.0 => Some((self.position, None)),
+            Some((start, None)) => {
+                self.engine.send(Command::Seek(start));
+                Some((start, Some(self.position)))
+            }
+            Some(_) => None,
+        };
+        self.push_stretch();
+    }
+
+    fn push_stretch(&self) {
+        let Some(ui) = self.ui() else { return };
+        let (text, label) = match self.stretch {
+            None => (String::new(), "Marcar inicio"),
+            Some((start, None)) => (format!("Desde {}", library::format_time(start)), "Marcar final"),
+            Some((start, Some(end))) => (format!("Tramo {} – {}", library::format_time(start), library::format_time(end)), "Quitar"),
+        };
+        ui.set_stretch_text(text.into());
+        ui.set_stretch_label(label.into());
+    }
+
+    fn repeat_stretch(&mut self, position: f64) {
+        if let Some((start, Some(end))) = self.stretch {
+            // The very end of a song would jump to the next one first.
+            let end = if self.duration > 1.0 { end.min(self.duration - 0.6) } else { end };
+            // Moved further on by hand: that is not reaching the end of the stretch.
+            if position >= end && position < end + 2.0 {
+                self.engine.send(Command::Seek(start));
             }
         }
     }
@@ -7817,6 +8402,10 @@ impl App {
                     duration: t.duration,
                     playing: self.index == Some(idx),
                     yt_id,
+                    cover_key: match &t.art {
+                        ArtSource::Song(_) => Some(remote_cover_key(&t.art_key)),
+                        _ => None,
+                    },
                     cover_url: cover,
                 })
             })
@@ -7870,6 +8459,23 @@ impl App {
                         let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
                         self.served_cover = Some((key.clone(), b64.clone()));
                         connect::RpcResponse::Cover { key, jpeg_b64: b64 }
+                    }
+                    None => connect::RpcResponse::Error("Sin carátula".into()),
+                }
+            }
+            connect::RpcRequest::GetQueueCover(key) => {
+                let found = self.order.iter().take(200).filter_map(|&i| self.queue.get(i)).find_map(|t| match &t.art {
+                    ArtSource::Song(path) if remote_cover_key(&t.art_key) == key => Some((t.art_key.clone(), path.clone())),
+                    _ => None,
+                });
+                // The list's thumbnail is already on disk most of the time.
+                let bytes = found.and_then(|(art_key, path)| {
+                    art::cached_file(&art_key).and_then(|f| std::fs::read(f).ok()).or_else(|| art::cover_jpeg(&path, art::SIZE))
+                });
+                match bytes {
+                    Some(bytes) => {
+                        use base64::Engine as _;
+                        connect::RpcResponse::Cover { key, jpeg_b64: base64::engine::general_purpose::STANDARD.encode(bytes) }
                     }
                     None => connect::RpcResponse::Error("Sin carátula".into()),
                 }
@@ -8082,6 +8688,7 @@ impl App {
                 None if !remote_pl.name.trim().is_empty() => {
                     let id = playlists::next_id(&self.playlists);
                     self.playlists.push(Playlist {
+                        unavailable: Vec::new(),
                         pinned: None,
                         renamed: false,
                         id,
@@ -8479,6 +9086,56 @@ impl App {
         });
     }
 
+    /// Asks the PC for the next missing cover of the queue (songs that only the PC has), one at a
+    /// time and only around the playing song, so controls never wait behind pictures.
+    fn fetch_queue_cover(&mut self) {
+        if self.queue_cover_busy || !self.connect_remote_active {
+            return;
+        }
+        let Some(st) = &self.last_remote_state else { return };
+        let playing = st.queue.iter().position(|e| e.playing).unwrap_or(0);
+        let Some(key) = st
+            .queue
+            .iter()
+            .skip(playing.saturating_sub(4))
+            .take(30)
+            .filter(|e| e.cover_url.is_none())
+            .filter_map(|e| e.cover_key.clone())
+            .find(|key| !self.art.contains_key(&queue_cover_art_key(key)))
+        else {
+            return;
+        };
+        let Some(target) = self.connect_store.target.clone() else { return };
+        self.queue_cover_busy = true;
+        connect::enqueue_rpc(target, connect::RpcRequest::GetQueueCover(key.clone()), Duration::from_secs(4), move |res| {
+            // Decoded here, off the UI thread. `Ok(None)`: that song has no cover.
+            let thumb = match res {
+                Ok(connect::RpcResponse::Cover { key: got, jpeg_b64 }) if got == key => {
+                    use base64::Engine as _;
+                    Ok(base64::engine::general_purpose::STANDARD
+                        .decode(jpeg_b64)
+                        .ok()
+                        .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                        .map(|img| img.resize_to_fill(art::SIZE, art::SIZE, image::imageops::FilterType::Triangle).to_rgba8()))
+                }
+                Ok(_) => Ok(None),
+                Err(_) => Err(()),
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.queue_cover_busy = false;
+                    // The connection failed: the next poll asks again.
+                    let Ok(thumb) = thumb else { return };
+                    let image = thumb.map(|t| {
+                        Image::from_rgba8(slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(t.as_raw(), t.width(), t.height()))
+                    });
+                    app.art_arrived(queue_cover_art_key(&key), image);
+                    app.fetch_queue_cover();
+                })
+            });
+        });
+    }
+
     /// The PC's position as of now, moving on from the last poll while it plays.
     fn remote_position_now(&self) -> Option<f64> {
         let (base, at, playing, duration) = self.remote_clock?;
@@ -8603,7 +9260,13 @@ impl App {
                     let img = self.art_for(&k, &ArtSource::Url(url.clone()));
                     (img, Some(k))
                 }
-                _ => (None, None),
+                _ => match &item.cover_key {
+                    Some(key) => {
+                        let k = queue_cover_art_key(key);
+                        (self.art.get(&k).cloned().flatten(), Some(k))
+                    }
+                    None => (None, None),
+                },
             };
             q_keys.push(key_opt);
             let subtitle = if item.album.is_empty() {
@@ -8626,6 +9289,7 @@ impl App {
                 downloaded: false,
                 favorite: false,
                 stats: SharedString::new(),
+                unavailable: false,
             });
         }
         self.remote_queue_art_keys = q_keys;
@@ -8640,6 +9304,7 @@ impl App {
         } else {
             self.queue_entries.set_vec(q_entries);
         }
+        self.push_queue_at();
 
         let cover_changed = st.cover_url != self.connect_cover_url || st.cover_key != self.connect_cover_key;
         if cover_changed {
@@ -8673,6 +9338,7 @@ impl App {
             .as_ref()
             .is_none_or(|old| old.title != st.title || old.artist != st.artist);
         self.last_remote_state = Some(st);
+        self.fetch_queue_cover();
         if song_changed {
             self.ensure_lyrics();
             self.apply_accent();
@@ -8688,6 +9354,30 @@ impl App {
     fn export_current_playlist_m3u8(&mut self) {
         let View::Playlist(id) = self.view else { return };
         self.export_playlist_m3u8(id);
+    }
+
+    /// Saves (or brings back) a copy of lists, history and settings.
+    fn backup(&mut self, restore: bool) {
+        #[cfg(feature = "desktop")]
+        {
+            let dialog = rfd::FileDialog::new().add_filter("Copia de Koda", &["koda"]);
+            if restore {
+                let Some(file) = dialog.set_title("Restaurar una copia").pick_file() else { return };
+                self.notify(match backup::prepare(&paths::config(), &file) {
+                    Ok(()) => "Copia lista: ocupará el lugar de lo actual la próxima vez que abras Koda".into(),
+                    Err(error) => format!("No se pudo restaurar: {error}"),
+                });
+                return;
+            }
+            let Some(file) = dialog.set_title("Guardar una copia").set_file_name("Mi Koda.koda").save_file() else { return };
+            self.settings.save();
+            self.notify(match backup::save(&paths::config(), &file) {
+                Ok(()) => "Copia guardada".into(),
+                Err(error) => format!("No se pudo guardar la copia: {error}"),
+            });
+        }
+        #[cfg(not(feature = "desktop"))]
+        let _ = restore;
     }
 
     fn export_playlist_m3u8(&mut self, id: u64) {
@@ -8762,7 +9452,7 @@ impl App {
                     yt => yt,
                 })
                 .collect();
-            self.playlists.push(Playlist { pinned: None, renamed: false, id, name: name.clone(), items: resolved, origin: None });
+            self.playlists.push(Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id, name: name.clone(), items: resolved, origin: None });
             self.save_playlists();
             let idx = self.playlists.len() - 1;
             self.open_playlist(idx);
@@ -8939,7 +9629,7 @@ impl App {
                 }
                 None => {
                     let id = playlists::next_id(&self.playlists);
-                    self.playlists.push(Playlist { pinned: None, renamed: false, id, name: job.name.clone(), items, origin: None });
+                    self.playlists.push(Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id, name: job.name.clone(), items, origin: None });
                     job.playlist = Some(id);
                     self.save_playlists();
                     self.open_playlist(self.playlists.len() - 1);
@@ -9023,7 +9713,7 @@ impl App {
                                 .collect();
                             let n = items.len();
                             let id = playlists::next_id(&app.playlists);
-                            app.playlists.push(Playlist { pinned: None, renamed: false, id, name: name.clone(), items, origin: None });
+                            app.playlists.push(Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id, name: name.clone(), items, origin: None });
                             app.save_playlists();
                             app.push_import_status(String::new());
                             if let Some(ui) = app.ui() {
@@ -9322,6 +10012,12 @@ pub fn main_desktop() -> Result<(), slint::PlatformError> {
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: slint::android::AndroidApp) {
+    // The test app («Koda (prueba)») tells what it does in logcat; nobody can set these there.
+    #[cfg(debug_assertions)]
+    {
+        std::env::set_var("ZUNO_DEBUG", "1");
+        std::env::set_var("ZUNO_UI_DEBUG", "1");
+    }
     android::init_runtime(&app);
     if slint::android::init(app).is_err() {
         return;
@@ -9338,6 +10034,8 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     let mini = MiniPlayer::new()?;
     #[cfg(feature = "desktop")]
     let tray = Tray::new()?;
+    #[cfg(feature = "desktop")]
+    backup::apply(&paths::config());
     let mut settings = Settings::load();
     // Same values the engine will use (old saved values are migrated by clamped()).
     settings.effects = settings.effects.clone().clamped();
@@ -9438,6 +10136,18 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             notice_timer: Timer::default(),
             #[cfg(feature = "desktop")]
             island_timer: Timer::default(),
+            #[cfg(feature = "desktop")]
+            island_heal: {
+                let timer = Timer::default();
+                timer.start(TimerMode::Repeated, Duration::from_secs(1), || {
+                    with_app(|app| {
+                        if !app.playing && app.island.window().is_visible() {
+                            app.island.window().request_redraw();
+                        }
+                    })
+                });
+                timer
+            },
             storage: StorageUsage::default(),
             storage_busy: false,
             #[cfg(feature = "desktop")]
@@ -9494,6 +10204,13 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             duck_level: 1.0,
             duck_fade: None,
             duck_timer: Timer::default(),
+            sleep: None,
+            sleep_timer: Timer::default(),
+            skip_parts: HashMap::new(),
+            skip_allowed: None,
+            stretch: None,
+            palette: Vec::new(),
+            recognizer: Default::default(),
             pending_open: Vec::new(),
             pending_enqueue: false,
             open_timer: Timer::default(),
@@ -9507,8 +10224,12 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             scene_travel: 0.0,
             listening: None,
             song_stats: HashMap::new(),
+            smart_lists: Vec::new(),
+            smart_stale: true,
             utc_offset: platform::utc_offset(),
             stats_period: 0,
+            recap_periods: Vec::new(),
+            recap: None,
             stats_tracks: Vec::new(),
             stats_artist_names: Vec::new(),
             stats_songs,
@@ -9542,6 +10263,12 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             home_top_artists: Vec::new(),
             artist_channels: follow::load_channels(),
             home_models: Vec::new(),
+            home_rows: Rc::new(VecModel::default()),
+            home_marks: Vec::new(),
+            home_timer: Timer::default(),
+            recap_timer: Timer::default(),
+            rising: None,
+            recap_left: None,
             home_targets: Vec::new(),
             home_cards: Vec::new(),
             home_more: Vec::new(),
@@ -9592,6 +10319,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             connect_hosts,
             connect_cover_url: None,
             connect_cover_key: None,
+            queue_cover_busy: false,
             connect_cover_jpeg: None,
             connect_cover_image: None,
             served_cover: None,
@@ -9604,6 +10332,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             remote_media_sig: String::new(),
             remote_queue_art_keys: Vec::new(),
             import_busy: false,
+            link_busy: None,
             spotify_job: None,
             spotify_run: 0,
             spotify_failures: 0,
@@ -9613,6 +10342,9 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     });
 
     // ---- main window ----
+    ui.global::<Karaoke>().on_sung(|line, time| {
+        TIMED_LYRICS.with(|timed| timed.borrow().as_ref().and_then(|l| l.sung(line.max(0) as usize, time as f64))).unwrap_or(-1.0)
+    });
     ui.on_navigate(|page| with_app(|app| {
         trace!("nav {page}");
         let view = match page.as_str() {
@@ -9657,6 +10389,17 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.on_volume_changed(|volume| with_app(|app| {
         app.set_volume(volume);
     }));
+    ui.global::<Sound>().on_changed(|volume| with_app(|app| app.set_volume(volume)));
+    let hear = ui.global::<Hear>();
+    with_app(|app| {
+        if let Some(ui) = app.ui() {
+            ui.set_home_shelves(ModelRc::from(app.home_rows.clone()));
+        }
+    });
+    hear.on_listen(|mic| with_app(|app| app.recognize(mic)));
+    hear.on_open(|| with_app(|app| app.recognize(app.settings.recognize_mic)));
+    hear.on_close(|| with_app(App::recognize_close));
+    hear.on_action(|action| with_app(|app| app.recognize_action(&action)));
     ui.on_effect_toggled(|group, on| with_app(|app| app.effect_toggled(&group, on)));
     ui.on_effect_changed(|group, index, value| with_app(|app| app.effect_changed(&group, index as usize, value)));
     ui.on_eq_preset(|index| with_app(|app| app.apply_preset(index.max(0) as usize)));
@@ -9756,6 +10499,13 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     accent_watch.start(TimerMode::Repeated, Duration::from_millis(500), || {
         with_app(|app| {
             if let Some(ui) = app.ui() {
+                // Nothing to animate for nobody (it cost as much CPU as an open window).
+                #[cfg(feature = "desktop")]
+                {
+                    use slint::winit_030::WinitWindowAccessor;
+                    ui.set_awake(ui.window().is_visible() && !ui.window().is_minimized());
+                    ui.set_focused(ui.window().with_winit_window(|w| w.has_focus()).unwrap_or(true));
+                }
                 if ui.get_effects_open() && ui.get_studio_mode() {
                     app.refresh_limiter_status();
                 }
@@ -9797,6 +10547,19 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.on_home_action(|shelf, card, action| with_app(|app| app.home_action(shelf.max(0) as usize, card.max(0) as usize, &action)));
     ui.on_home_more(|shelf| with_app(|app| app.home_more(shelf.max(0) as usize)));
     ui.on_shelf_action(|card, action| with_app(|app| app.shelf_action(card.max(0) as usize, &action)));
+    ui.on_palette_search(|text| with_app(|app| app.palette_search(&text)));
+    ui.on_palette_run(|i| with_app(|app| app.palette_run(i as usize)));
+    ui.on_mark_stretch(|| with_app(|app| app.mark_stretch()));
+    ui.on_sleep_changed(|choice| with_app(|app| app.set_sleep(choice)));
+    ui.on_surprise(|| with_app(App::surprise));
+    ui.on_recap_show(|i| with_app(|app| app.open_recap(i.max(0) as usize)));
+    ui.on_recap_step(|by| with_app(|app| app.recap_step(by)));
+    ui.on_recap_go_lap(|lap| with_app(|app| app.recap_lap(lap.max(0) as usize)));
+    ui.on_recap_pick(|i| with_app(|app| app.recap_pick(i)));
+    ui.on_recap_play(|i| with_app(|app| app.recap_play(i.max(0) as usize)));
+    ui.on_recap_close(|| with_app(App::close_recap));
+    ui.on_recap_save_list(|| with_app(App::recap_save_list));
+    ui.on_recap_save_image(|| with_app(App::recap_save_image));
     ui.on_stats_period_changed(|period| with_app(|app| {
         app.stats_period = (period.max(0) as usize).min(stats::PERIODS.len() - 1);
         app.refresh_stats();
@@ -9806,9 +10569,11 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
         app.play_list(tracks, i.max(0) as usize, false);
     }));
     ui.on_stats_artist(|i| with_app(|app| app.open_stats_artist(i.max(0) as usize)));
+    ui.on_backup(|restore| with_app(|app| app.backup(restore)));
     ui.on_clear_history(|| with_app(|app| {
         stats::clear();
         app.song_stats.clear();
+        app.smart_stale = true;
         app.notify("Historial de escucha borrado".into());
         app.render();
     }));
@@ -9906,6 +10671,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     {
         mini.on_toggle_play(|| with_app(App::toggle_play));
         mini.on_next(|| with_app(App::next));
+        mini.on_volume_changed(|volume| with_app(|app| app.set_volume(volume)));
         mini.on_previous(|| with_app(App::previous));
         mini.on_restore(|| with_app(App::close_mini));
         mini.on_drag_by(|dx, dy| with_app(|app| mini::drag_by(&app.mini, dx, dy)));
@@ -9934,6 +10700,10 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             let _ = slint::quit_event_loop();
         });
     }
+
+    // Headphones plugged in: Windows moves the sound there without telling.
+    let output_watch = Timer::default();
+    output_watch.start(TimerMode::Repeated, Duration::from_secs(4), || with_app(|app| app.check_output()));
 
     // With ZUNO_UI_DEBUG: report every time the UI thread stops answering for more than 50 ms,
     // whatever the cause (our code, layout, rendering).
@@ -9989,6 +10759,13 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     #[cfg(feature = "desktop")]
     {
         Timer::single_shot(Duration::from_millis(300), || with_app(|app| app.register_system_media(10)));
+        let window = ui.as_weak();
+        Timer::single_shot(Duration::from_millis(50), move || {
+            if let Some(ui) = window.upgrade() {
+                let bg = ui.global::<Theme>().get_bg();
+                platform::blend_title_bar(ui.window(), (bg.red(), bg.green(), bg.blue()));
+            }
+        });
         platform::listen_media_keys(|key| {
             use system_media::Action;
             let action = match key {
@@ -10023,6 +10800,19 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
         if !launch_files.is_empty() {
             app.open_paths(launch_files.clone(), false);
         }
+        app.push_sleep();
+        // «Tu 2026» on Inicio, in December and January.
+        app.refresh_recap_periods();
+        // Ajustes > Al abrir Koda > Poner música (once the library is in; a file opened wins).
+        if app.settings.start_music == 1 && launch_files.is_empty() {
+            Timer::single_shot(Duration::from_millis(2500), || {
+                with_app(|app| {
+                    if !app.playing && !app.connect_remote_active {
+                        app.surprise();
+                    }
+                })
+            });
+        }
         // Testing aid: start playing the library at once.
         if std::env::var_os("ZUNO_AUTOPLAY").is_some() {
             app.go(View::Songs);
@@ -10053,8 +10843,11 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             let _ = slint::invoke_from_event_loop(move || {
                 with_app(|app| {
                     app.song_stats = per_song;
-                    if !matches!(app.view, View::Settings | View::Stats) {
-                        app.render();
+                    match app.view {
+                        View::Settings | View::Stats => {}
+                        // Drawn a moment ago: together with whatever else is arriving.
+                        View::Home => app.home_soon(),
+                        _ => app.render(),
                     }
                 })
             });

@@ -88,6 +88,8 @@ pub fn shape(island: &Island, open: bool) {
         Area { left: px(left), top: px(top), right: px(left + width + 2.0 * SOFT_EDGE), bottom: px(top + height + 2.0 * SOFT_EDGE) },
         px(radius + SOFT_EDGE),
     );
+    // Windows may leave what was on screen in the part it has just uncovered.
+    island.window().request_redraw();
 }
 
 /// Follows the pointer while the island is dragged: `dx`/`dy` is how far (logical px) it moved
@@ -118,4 +120,5 @@ pub fn make_overlay(island: &Island) {
         let _ = window;
     });
     platform::make_tool_window(island.window());
+    island.window().request_redraw();
 }

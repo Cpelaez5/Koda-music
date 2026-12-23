@@ -417,6 +417,24 @@ pub fn save_to_music_library(staged_path: &Path, display_name: &str, mime_type: 
     })
 }
 
+/// Puts a picture in the gallery (Pictures/Koda).
+pub fn save_picture(staged_path: &Path, display_name: &str) -> Result<(), String> {
+    with_bridge(|env, bridge, _| {
+        let j_src = JString::from_str(env, staged_path.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
+        let j_name = JString::from_str(env, display_name).map_err(|e| e.to_string())?;
+        let val = env
+            .call_static_method(
+                bridge,
+                jni_str!("savePicture"),
+                jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
+                &[JValue::Object(j_src.as_ref()), JValue::Object(j_name.as_ref())],
+            )
+            .map_err(|e| e.to_string())?;
+        let res = jstring_from_val(env, val)?;
+        if res == "OK" { Ok(()) } else { Err(res) }
+    })
+}
+
 /// Starts Android's `Visualizer` on Koda's audio session. Returns `(sample rate, capture size)`.
 /// Without the microphone permission (Android requires it for any Visualizer) it asks for it and
 /// fails; granting it calls `nativeOnVisualizerPermission`, which retries.
@@ -447,6 +465,37 @@ pub const PERMISSION_NEEDED: &str = "Android pide el permiso de micrófono para 
 pub fn visualizer_stop() {
     let _ = with_bridge(|env, bridge, _| {
         env.call_static_method(bridge, jni_str!("visualizerStop"), jni_sig!("()V"), &[]).map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
+/// Opens the microphone at 16 kHz mono (`recognize`). Fails with "PERMISSION" after asking for it.
+pub fn mic_start() -> Result<(), String> {
+    with_bridge(|env, bridge, _| {
+        let val = env.call_static_method(bridge, jni_str!("micStart"), jni_sig!("()Ljava/lang/String;"), &[]).map_err(|e| e.to_string())?;
+        let res = jstring_from_val(env, val)?;
+        if res == "OK" { Ok(()) } else { Err(res) }
+    })
+}
+
+/// What the microphone heard since the last time.
+pub fn mic_read(out: &mut Vec<f32>) {
+    let _ = with_bridge(|env, bridge, _| {
+        let val = env.call_static_method(bridge, jni_str!("micRead"), jni_sig!("()[B"), &[]).map_err(|e| e.to_string())?;
+        let JValueOwned::Object(obj) = val else { return Ok(()) };
+        if obj.is_null() {
+            return Ok(());
+        }
+        let array = env.as_cast::<JByteArray>(&obj).map_err(|e| e.to_string())?;
+        let bytes = env.convert_byte_array(&*array).map_err(|e| e.to_string())?;
+        out.extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0));
+        Ok(())
+    });
+}
+
+pub fn mic_stop() {
+    let _ = with_bridge(|env, bridge, _| {
+        env.call_static_method(bridge, jni_str!("micStop"), jni_sig!("()V"), &[]).map_err(|e| e.to_string())?;
         Ok(())
     });
 }
@@ -613,7 +662,10 @@ pub extern "system" fn Java_com_koda_player_KodaBridge_nativeOnVisualizerPermiss
     _class: JClass<'caller>,
 ) {
     let _ = unowned_env.with_env(|_| -> Result<(), jni::errors::Error> {
-        let _ = slint::invoke_from_event_loop(|| with_app(|app| app.update_spectrum()));
+        let _ = slint::invoke_from_event_loop(|| with_app(|app| {
+            app.update_spectrum();
+            app.recognize_retry();
+        }));
         Ok(())
     });
 }

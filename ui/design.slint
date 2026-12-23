@@ -21,7 +21,7 @@ export global Theme {
     // Text, from most to least important.
     out property <color> text: #ececef;
     out property <color> muted: #9a9aa3;
-    out property <color> faint: #63636b;
+    out property <color> faint: #7d7d87;
     // Status.
     out property <color> danger: #f07a6a;
     // The Dynamic Island: near black like Apple's, with a hairline so it reads on dark desktops.
@@ -110,6 +110,58 @@ export global Breakpoint {
 }
 
 // "Modo rendimiento": no continuous animations (spinning covers, scrolling titles, bars).
+/// «¿Qué está sonando?» (see recognize/mod.rs).
+export global Hear {
+    /// 0 closed, 1 listening, 2 found, 3 not found.
+    in-out property <int> state;
+    /// The microphone, or what this computer plays.
+    in-out property <bool> mic;
+    in-out property <float> level;
+    in-out property <string> title;
+    in-out property <string> artist;
+    in-out property <string> message;
+    in-out property <image> cover;
+    in-out property <bool> has-cover;
+    in-out property <bool> playable;
+    /// Its song is still being looked up.
+    in-out property <bool> searching;
+    in-out property <bool> liked;
+    callback open();
+    callback listen(bool);
+    callback close();
+    callback action(string);
+}
+
+/// The volume (0 to 200), for every control that shows or changes it.
+export global Sound {
+    in-out property <float> level: 100;
+    /// Where it was before muting.
+    property <float> before: 100;
+    /// Changed without a slider in sight (wheel, keys): the number shows for a moment.
+    in-out property <bool> flash;
+    in-out property <int> changes;
+    callback changed(float);
+    public function set(v: float) {
+        root.level = clamp(v, 0, 200);
+        root.changed(root.level);
+    }
+    public function nudge(by: float) {
+        root.set(root.level + by);
+        root.changes += 1;
+        root.flash = true;
+    }
+    public function toggle-mute() {
+        if (root.level > 0) {
+            root.before = root.level;
+            root.set(0);
+        } else {
+            root.set(root.before > 0 ? root.before : 100);
+        }
+        root.changes += 1;
+        root.flash = true;
+    }
+}
+
 export global Perf {
     in-out property <bool> low;
 }

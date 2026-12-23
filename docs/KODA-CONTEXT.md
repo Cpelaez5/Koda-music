@@ -921,6 +921,43 @@ Reglas durante el refactor:
 - `AUTOEQ_PROFILES`: añadir siempre al final (se guarda la posición); el orden que ve el usuario
   sale de `display_order`.
 
+### 5.4 c Novedades de 0.4.0
+
+- **Inicio inmediato** (`youtube.rs`, `Head`/`Spliced`): el cliente iOS da el primer megabyte (unos
+  50 s de música) en ~1 s; yt-dlp o NewPipe traen el resto del mismo itag y se comprueba que los
+  bytes coinciden antes de empalmar. Si algo falla, queda el camino anterior.
+- **Letra palabra por palabra** (`lyrics.rs`): campo `lyricsfile` de LRCLIB; `Karaoke.sung` da el avance.
+- **Tu año en Koda**: `recap.rs` (cálculo puro), `recap_ui.rs` (escenas, sonido, imagen con resvg),
+  `ui/recap.slint`. Mientras está abierto, `recap_takes` desvía los eventos del motor: sus
+  fragmentos no cuentan como escuchas ni mueven la cola, y al cerrar vuelve lo que sonaba.
+- **Sorpréndeme** (`surprise.rs`): 3 de cada 5 de lo habitual a esa hora, 1 favorita, 1 sin oír.
+- **Temporizador** (`sleep.rs`), al pie de la cola. «Al terminar la canción» quita la precarga.
+- **¿Qué está sonando?** (`recognize/`): `shazam.rs` hace la huella (16 kHz mono, FFT de 2048 cada
+  128 muestras, picos en cuatro bandas) y pregunta a los 3, 5, 8 y 12 s. Dirección y formato no son
+  públicos: pueden dejar de funcionar. Solo sale la huella, con identificadores nuevos cada vez y sin
+  ubicación. En Windows escucha el equipo (WASAPI) o el micrófono; en Android, `KodaMic.kt`. Koda se
+  pausa mientras escucha. `KODA_HEAR` + prueba `names_real_songs` la comprueba con canciones.
+- **Reloj de lo que se oye** (`audio_out.rs`, `HeardClock`): la posición sale de las muestras que ya
+  sonaron, no del reloj de VLC, que solo se renueva cada segundo. La letra depende de él.
+- **Inicio** (`render_home`): enseña lo guardado al momento aunque esté caducado
+  (`artist_for_home`, `list_for_home`) y lo renueva por detrás; `home_soon` junta las respuestas y
+  `show_home_rows` solo toca las filas que cambian. `HomeView.built` crea las filas de una en una.
+- **Música del resumen** (`recap_change`): misma canción, sigue; otra, baja, cambia y sube.
+- **Isla**: con la música en pausa se repinta una vez por segundo (`island_heal`), porque Windows
+  puede dejar en ella restos de otra ventana. El fallo no se logró reproducir.
+- **Equipos modestos** (`platform::modest_device`): dos núcleos o menos de 4,3 GB arrancan en modo
+  rendimiento.
+- **Partes sin música** (`skip.rs`): SponsorBlock por prefijo de hash de 4 caracteres.
+- **Listas automáticas** (`smart.rs`, `View::Smart`): se calculan aparte del hilo de la interfaz cuando
+  `smart_stale` (algo se escuchó o se añadió) y se ven en el estante sobre «Tus listas».
+- **Enlaces en el buscador** (`links.rs`): YouTube, Spotify, Apple Music y Deezer. Solo viaja el id leído.
+- **Paleta Ctrl+K** (`palette.rs`), **repetir un tramo** (`mark_stretch`, en la cola) y **botones en la
+  barra de tareas** (`taskbar.rs`, `ITaskbarList3` por su vtable).
+- **Copia de seguridad** (`backup.rs`): nunca lleva `connect.json`. Lo restaurado espera en
+  `restaurar.koda` y se aplica al arrancar, antes de leer nada.
+- **Sonido por salida** (`output_is`): cada 4 s se mira la salida en uso, solo con el ajuste activo.
+- **Animación según se vea la ventana**: propiedades `awake`, `focused` y `beat` en `app.slint`.
+
 ### 5.5 Variables de entorno de diagnóstico (útiles en el refactor)
 
 | Variable | Efecto |

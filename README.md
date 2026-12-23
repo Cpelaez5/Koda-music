@@ -256,6 +256,7 @@ Koda es posible gracias al trabajo de los siguientes proyectos y comunidades de 
   - [cpal](https://github.com/RustAudio/cpal) y [realfft](https://github.com/HEnquist/realfft) — captura de audio de baja latencia y análisis espectral FFT (`Apache-2.0` / `MIT`).
   - [whisper.cpp](https://github.com/ggml-org/whisper.cpp) y [whisper-rs](https://codeberg.org/tazz4843/whisper-rs) — inferencia de voz local en el dispositivo (`MIT` / `Unlicense`).
   - [AutoEq](https://github.com/jaakkopasanen/AutoEq) por *Jaakko Pasanen* — perfiles de corrección de auriculares, con mediciones de oratory1990, Rtings, crinacle y otros (`MIT`).
+  - [SongRec](https://github.com/marin-m/SongRec) (`GPL-3.0`) — documentación del formato de huella que usa «¿Qué está sonando?».
   - [LRCLIB](https://lrclib.net/) — base de datos abierta y comunitaria de letras sincronizadas.
   - [lofty](https://github.com/Serial-ATA/lofty-rs) y [FFmpeg](https://ffmpeg.org/) — lectura y escritura de metadatos de audio y carátulas (`MIT / Apache-2.0` y `LGPL / GPL`).
 - **Exploración y extracción de flujos online**

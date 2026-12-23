@@ -19,6 +19,10 @@ pub struct Playlist {
     /// The user named it: a sync keeps that name (a linked list still follows its songs).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renamed: bool,
+    /// YouTube ids of songs the account no longer lists because YouTube took them down (or closed
+    /// them in this country): they stay in the list, marked, instead of vanishing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable: Vec<String>,
 }
 
 impl Playlist {
@@ -42,6 +46,33 @@ pub struct LinkedList {
     pub origin: Origin,
     pub name: String,
     pub items: Vec<Item>,
+    /// See `Playlist::unavailable`.
+    pub unavailable: Vec<String>,
+}
+
+/// YouTube ids `ours` has and `theirs` doesn't.
+pub fn missing_ids(ours: &[Item], theirs: &[Item]) -> Vec<String> {
+    let listed: std::collections::HashSet<&str> = theirs.iter().filter_map(Item::youtube_id).collect();
+    ours.iter().filter_map(Item::youtube_id).filter(|id| !listed.contains(id)).map(str::to_string).collect()
+}
+
+/// The account's songs plus the ones from `ours` that `keep` says, each after the song it followed.
+pub fn with_kept(ours: &[Item], theirs: Vec<Item>, keep: impl Fn(&str) -> bool) -> Vec<Item> {
+    let missing: std::collections::HashSet<String> = missing_ids(ours, &theirs).into_iter().collect();
+    let mut merged = theirs;
+    let mut previous: Option<&str> = None;
+    for item in ours {
+        let Some(id) = item.youtube_id() else { continue };
+        if missing.contains(id) {
+            if !keep(id) {
+                continue;
+            }
+            let at = previous.and_then(|p| merged.iter().position(|m| m.youtube_id() == Some(p))).map_or(0, |i| i + 1);
+            merged.insert(at, item.clone());
+        }
+        previous = Some(id);
+    }
+    merged
 }
 
 /// What a sync changed, for the message the user reads.
@@ -77,17 +108,18 @@ pub fn merge_linked(lists: &mut Vec<Playlist>, remote: Vec<LinkedList>) -> Linke
             Some(existing) => {
                 // A list the user renamed keeps their name; its songs still follow the account.
                 let name_changed = !existing.renamed && existing.name != linked.name;
-                if name_changed || existing.items != linked.items {
+                if name_changed || existing.items != linked.items || existing.unavailable != linked.unavailable {
                     if name_changed {
                         existing.name = linked.name;
                     }
                     existing.items = linked.items;
+                    existing.unavailable = linked.unavailable;
                     changes.updated += 1;
                 }
             }
             None => {
                 let id = next_id(lists);
-                lists.push(Playlist { pinned: None, renamed: false, id, name: linked.name, items: linked.items, origin: Some(linked.origin) });
+                lists.push(Playlist { unavailable: linked.unavailable, pinned: None, renamed: false, id, name: linked.name, items: linked.items, origin: Some(linked.origin) });
                 changes.added += 1;
             }
         }
@@ -116,6 +148,15 @@ pub enum Item {
     },
 }
 
+impl Item {
+    pub fn youtube_id(&self) -> Option<&str> {
+        match self {
+            Item::YouTube { id, .. } => Some(id),
+            Item::Local { .. } => None,
+        }
+    }
+}
+
 /// "Mis favoritos": always present, always first, filled with the heart. Never renamed or
 /// deleted. (Other lists get ids from 1.)
 pub const FAVORITES: u64 = 0;
@@ -135,7 +176,7 @@ pub fn load() -> Vec<Playlist> {
 pub fn with_favorites(lists: &mut Vec<Playlist>) {
     let favorites = match lists.iter().position(|p| p.id == FAVORITES) {
         Some(index) => lists.remove(index),
-        None => Playlist { pinned: None, renamed: false, id: FAVORITES, name: FAVORITES_NAME.into(), items: Vec::new(), origin: None },
+        None => Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: FAVORITES, name: FAVORITES_NAME.into(), items: Vec::new(), origin: None },
     };
     lists.insert(0, Playlist { name: FAVORITES_NAME.into(), ..favorites });
 }
@@ -393,16 +434,16 @@ mod tests {
         let yt = |id: &str| Item::YouTube { id: id.into(), title: id.into(), artist: "A".into(), album: String::new(), duration: 1.0, thumbnail: None };
         let origin = |id: &str| Origin::YouTubeMusic { id: id.into() };
         let mut lists = vec![
-            Playlist { pinned: None, renamed: false, id: 0, name: "Mis favoritos".into(), items: vec![yt("fav")], origin: None },
-            Playlist { pinned: None, renamed: false, id: 1, name: "Mía".into(), items: vec![yt("x")], origin: None },
-            Playlist { pinned: None, renamed: false, id: 2, name: "Viaje".into(), items: vec![yt("a")], origin: Some(origin("PL1")) },
-            Playlist { pinned: None, renamed: false, id: 3, name: "Borrada en la cuenta".into(), items: vec![yt("z")], origin: Some(origin("PLgone")) },
+            Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: 0, name: "Mis favoritos".into(), items: vec![yt("fav")], origin: None },
+            Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: 1, name: "Mía".into(), items: vec![yt("x")], origin: None },
+            Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: 2, name: "Viaje".into(), items: vec![yt("a")], origin: Some(origin("PL1")) },
+            Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: 3, name: "Borrada en la cuenta".into(), items: vec![yt("z")], origin: Some(origin("PLgone")) },
         ];
         let changes = merge_linked(
             &mut lists,
             vec![
-                LinkedList { origin: origin("PL1"), name: "Viaje 2026".into(), items: vec![yt("a"), yt("b")] },
-                LinkedList { origin: origin("LM"), name: "Me gusta".into(), items: vec![yt("c")] },
+                LinkedList { origin: origin("PL1"), unavailable: Vec::new(), name: "Viaje 2026".into(), items: vec![yt("a"), yt("b")] },
+                LinkedList { origin: origin("LM"), unavailable: Vec::new(), name: "Me gusta".into(), items: vec![yt("c")] },
             ],
         );
         assert_eq!(changes, LinkedChanges { added: 1, updated: 1 });
@@ -415,13 +456,13 @@ mod tests {
         assert_eq!(lists[4].origin, Some(origin("LM")));
         assert_eq!(lists[4].id, 4);
 
-        let again = merge_linked(&mut lists, vec![LinkedList { origin: origin("PL1"), name: "Viaje 2026".into(), items: vec![yt("a"), yt("b")] }]);
+        let again = merge_linked(&mut lists, vec![LinkedList { origin: origin("PL1"), unavailable: Vec::new(), name: "Viaje 2026".into(), items: vec![yt("a"), yt("b")] }]);
         assert_eq!(again, LinkedChanges::default(), "an unchanged account changes nothing");
 
         // Renamed in Koda: the name stays, the songs follow, and there is still one list.
         lists[2].name = "Mi viaje".into();
         lists[2].renamed = true;
-        let renamed = merge_linked(&mut lists, vec![LinkedList { origin: origin("PL1"), name: "Viaje 2026".into(), items: vec![yt("a"), yt("b"), yt("c")] }]);
+        let renamed = merge_linked(&mut lists, vec![LinkedList { origin: origin("PL1"), unavailable: Vec::new(), name: "Viaje 2026".into(), items: vec![yt("a"), yt("b"), yt("c")] }]);
         assert_eq!(renamed, LinkedChanges { added: 0, updated: 1 });
         assert_eq!(lists[2].name, "Mi viaje");
         assert_eq!(lists[2].items.len(), 3);
@@ -432,14 +473,14 @@ mod tests {
         // Saved by an older Koda without its link: adopted again, not duplicated. A list of the
         // user's own with the same name but other songs is left alone.
         let mut stripped = vec![
-            Playlist { pinned: None, renamed: false, id: 1, name: "Viaje".into(), items: vec![yt("a"), yt("b"), yt("c")], origin: None },
-            Playlist { pinned: None, renamed: false, id: 2, name: "Fiesta".into(), items: vec![yt("p")], origin: None },
+            Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: 1, name: "Viaje".into(), items: vec![yt("a"), yt("b"), yt("c")], origin: None },
+            Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: 2, name: "Fiesta".into(), items: vec![yt("p")], origin: None },
         ];
         let adopted = merge_linked(
             &mut stripped,
             vec![
-                LinkedList { origin: origin("PLv"), name: "Viaje".into(), items: vec![yt("a"), yt("b"), yt("c"), yt("d")] },
-                LinkedList { origin: origin("PLf"), name: "Fiesta".into(), items: vec![yt("q"), yt("r")] },
+                LinkedList { origin: origin("PLv"), unavailable: Vec::new(), name: "Viaje".into(), items: vec![yt("a"), yt("b"), yt("c"), yt("d")] },
+                LinkedList { origin: origin("PLf"), unavailable: Vec::new(), name: "Fiesta".into(), items: vec![yt("q"), yt("r")] },
             ],
         );
         assert_eq!(stripped.len(), 3, "Viaje adopted, Fiesta (other songs) gets its own list");
@@ -456,8 +497,22 @@ mod tests {
     }
 
     #[test]
+    fn songs_youtube_took_down_stay_in_their_place() {
+        let yt = |id: &str| Item::YouTube { id: id.into(), title: id.into(), artist: "A".into(), album: String::new(), duration: 1.0, thumbnail: None };
+        let ids = |items: &[Item]| items.iter().filter_map(Item::youtube_id).collect::<Vec<_>>().join("");
+        let ours = [yt("a"), yt("b"), yt("c"), yt("d"), yt("e")];
+        // New song "n"; "b" and "c" are gone from YouTube, "e" was removed by the user.
+        let theirs = vec![yt("n"), yt("a"), yt("d")];
+        assert_eq!(missing_ids(&ours, &theirs), ["b", "c", "e"]);
+        assert_eq!(ids(&with_kept(&ours, theirs.clone(), |id| id != "e")), "nabcd");
+        assert_eq!(ids(&with_kept(&ours, theirs, |_| false)), "nad");
+        assert_eq!(ids(&with_kept(&ours, vec![yt("e")], |id| id == "a")), "ae", "the first one stays first");
+    }
+
+    #[test]
     fn items_round_trip_through_json() {
         let list = Playlist {
+            unavailable: Vec::new(),
             pinned: None,
             renamed: false,
             id: 1,
@@ -476,7 +531,7 @@ mod tests {
 
     #[test]
     fn favourites_come_first_and_stay() {
-        let mut lists = vec![Playlist { pinned: None, renamed: false, id: 3, name: "Mix".into(), items: vec![], origin: None }];
+        let mut lists = vec![Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: 3, name: "Mix".into(), items: vec![], origin: None }];
         with_favorites(&mut lists);
         assert_eq!(lists[0].id, FAVORITES);
         assert_eq!(lists[1].id, 3);
@@ -487,7 +542,7 @@ mod tests {
 
     #[test]
     fn names_do_not_collide() {
-        let lists = vec![Playlist { pinned: None, renamed: false, id: 1, name: "Lista 1".into(), items: vec![], origin: None }];
+        let lists = vec![Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: 1, name: "Lista 1".into(), items: vec![], origin: None }];
         assert_eq!(next_name(&lists), "Lista 2");
         assert_eq!(next_id(&lists), 2);
     }
@@ -495,6 +550,7 @@ mod tests {
     #[test]
     fn m3u8_round_trips_local_and_youtube_tracks() {
         let pl = Playlist {
+            unavailable: Vec::new(),
             pinned: None,
             renamed: false,
             id: 2,

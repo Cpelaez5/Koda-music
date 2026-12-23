@@ -1,0 +1,585 @@
+import { Theme, Space, Radius, Font, Motion, Perf } from "design.slint";
+
+// «Tu año en Koda» (src/recap.rs): a few full-window scenes told with the user's own music.
+// One scene exists at a time; Rust fills it and plays the song it talks about.
+//
+// Reading it takes no skill: it moves on by itself, a tap goes on, a tap on the left third goes
+// back, holding pauses. Scenes that ask something wait for the answer.
+
+export struct RecapSong {
+    title: string,
+    artist: string,
+    note: string,
+    cover: image,
+    has-cover: bool,
+}
+
+export struct RecapBar {
+    name: string,
+    /// Of the longest bar, 0-1.
+    share: float,
+    time: string,
+    /// Place in the ranking at this point (0 is first).
+    place: int,
+}
+
+export struct RecapTrait {
+    low: string,
+    high: string,
+    value: float,
+}
+
+// Children come in one after another: a short rise and a fade.
+component Reveal inherits Rectangle {
+    in property <duration> after: 0ms;
+    in property <length> rise: 14px;
+    property <bool> shown: Perf.low;
+    Timer {
+        interval: root.after + 16ms;
+        running: !root.shown;
+        triggered => { root.shown = true; }
+    }
+    opacity: root.shown ? 1 : 0;
+    animate opacity { duration: Motion.slow; easing: Motion.ease-out; }
+    inner := Rectangle {
+        y: root.shown ? 0px : root.rise;
+        height: parent.height;
+        animate y { duration: 420ms; easing: Motion.ease-out; }
+        @children
+    }
+}
+
+component Art inherits Rectangle {
+    in property <image> source;
+    in property <bool> has;
+    in property <length> side: 56px;
+    width: root.side;
+    height: root.side;
+    border-radius: root.side > 120px ? Radius.lg : Radius.sm;
+    background: #ffffff14;
+    clip: true;
+    if root.has: Image { width: 100%; height: 100%; source: root.source; image-fit: ImageFit.cover; }
+}
+
+component Action inherits Rectangle {
+    in property <string> label;
+    in property <bool> strong;
+    callback clicked();
+    height: 44px;
+    width: text.preferred-width + 44px;
+    border-radius: 22px;
+    background: root.strong ? Theme.text : touch.has-hover ? #ffffff2e : #ffffff1f;
+    transform-scale-x: touch.pressed ? 0.97 : 1;
+    transform-scale-y: touch.pressed ? 0.97 : 1;
+    animate transform-scale-x, transform-scale-y { duration: Motion.instant; easing: Motion.ease-out; }
+    animate background { duration: Motion.fast; easing: Motion.ease-out; }
+    text := Text {
+        text: root.label;
+        color: root.strong ? Theme.bg : Theme.text;
+        font-size: Font.callout;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+export component RecapView inherits Rectangle {
+    in property <bool> open;
+    in property <length> inset-top;
+    in property <length> inset-bottom;
+    /// "2026", "diciembre de 2026".
+    in property <string> label;
+    in property <int> scene;
+    in property <int> scenes: 1;
+    /// Which scene it is: song, time, quiz, podium, race, clock, facts, persona, end.
+    in property <string> kind;
+    /// How long it stays; 0 waits for the user.
+    in property <duration> lasts: 7s;
+    in property <string> lead;
+    in property <string> figure;
+    in property <string> line;
+    in property <image> cover;
+    in property <bool> has-cover;
+    in property <image> backdrop;
+    in property <bool> has-backdrop;
+    /// The most vivid colour of the scene's cover, bright enough to draw with.
+    in property <color> tint: Theme.accent;
+    in property <[RecapSong]> songs;
+    in property <[RecapBar]> bars;
+    in property <[string]> laps;
+    in property <int> lap;
+    /// Listening in each hour, 0-1 of the busiest.
+    in property <[float]> hours;
+    in property <[RecapTrait]> traits;
+    /// The right option, and the one the user chose (-1: none yet).
+    in property <int> answer;
+    in property <int> picked: -1;
+    /// "Lista guardada…"
+    in property <string> notice;
+    callback next();
+    callback previous();
+    callback close();
+    callback pick(int);
+    callback go-lap(int);
+    callback play(int);
+    callback save-image();
+    callback save-list();
+
+    property <bool> narrow: root.width < 700px;
+    property <length> side: root.narrow ? 24px : max(64px, (root.width - 960px) / 2);
+    property <length> figure-size: root.narrow ? 64px : 112px;
+    property <float> done;
+    property <bool> held: stage.pressed && hold.elapsed;
+    changed scene => { root.done = 0; root.steering = false; }
+    changed open => { root.done = 0; }
+
+    visible: self.opacity > 0.01;
+    opacity: root.open ? 1 : 0;
+    animate opacity { duration: Motion.slow; easing: Motion.ease-out; }
+    background: Theme.bg;
+    clip: true;
+
+    // The colour of the scene is its cover, out of focus.
+    if root.has-backdrop: Image {
+        width: 100%;
+        height: 100%;
+        source: root.backdrop;
+        image-fit: ImageFit.cover;
+    }
+    Rectangle { background: @linear-gradient(160deg, root.tint.with-alpha(0.30) 0%, root.tint.with-alpha(0.06) 55%, root.tint.with-alpha(0) 100%); }
+    Rectangle { background: @linear-gradient(180deg, #0e0e1199 0%, #0e0e1180 45%, #0e0e11cc 100%); }
+
+    Timer {
+        interval: 33ms;
+        running: root.open && root.lasts > 0ms && !stage.pressed && root.done < 1;
+        triggered => {
+            root.done += 33ms / root.lasts;
+            if (root.done >= 1) { root.next(); }
+        }
+    }
+
+    // The race runs by itself until someone takes the track.
+    property <bool> steering;
+    Timer {
+        interval: 800ms;
+        running: root.open && root.kind == "race" && !root.steering && root.lap < root.laps.length - 1;
+        triggered => { root.go-lap(root.lap + 1); }
+    }
+
+    stage := TouchArea {
+        hold := Timer {
+            out property <bool> elapsed;
+            interval: 220ms;
+            running: stage.pressed && !self.elapsed;
+            triggered => { self.elapsed = true; }
+        }
+        clicked => {
+            // Letting go after a pause only resumes.
+            if (!hold.elapsed) {
+                if (self.mouse-x < self.width / 3) { root.previous(); }
+                // A question waits for its answer: a stray tap must not skip it.
+                else if (root.picked >= 0 || (root.kind != "quiz" && root.kind != "facts")) { root.next(); }
+            }
+            hold.elapsed = false;
+        }
+    }
+
+    // One segment per scene.
+    HorizontalLayout {
+        x: root.narrow ? 16px : 32px;
+        y: root.inset-top + 16px;
+        width: parent.width - 2 * self.x;
+        height: 3px;
+        spacing: 4px;
+        for i in root.scenes: Rectangle {
+            border-radius: 1.5px;
+            background: #ffffff33;
+            Rectangle {
+                x: 0;
+                width: parent.width * (i < root.scene ? 1 : i > root.scene ? 0 : root.lasts > 0ms ? min(1, root.done) : 1);
+                border-radius: 1.5px;
+                background: Theme.text;
+            }
+        }
+    }
+    Text {
+        x: root.narrow ? 16px : 32px;
+        y: root.inset-top + 32px;
+        text: root.label;
+        color: Theme.text;
+        font-size: Font.body;
+        font-weight: 600;
+    }
+    Rectangle {
+        x: parent.width - self.width - (root.narrow ? 8px : 24px);
+        y: root.inset-top + 22px;
+        width: 40px;
+        height: 40px;
+        border-radius: 20px;
+        background: shut.has-hover ? #ffffff24 : transparent;
+        Image { width: 20px; height: 20px; source: @image-url("icons/x.svg"); colorize: Theme.text; }
+        shut := TouchArea { mouse-cursor: pointer; clicked => { root.close(); } }
+    }
+
+    if root.notice != "" && root.kind == "end": Text {
+        x: root.side;
+        y: parent.height - root.inset-bottom - 48px;
+        width: parent.width - 2 * root.side;
+        text: root.notice;
+        color: Theme.text;
+        font-size: Font.body;
+        overflow: elide;
+    }
+
+    body := Rectangle {
+        x: root.side;
+        y: root.inset-top + 80px;
+        width: parent.width - 2 * root.side;
+        height: parent.height - self.y - root.inset-bottom - 32px;
+
+        // A song and what it meant: the first of the year, the forgotten one.
+        if root.kind == "song" && root.scene >= 0: VerticalLayout {
+            alignment: center;
+            spacing: Space.xxl;
+            Reveal {
+                height: art.side;
+                art := Art { x: 0; side: min(root.narrow ? 260px : 340px, body.height * 0.5); has: root.has-cover; source: root.cover; }
+            }
+            Reveal {
+                after: 90ms;
+                height: song-text.preferred-height;
+                song-text := VerticalLayout {
+                    spacing: Space.xs;
+                    Text { text: root.lead; color: Theme.text; opacity: 0.78; font-size: Font.headline; wrap: word-wrap; }
+                    Text { text: root.figure; color: Theme.text; font-size: root.narrow ? 34px : 52px; font-weight: 700; letter-spacing: -1px; wrap: word-wrap; }
+                    Text { text: root.line; color: Theme.text; opacity: 0.78; font-size: Font.headline; wrap: word-wrap; }
+                }
+            }
+        }
+
+        // One big number.
+        if root.kind == "time": VerticalLayout {
+            alignment: end;
+            padding-bottom: root.narrow ? 48px : 72px;
+            spacing: Space.md;
+            Reveal {
+                height: lead-text.preferred-height;
+                lead-text := Text { width: parent.width; text: root.lead; color: Theme.text; font-size: root.narrow ? Font.title : Font.display; font-weight: 600; wrap: word-wrap; }
+            }
+            Reveal {
+                after: 120ms;
+                height: root.figure-size * 1.05;
+                Text { x: 0; text: root.figure; color: Theme.text; font-size: root.figure-size; font-weight: 700; letter-spacing: root.narrow ? -2px : -4px; }
+            }
+            Reveal {
+                after: 260ms;
+                height: line-text.preferred-height;
+                line-text := Text { width: min(parent.width, 560px); x: 0; text: root.line; color: Theme.text; opacity: 0.78; font-size: Font.headline; wrap: word-wrap; }
+            }
+        }
+
+        // Guess by ear, and true or false: both are a question with options.
+        if root.kind == "quiz" || root.kind == "facts": VerticalLayout {
+            alignment: center;
+            spacing: Space.xxxl;
+            Reveal {
+                height: question.preferred-height;
+                question := VerticalLayout {
+                    spacing: Space.sm;
+                    Text { text: root.figure; color: Theme.text; font-size: root.narrow ? 30px : 44px; font-weight: 700; letter-spacing: -0.8px; wrap: word-wrap; }
+                    Text { text: root.picked < 0 ? root.lead : (root.picked == root.answer ? "Acertaste. " : "No era esa. ") + root.line; color: Theme.text; opacity: 0.78; font-size: Font.headline; wrap: word-wrap; }
+                }
+            }
+            VerticalLayout {
+                spacing: Space.sm;
+                for song[i] in root.songs: Reveal {
+                    after: 80ms + i * 60ms;
+                    height: 76px;
+                    option := Rectangle {
+                        property <bool> right: root.picked >= 0 && i == root.answer;
+                        property <bool> wrong: root.picked == i && i != root.answer;
+                        border-radius: Radius.lg;
+                        background: self.right ? Theme.text : option-touch.has-hover && root.picked < 0 ? #ffffff2e : #ffffff1a;
+                        opacity: root.picked >= 0 && !self.right ? 0.5 : 1;
+                        transform-scale-x: option-touch.pressed && root.picked < 0 ? 0.985 : 1;
+                        transform-scale-y: self.transform-scale-x;
+                        animate background, opacity { duration: Motion.base; easing: Motion.ease-out; }
+                        animate transform-scale-x { duration: Motion.instant; easing: Motion.ease-out; }
+                        HorizontalLayout {
+                            padding: 10px;
+                            padding-left: root.kind == "quiz" ? 10px : Space.xxl;
+                            padding-right: Space.xl;
+                            spacing: Space.lg;
+                            // The covers would give the answer away: they show after choosing.
+                            if root.kind == "quiz": Rectangle {
+                                width: 56px;
+                                Art { side: 56px; has: song.has-cover && root.picked >= 0; source: song.cover; }
+                                if root.picked < 0: Image { width: 24px; height: 24px; source: @image-url("icons/play.svg"); colorize: Theme.text; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: root.kind == "quiz" && root.picked < 0 ? "Fragmento " + (i + 1) : song.title;
+                                    color: option.right ? Theme.bg : Theme.text;
+                                    font-size: Font.headline;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                if root.kind == "quiz" && root.picked >= 0: Text {
+                                    text: song.artist + (song.note != "" ? "  ·  " + song.note : "");
+                                    color: option.right ? Theme.bg : Theme.text;
+                                    opacity: 0.75;
+                                    font-size: Font.body;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                        option-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            // In the quiz the first tap listens; the button beside it answers.
+                            clicked => { if (root.kind == "quiz" && root.picked < 0) { root.play(i); } else if (root.picked < 0) { root.pick(i); } else { root.next(); } }
+                        }
+                        if root.kind == "quiz" && root.picked < 0: Action {
+                            x: parent.width - self.width - Space.md;
+                            y: (parent.height - self.height) / 2;
+                            label: "Es esta";
+                            clicked => { root.pick(i); }
+                        }
+                    }
+                }
+            }
+            if root.picked >= 0: Reveal {
+                after: 200ms;
+                height: 44px;
+                Action { x: 0; label: "Seguir"; strong: true; clicked => { root.next(); } }
+            }
+        }
+
+        // The five songs. The first takes the room.
+        if root.kind == "podium": HorizontalLayout {
+            spacing: 48px;
+            if !root.narrow: VerticalLayout {
+                width: min(360px, body.width * 0.42);
+                alignment: center;
+                Reveal {
+                    height: self.width;
+                    Art { side: parent.width; has: root.has-cover; source: root.cover; }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: Space.xs;
+                Text { text: root.figure; color: Theme.text; font-size: root.narrow ? 30px : 40px; font-weight: 700; letter-spacing: -0.8px; wrap: word-wrap; }
+                Rectangle { height: Space.md; }
+                for song[i] in root.songs: Reveal {
+                    // From the fifth to the first.
+                    after: (root.songs.length - 1 - i) * 220ms;
+                    height: 68px;
+                    Rectangle {
+                        border-radius: Radius.md;
+                        background: podium-touch.has-hover ? #ffffff1f : transparent;
+                        HorizontalLayout {
+                            padding: Space.sm;
+                            spacing: Space.md;
+                            Text { width: 24px; text: i + 1; color: Theme.text; opacity: i == 0 ? 1 : 0.6; font-size: Font.title; font-weight: 700; vertical-alignment: center; }
+                            Art { side: 52px; has: song.has-cover; source: song.cover; }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Text { text: song.title; color: Theme.text; font-size: Font.callout; font-weight: 600; overflow: elide; }
+                                Text { text: song.artist + "  ·  " + song.note; color: Theme.text; opacity: 0.7; font-size: Font.footnote; overflow: elide; }
+                            }
+                        }
+                        podium-touch := TouchArea { mouse-cursor: pointer; clicked => { root.play(i); } }
+                    }
+                }
+            }
+        }
+
+        // The artists overtaking each other. Runs by itself; the track below moves it by hand.
+        if root.kind == "race": VerticalLayout {
+            alignment: center;
+            spacing: Space.xxxl;
+            // Who won is told when the race ends.
+            Text { text: root.lap < root.laps.length - 1 ? "¿Quién llegará primero?" : root.figure; color: Theme.text; font-size: root.narrow ? 30px : 44px; font-weight: 700; letter-spacing: -0.8px; wrap: word-wrap; }
+            track := Rectangle {
+                height: 5 * 60px;
+                for bar in root.bars: Rectangle {
+                    y: bar.place * 60px;
+                    height: 52px;
+                    animate y { duration: 420ms; easing: Motion.ease-in-out; }
+                    Rectangle {
+                        x: 0;
+                        y: 24px;
+                        width: max(8px, parent.width * bar.share);
+                        height: 24px;
+                        border-radius: Radius.xs;
+                        background: bar.place == 0 ? root.tint : #ffffff40;
+                        animate width { duration: 520ms; easing: Motion.ease-out; }
+                        animate background { duration: Motion.base; easing: Motion.ease-out; }
+                    }
+                    Text { x: 0; y: 0; width: parent.width * 0.7; text: bar.name; color: Theme.text; font-size: Font.callout; font-weight: 600; overflow: elide; }
+                    Text { x: parent.width * 0.7; y: 0; width: parent.width * 0.3; horizontal-alignment: right; text: bar.time; color: Theme.text; opacity: 0.75; font-size: Font.footnote; font-family: Font.mono; }
+                }
+            }
+            VerticalLayout {
+                spacing: Space.sm;
+                Text { text: root.laps[root.lap]; color: Theme.text; font-size: Font.headline; font-weight: 600; }
+                rail := Rectangle {
+                    height: 32px;
+                    Rectangle { height: 4px; border-radius: 2px; background: #ffffff33; }
+                    Rectangle {
+                        x: 0;
+                        height: 4px;
+                        width: parent.width * (root.lap / max(1, root.laps.length - 1));
+                        border-radius: 2px;
+                        background: Theme.text;
+                        animate width { duration: Motion.base; easing: Motion.ease-out; }
+                    }
+                    Rectangle {
+                        x: (parent.width - self.width) * (root.lap / max(1, root.laps.length - 1));
+                        width: 16px;
+                        height: 16px;
+                        border-radius: 8px;
+                        background: Theme.text;
+                        animate x { duration: Motion.base; easing: Motion.ease-out; }
+                    }
+                    drag := TouchArea {
+                        mouse-cursor: ew-resize;
+                        moved => { root.go-lap(clamp(round(self.mouse-x / self.width * (root.laps.length - 1)), 0, root.laps.length - 1)); }
+                        pointer-event(e) => {
+                            if (e.kind == PointerEventKind.down) { root.steering = true; root.go-lap(clamp(round(self.mouse-x / self.width * (root.laps.length - 1)), 0, root.laps.length - 1)); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // The day as a record: a groove for each hour, as long as its listening.
+        if root.kind == "clock": dial-page := Rectangle {
+            property <length> dial: min(root.narrow ? self.width : self.width * 0.52, self.height * (root.narrow ? 0.56 : 0.9));
+            dial-box := Rectangle {
+                x: root.narrow ? (parent.width - self.width) / 2 : 0;
+                y: root.narrow ? 0 : (parent.height - self.height) / 2;
+                width: dial-page.dial;
+                height: self.width;
+                border-radius: self.width / 2;
+                background: #0e0e1180;
+                for share[h] in root.hours: Rectangle {
+                    // Midnight on top, going round like a clock.
+                    property <angle> at: h * 15deg - 90deg + 7.5deg;
+                    property <length> reach: dial-box.width * (0.2 + 0.27 * share);
+                    Path {
+                        width: dial-box.width;
+                        height: dial-box.height;
+                        viewbox-width: self.width / 1px;
+                        viewbox-height: self.height / 1px;
+                        stroke: share > 0.8 ? root.tint : Theme.text;
+                        stroke-width: dial-box.width * 0.034;
+                        stroke-line-cap: round;
+                        opacity: 0.25 + 0.75 * share;
+                        MoveTo { x: dial-box.width / 2px + cos(at) * dial-box.width / 1px * 0.2; y: dial-box.width / 2px + sin(at) * dial-box.width / 1px * 0.2; }
+                        LineTo { x: dial-box.width / 2px + cos(at) * reach / 1px; y: dial-box.width / 2px + sin(at) * reach / 1px; }
+                    }
+                }
+                for mark[m] in ["0", "6", "12", "18"]: Text {
+                    property <angle> at: m * 90deg - 90deg;
+                    x: (parent.width - self.width) / 2 + cos(at) * parent.width * 0.475;
+                    y: (parent.height - self.height) / 2 + sin(at) * parent.width * 0.475;
+                    text: mark;
+                    color: Theme.text;
+                    opacity: 0.55;
+                    font-size: Font.caption;
+                    font-family: Font.mono;
+                }
+                Art { side: dial-box.width * 0.3; border-radius: self.width / 2; has: root.has-cover; source: root.cover; }
+            }
+            VerticalLayout {
+                x: root.narrow ? 0 : dial-page.dial + 56px;
+                y: root.narrow ? dial-page.dial + Space.xxl : (parent.height - self.preferred-height) / 2;
+                width: parent.width - self.x;
+                height: self.preferred-height;
+                spacing: Space.md;
+                Text { text: root.figure; color: Theme.text; font-size: root.narrow ? 28px : 40px; font-weight: 700; letter-spacing: -0.8px; wrap: word-wrap; }
+                for song[i] in root.songs: HorizontalLayout {
+                    spacing: Space.md;
+                    Text { width: 84px; text: song.note; color: Theme.text; opacity: 0.7; font-size: Font.footnote; vertical-alignment: center; }
+                    Text { text: song.title; color: Theme.text; font-size: Font.callout; font-weight: 600; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+                }
+            }
+        }
+
+        // The character, and the four measures that decide it.
+        if root.kind == "persona": VerticalLayout {
+            alignment: center;
+            spacing: root.narrow ? Space.xxl : 40px;
+            Reveal {
+                height: who.preferred-height;
+                who := VerticalLayout {
+                    spacing: Space.sm;
+                    Text { text: root.lead; color: Theme.text; opacity: 0.78; font-size: Font.headline; }
+                    Text { text: root.figure; color: Theme.text; font-size: root.narrow ? 44px : 80px; font-weight: 700; letter-spacing: root.narrow ? -1.2px : -2.6px; wrap: word-wrap; }
+                    Text { text: root.line; color: Theme.text; font-size: Font.headline; wrap: word-wrap; }
+                }
+            }
+            VerticalLayout {
+                spacing: Space.xl;
+                for measure[i] in root.traits: Reveal {
+                    after: 260ms + i * 70ms;
+                    height: 34px;
+                    Rectangle {
+                        Text { x: 0; y: 0; text: measure.low; color: Theme.text; opacity: 1 - 0.55 * measure.value; font-size: Font.footnote; font-weight: 600; }
+                        Text { x: parent.width - self.width; y: 0; text: measure.high; color: Theme.text; opacity: 0.45 + 0.55 * measure.value; font-size: Font.footnote; font-weight: 600; }
+                        Rectangle { x: 0; y: 25px; width: parent.width; height: 4px; border-radius: 2px; background: #ffffff33; }
+                        Rectangle { x: (parent.width - 14px) * clamp(measure.value, 0, 1); y: 20px; width: 14px; height: 14px; border-radius: 7px; background: Theme.text; }
+                    }
+                }
+            }
+        }
+
+        // What stays: a poster to keep and a list to play.
+        if root.kind == "end": VerticalLayout {
+            alignment: center;
+            spacing: Space.xxl;
+            Reveal {
+                height: end-text.preferred-height;
+                end-text := VerticalLayout {
+                    spacing: Space.sm;
+                    Text { text: root.figure; color: Theme.text; font-size: root.narrow ? 40px : 64px; font-weight: 700; letter-spacing: -1.6px; wrap: word-wrap; }
+                    Text { text: root.line; color: Theme.text; opacity: 0.78; font-size: Font.headline; wrap: word-wrap; }
+                }
+            }
+            Reveal {
+                after: 120ms;
+                height: root.narrow ? 96px : 148px;
+                HorizontalLayout {
+                    spacing: Space.md;
+                    alignment: start;
+                    for song[i] in root.songs: Art {
+                        side: root.narrow ? min(96px, (body.width - 4 * Space.md) / 5) : 148px;
+                        has: song.has-cover;
+                        source: song.cover;
+                    }
+                }
+            }
+            Reveal {
+                after: 220ms;
+                height: root.narrow ? 100px : 44px;
+                if root.narrow: VerticalLayout {
+                    spacing: Space.md;
+                    HorizontalLayout { alignment: start; Action { label: "Guardar la lista"; strong: true; clicked => { root.save-list(); } } }
+                    HorizontalLayout { alignment: start; Action { label: "Guardar imagen"; clicked => { root.save-image(); } } }
+                }
+                if !root.narrow: HorizontalLayout {
+                    alignment: start;
+                    spacing: Space.md;
+                    Action { label: "Guardar la lista"; strong: true; clicked => { root.save-list(); } }
+                    Action { label: "Guardar imagen"; clicked => { root.save-image(); } }
+                }
+            }
+        }
+    }
+}

@@ -18,9 +18,18 @@ pub fn init_roots(config: PathBuf, cache: PathBuf, data: PathBuf) -> Result<(), 
     ROOTS.set(Roots { config, cache, data }).map_err(|_| "paths::init_roots ya fue llamado".to_string())
 }
 
+/// Debug builds only: `KODA_HOME=<folder>` keeps everything (settings, lists, history, caches) in
+/// that folder, so trying things out never touches the user's own data.
+fn test_home() -> Option<PathBuf> {
+    cfg!(debug_assertions).then(|| std::env::var_os("KODA_HOME")).flatten().map(PathBuf::from)
+}
+
 pub fn config() -> PathBuf {
     if let Some(roots) = ROOTS.get() {
         return roots.config.clone();
+    }
+    if let Some(home) = test_home() {
+        return home.join("config").join("zuno-vlc");
     }
     dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc")
 }
@@ -29,12 +38,18 @@ pub fn cache() -> PathBuf {
     if let Some(roots) = ROOTS.get() {
         return roots.cache.clone();
     }
+    if let Some(home) = test_home() {
+        return home.join("cache").join("zuno-vlc");
+    }
     dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc")
 }
 
 pub fn data() -> PathBuf {
     if let Some(roots) = ROOTS.get() {
         return roots.data.clone();
+    }
+    if let Some(home) = test_home() {
+        return home.join("data").join("zuno-vlc");
     }
     dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("zuno-vlc")
 }

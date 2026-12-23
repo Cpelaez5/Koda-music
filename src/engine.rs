@@ -14,7 +14,7 @@ use crate::vlc::{self, Effects, MediaSource, Player, State};
 use crate::youtube;
 
 /// What to play. YouTube ids are resolved to a stream URL on the prepare thread.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Source {
     File(PathBuf),
     YouTube { id: String, prefer_opus: bool },

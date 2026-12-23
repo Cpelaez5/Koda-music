@@ -1,10 +1,10 @@
 import { Theme, Space, Radius, Font, Motion, Perf } from "design.slint";
 import {
-    AppWindow, Device, Spin, Ticker, Entry, Card, StatRow, MoodChip, HomeShelf, LyricLine, Param, ConnectHost,
+    AppWindow, Sound, Hear, Device, Karaoke, Spin, Ticker, Entry, Card, StatRow, MoodChip, HomeShelf, LyricLine, Param, ConnectHost,
     Icon, Cover, Marquee, EqualizerBars, VoiceCapsule, SpectrumBars
 } from "app.slint";
 
-export { AppWindow, Theme, Perf, Device, Spin, Entry, Card, StatRow, MoodChip, HomeShelf, LyricLine, Param, ConnectHost }
+export { AppWindow, Theme, Perf, Sound, Hear, Device, Karaoke, Spin, Entry, Card, StatRow, MoodChip, HomeShelf, LyricLine, Param, ConnectHost }
 
 // ---------------------------------------------------------------------------------------------
 // Dynamic Island: a frameless, transparent, always-on-top window holding a pill. At rest it shows
@@ -107,12 +107,14 @@ export component Island inherits Window {
     // same beat, so both share each redraw.
     changed playing => { Ticker.active = self.playing; }
     init => { Ticker.active = self.playing; }
+    // 15 frames a second were cheaper here, and it showed: the bars and the title moved in steps.
+    property <duration> beat: 33ms;
     Timer {
-        interval: 33ms;
+        interval: root.beat;
         running: (Ticker.active || (Spin.enabled && Spin.playing)) && !Perf.low;
         triggered => {
-            Ticker.now += 33ms;
-            if (Spin.enabled && Spin.playing) { Spin.angle += 2.4deg; }
+            Ticker.now += root.beat;
+            if (Spin.enabled && Spin.playing) { Spin.angle += 2.4deg * (root.beat / 33ms); }
         }
     }
 
@@ -320,6 +322,17 @@ export component MiniPlayer inherits Window {
     in property <bool> has-cover;
     in property <bool> playing;
     in property <float> progress;
+    /// Wheel or up/down arrows; the number shows for a moment.
+    in-out property <float> volume: 100;
+    in-out property <int> volume-changes;
+    in-out property <bool> volume-shown;
+    callback volume-changed(float);
+    function nudge-volume(by: float) {
+        root.volume = clamp(root.volume + by, 0, 200);
+        root.volume-changes += 1;
+        root.volume-shown = true;
+        root.volume-changed(root.volume);
+    }
     callback toggle-play();
     callback next();
     callback previous();
@@ -347,6 +360,8 @@ export component MiniPlayer inherits Window {
         key-pressed(event) => {
             if (event.text == " ") { root.toggle-play(); return accept; }
             if (event.text == Key.Escape) { root.restore(); return accept; }
+            if (event.text == Key.UpArrow) { root.nudge-volume(5); return accept; }
+            if (event.text == Key.DownArrow) { root.nudge-volume(-5); return accept; }
             reject
         }
     }
@@ -370,7 +385,9 @@ export component MiniPlayer inherits Window {
                     root.resized();
                     return accept;
                 }
-                reject
+                if (event.delta-y == 0px) { return reject; }
+                root.nudge-volume((event.delta-y > 0px ? 1 : -1) * (event.modifiers.shift ? 1 : 5));
+                accept
             }
             moved => {
                 if (self.pressed) {
@@ -460,6 +477,23 @@ export component MiniPlayer inherits Window {
                 opacity: root.shown-controls ? (grip.has-hover || root.resizing ? 0.95 : 0.6) : 0;
                 animate opacity { duration: Motion.fast; easing: Motion.ease-out; }
             }
+        }
+
+        // The volume, a moment after moving it.
+        Rectangle {
+            property <int> seen;
+            width: 76px;
+            height: 32px;
+            border-radius: 16px;
+            background: #000000b3;
+            opacity: root.volume-shown ? 1 : 0;
+            animate opacity { duration: Motion.fast; easing: Motion.ease-out; }
+            Timer {
+                interval: 900ms;
+                running: root.volume-shown;
+                triggered => { if (parent.seen == root.volume-changes) { root.volume-shown = false; } parent.seen = root.volume-changes; }
+            }
+            Text { text: root.volume <= 0 ? "Silencio" : round(root.volume) + " %"; color: #ffffff; font-size: Font.small; font-weight: 600; }
         }
 
         // Progress, always visible.

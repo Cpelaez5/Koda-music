@@ -336,7 +336,114 @@ pub fn is_private_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// This device's address on the home network. With a VPN on, the default route goes through the
+/// VPN, so the real network cards (wifi, cable) are asked first.
 pub fn local_lan_ip() -> Option<Ipv4Addr> {
+    lan_ips().into_iter().next().or_else(routed_ip)
+}
+
+/// How good an interface is for reaching other devices at home (0: not usable).
+fn lan_score(ip: Ipv4Addr, wifi: bool, wired: bool, gateway: bool) -> u8 {
+    if !ip.is_private() || !(wifi || wired) {
+        return 0;
+    }
+    // Virtual switches (Hyper-V, WSL, VirtualBox) look like cable but lead nowhere.
+    1 + if gateway { 4 } else { 0 } + if wifi { 1 } else { 0 }
+}
+
+/// Addresses on real network cards, best first.
+#[cfg(windows)]
+fn lan_ips() -> Vec<Ipv4Addr> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    const ETHERNET: u32 = 6;
+    const WIFI: u32 = 71;
+    const UP: i32 = 1;
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size = 16 * 1024u32;
+    let mut found: Vec<(u8, Ipv4Addr)> = Vec::new();
+    for _ in 0..3 {
+        // u64s keep the buffer aligned for the structures Windows writes in it.
+        let mut buffer = vec![0u64; size as usize / 8 + 1];
+        let first = buffer.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH;
+        // SAFETY: `size` is at most the buffer's length in bytes.
+        let status = unsafe { GetAdaptersAddresses(AF_INET as u32, flags, std::ptr::null(), first, &mut size) };
+        if status == ERROR_BUFFER_OVERFLOW {
+            continue;
+        }
+        if status != 0 {
+            break;
+        }
+        let mut adapter = first as *const IP_ADAPTER_ADDRESSES_LH;
+        // SAFETY: on success Windows filled a linked list that lives in `buffer`, which outlives
+        // this loop; every pointer followed is checked for null.
+        unsafe {
+            while let Some(a) = adapter.as_ref() {
+                if a.OperStatus == UP {
+                    let mut unicast = a.FirstUnicastAddress;
+                    while let Some(u) = unicast.as_ref() {
+                        let addr = u.Address.lpSockaddr;
+                        if !addr.is_null() && (*addr).sa_family == AF_INET {
+                            let raw = (*(addr as *const SOCKADDR_IN)).sin_addr.S_un.S_addr;
+                            let ip = Ipv4Addr::from(raw.to_ne_bytes());
+                            let score = lan_score(ip, a.IfType == WIFI, a.IfType == ETHERNET, !a.FirstGatewayAddress.is_null());
+                            if score > 0 {
+                                found.push((score, ip));
+                            }
+                        }
+                        unicast = u.Next;
+                    }
+                }
+                adapter = a.Next;
+            }
+        }
+        break;
+    }
+    found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    found.into_iter().map(|(_, ip)| ip).collect()
+}
+
+/// Addresses on real network cards, best first: wifi, its hotspot, then cable. A VPN is `tun…`,
+/// mobile data `rmnet…`/`ccmni…`: neither reaches the devices at home.
+#[cfg(target_os = "android")]
+fn lan_ips() -> Vec<Ipv4Addr> {
+    let mut found: Vec<(u8, Ipv4Addr)> = Vec::new();
+    // SAFETY: the list getifaddrs returns is valid until freeifaddrs; pointers are null-checked.
+    unsafe {
+        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut list) != 0 {
+            return Vec::new();
+        }
+        let mut next = list as *const libc::ifaddrs;
+        while let Some(i) = next.as_ref() {
+            let up = i.ifa_flags as i32 & libc::IFF_UP != 0;
+            if up && !i.ifa_name.is_null() && !i.ifa_addr.is_null() && (*i.ifa_addr).sa_family as i32 == libc::AF_INET {
+                let name = std::ffi::CStr::from_ptr(i.ifa_name).to_string_lossy();
+                let ip = Ipv4Addr::from((*(i.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr.to_ne_bytes());
+                let wifi = name.starts_with("wlan") || name.starts_with("swlan") || name.starts_with("ap");
+                let score = lan_score(ip, wifi, name.starts_with("eth"), name.starts_with("wlan"));
+                if score > 0 {
+                    found.push((score, ip));
+                }
+            }
+            next = i.ifa_next;
+        }
+        libc::freeifaddrs(list);
+    }
+    found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    found.into_iter().map(|(_, ip)| ip).collect()
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
+fn lan_ips() -> Vec<Ipv4Addr> {
+    Vec::new()
+}
+
+fn routed_ip() -> Option<Ipv4Addr> {
     // Connecting a UDP socket does not send packets; the OS routing table picks our primary LAN IP.
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("192.168.1.1:80").or_else(|_| sock.connect("10.0.0.1:80")).or_else(|_| sock.connect("1.1.1.1:80")).ok()?;
@@ -531,6 +638,8 @@ pub enum RpcRequest {
     Sync(SyncBundle),
     /// The current song's cover when it lives in a file on the PC (`RemoteState::cover_key`).
     GetCover,
+    /// The thumbnail of a queued song whose cover is in a file on the PC, by its key.
+    GetQueueCover(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -586,6 +695,9 @@ pub struct RemoteQueueEntry {
     pub playing: bool,
     pub yt_id: Option<String>,
     pub cover_url: Option<String>,
+    /// As `RemoteState::cover_key`, for `GetQueueCover`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_key: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1222,12 +1334,16 @@ pub fn normalize_addr(raw: &str) -> Result<SocketAddr, String> {
 
 /// Discovers Koda Windows hosts on the local Wi-Fi via UDP probe + unicast reply (`~650 ms`).
 pub fn discover_hosts() -> Vec<DiscoveredHost> {
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return Vec::new() };
+    // Bound to the wifi's own address when there is one: with a VPN on, a socket on "any address"
+    // would send the question into the VPN.
+    let lan = local_lan_ip();
+    let bound = lan.and_then(|ip| UdpSocket::bind((ip, 0)).ok());
+    let Some(sock) = bound.or_else(|| UdpSocket::bind("0.0.0.0:0").ok()) else { return Vec::new() };
     let _ = sock.set_broadcast(true);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(220)));
 
     let mut targets = vec![SocketAddr::from(([255, 255, 255, 255], DISCOVERY_UDP_PORT))];
-    if let Some(ip) = local_lan_ip() {
+    if let Some(ip) = lan {
         let oct = ip.octets();
         targets.push(SocketAddr::from(([oct[0], oct[1], oct[2], 255], DISCOVERY_UDP_PORT)));
     }
@@ -1706,6 +1822,7 @@ mod tests {
     fn bundle_sanitizer_strips_local_paths_and_unc_shares() {
         let dirty = SyncBundle {
             playlists: vec![Playlist {
+                unavailable: Vec::new(),
                 pinned: None,
                 renamed: false,
                 id: 1,
@@ -1778,6 +1895,7 @@ mod tests {
                 },
                 // A real cover is ~60-100 KB: it must fit the encrypted channel's limits.
                 RpcRequest::GetCover => RpcResponse::Cover { key: "k".into(), jpeg_b64: "A".repeat(140_000) },
+                RpcRequest::GetQueueCover(key) => RpcResponse::Cover { key, jpeg_b64: "B".repeat(40_000) },
             }),
         )
         .expect("bind ephemeral port");
@@ -1871,6 +1989,7 @@ mod tests {
                                         playing: i == start,
                                         yt_id: t.yt_id,
                                         cover_url: t.thumbnail,
+                                    cover_key: None,
                                     })
                                     .collect();
                             }
@@ -1885,6 +2004,7 @@ mod tests {
                                         playing: false,
                                         yt_id: t.yt_id,
                                         cover_url: t.thumbnail,
+                                    cover_key: None,
                                     })
                                     .collect();
                                 match mode {
@@ -1916,7 +2036,7 @@ mod tests {
                         RpcResponse::Ack(st.clone())
                     }
                     RpcRequest::Sync(b) => RpcResponse::Synced { bundle: b, summary: SyncCounts::default() },
-                    RpcRequest::GetCover => RpcResponse::Error("sin carátula".into()),
+                    RpcRequest::GetCover | RpcRequest::GetQueueCover(_) => RpcResponse::Error("sin carátula".into()),
                 }
             }),
         )

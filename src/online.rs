@@ -57,7 +57,7 @@ pub struct ArtistPage {
     pub fetched: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct OnlineList {
     pub name: String,
     pub subtitle: String,
@@ -201,6 +201,51 @@ pub fn artist(id: String, done: impl FnOnce(Result<ArtistPage, String>) + Send +
         },
         done,
     );
+}
+
+/// What Inicio shows of an artist: the saved page at once whatever its age (a stale one is renewed
+/// for the next time), and only without one, the network.
+pub fn artist_for_home(id: String, done: impl FnOnce(Result<ArtistPage, String>) + Send + 'static) {
+    let saved = std::fs::read(cache_file(&id)).ok().and_then(|b| serde_json::from_slice::<ArtistPage>(&b).ok());
+    let Some(page) = saved else { return artist(id, done) };
+    let stale = now().saturating_sub(page.fetched) >= ARTIST_TTL.as_secs();
+    done(Ok(page));
+    if stale {
+        artist(id, |_| {});
+    }
+}
+
+/// The same for the list behind «Selección rápida», renewed twice a day.
+pub fn list_for_home(target: Target, done: impl FnOnce(Result<OnlineList, String>) + Send + 'static) {
+    let id = match &target {
+        Target::Radio(id, _) | Target::Playlist(id) | Target::Album(id) | Target::SongRadio(id, _) | Target::Artist(id) => id.clone(),
+    };
+    let file = cache_named(&format!("list-{id}"));
+    let saved = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, OnlineList)>(&b).ok()).filter(|(_, list)| !list.tracks.is_empty());
+    let keep = move |list: &OnlineList| {
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(json) = serde_json::to_vec(&(now(), list)) {
+            let _ = std::fs::write(&file, json);
+        }
+    };
+    let Some((fetched, page)) = saved else {
+        return list(target, move |result| {
+            if let Ok(page) = &result {
+                keep(page);
+            }
+            done(result);
+        });
+    };
+    done(Ok(page));
+    if now().saturating_sub(fetched) >= EXPLORE_TTL.as_secs() {
+        list(target, move |result| {
+            if let Ok(page) = &result {
+                keep(page);
+            }
+        });
+    }
 }
 
 /// YouTube Music playlists for a genre (e.g. "Indie Rock").

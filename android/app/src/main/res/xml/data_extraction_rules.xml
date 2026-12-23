@@ -3,8 +3,12 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="root" path="app_webview/" />
+        <exclude domain="file" path="connect.json" />
+        <exclude domain="file" path="connect.json.tmp" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="root" path="app_webview/" />
+        <exclude domain="file" path="connect.json" />
+        <exclude domain="file" path="connect.json.tmp" />
     </device-transfer>
 </data-extraction-rules>
