@@ -5,14 +5,24 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
-/// The choices, in the order the queue panel shows them. `None` minutes: at the end of the song.
-const CHOICES: [(&str, Option<u64>); 6] =
-    [("15 minutos", Some(15)), ("30 minutos", Some(30)), ("45 minutos", Some(45)), ("1 hora", Some(60)), ("2 horas", Some(120)), ("Al terminar la canción", None)];
+/// When the music stops.
+#[derive(Clone, Copy, PartialEq)]
+enum When {
+    Minutes(u64),
+    /// This song is the last.
+    Song,
+    /// The last song of the queue is, even if it was set to repeat.
+    List,
+}
+
+/// The choices, in the order they are shown (`PlayTools` in app.slint has their names).
+const CHOICES: [When; 7] = [When::Minutes(15), When::Minutes(30), When::Minutes(45), When::Minutes(60), When::Minutes(120), When::Song, When::List];
 const FADE: Duration = Duration::from_secs(12);
 
 pub(crate) struct Sleep {
     choice: usize,
-    /// `None`: when the song ends.
+    when: When,
+    /// For `Minutes`.
     until: Option<Instant>,
 }
 
@@ -28,9 +38,13 @@ impl App {
     /// `choice` 0 turns it off.
     pub(crate) fn set_sleep(&mut self, choice: i32) {
         let fading = self.sleep_level() < 1.0;
-        self.sleep = usize::try_from(choice - 1).ok().and_then(|i| CHOICES.get(i).map(|c| (i, c.1))).map(|(i, minutes)| Sleep {
+        self.sleep = usize::try_from(choice - 1).ok().and_then(|i| CHOICES.get(i).map(|c| (i, *c))).map(|(i, when)| Sleep {
             choice: i + 1,
-            until: minutes.map(|m| Instant::now() + Duration::from_secs(m * 60)),
+            when,
+            until: match when {
+                When::Minutes(m) => Some(Instant::now() + Duration::from_secs(m * 60)),
+                When::Song | When::List => None,
+            },
         });
         if fading {
             self.sleep_volume(1.0);
@@ -48,16 +62,24 @@ impl App {
     }
 
     pub(crate) fn sleeps_after_song(&self) -> bool {
-        self.sleep.as_ref().is_some_and(|s| s.until.is_none())
+        match self.sleep.as_ref().map(|s| s.when) {
+            Some(When::Song) => true,
+            Some(When::List) => self.index.is_some() && self.index == self.order.last().copied(),
+            _ => false,
+        }
+    }
+
+    /// The queue plays once, whatever «repetir» says: it is waiting for its end.
+    pub(crate) fn sleeps_after_list(&self) -> bool {
+        self.sleep.as_ref().is_some_and(|s| s.when == When::List)
     }
 
     pub(crate) fn push_sleep(&self) {
         let Some(ui) = self.ui() else { return };
-        let off = if self.sleep.is_some() { "Cancelar" } else { "Apagar la música" };
-        ui.set_sleep_options(strings(std::iter::once(off).chain(CHOICES.iter().map(|c| c.0)).map(String::from)));
         ui.set_sleep_choice(self.sleep.as_ref().map_or(0, |s| s.choice as i32));
         ui.set_sleep_text(match &self.sleep {
             None => SharedString::new(),
+            Some(Sleep { when: When::List, .. }) => "Se apaga al terminar la lista".into(),
             Some(Sleep { until: None, .. }) => "Se apaga al terminar la canción".into(),
             Some(Sleep { until: Some(at), .. }) => left(at.saturating_duration_since(Instant::now())).into(),
         });
@@ -77,6 +99,7 @@ impl App {
     fn sleep_tick(&mut self) {
         let level = self.sleep_level();
         if level <= 0.0 {
+            self.jam_hold();
             self.engine.send(Command::Pause);
             self.sleep = None;
             self.sleep_timer.stop();
@@ -90,6 +113,7 @@ impl App {
 
     /// The song ended and the timer was waiting for that.
     pub(crate) fn sleep_now(&mut self) {
+        self.jam_hold();
         self.sleep = None;
         self.sleep_timer.stop();
         self.push_sleep();

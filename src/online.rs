@@ -6,7 +6,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rustypipe::model::{AlbumItem, AlbumType, ArtistItem, MusicPlaylistItem, Thumbnail, TrackItem};
+use rustypipe::model::{AlbumItem, AlbumType, ArtistItem, MusicPlaylistItem, Thumbnail, TrackItem, VideoItem};
+use rustypipe::param::search_filter::{ItemType, SearchFilter};
 use serde::{Deserialize, Serialize};
 
 use crate::youtube::{self, YtTrack};
@@ -36,7 +37,11 @@ pub struct Card {
 
 #[derive(Clone, Debug, Default)]
 pub struct SearchAll {
+    /// YouTube Music's songs, and apart from them plain YouTube videos.
     pub tracks: Vec<YtTrack>,
+    pub videos: Vec<YtTrack>,
+    /// The videos are what was most likely asked for.
+    pub on_videos: bool,
     pub artists: Vec<Card>,
     pub playlists: Vec<Card>,
 }
@@ -139,19 +144,64 @@ pub fn search(text: String, done: impl FnOnce(Result<SearchAll, String>) + Send 
         async move {
             let yt = youtube::get()?;
             let query = yt.client.query();
-            let (tracks, artists, playlists) = tokio::join!(
+            let only_videos = SearchFilter::new().item_type(ItemType::Video);
+            let (tracks, videos, artists, playlists) = tokio::join!(
                 query.music_search_tracks(&text),
+                query.search_filter::<VideoItem, _>(&text, &only_videos),
                 query.music_search_artists(&text),
                 query.music_search_playlists(&text, false),
             );
+            let videos: Vec<YtTrack> = videos.map(|r| r.items.items.into_iter().filter_map(video).collect()).unwrap_or_default();
+            let songs: Vec<YtTrack> = match tracks {
+                Ok(found) => found.items.items.into_iter().map(track).collect(),
+                Err(_) if !videos.is_empty() => Vec::new(),
+                Err(error) => return Err(error.to_string()),
+            };
             Ok(SearchAll {
-                tracks: tracks.map_err(|e| e.to_string())?.items.items.into_iter().map(track).collect(),
+                on_videos: sounds_like_a_video(&text, &songs, &videos),
+                tracks: songs,
+                videos,
                 artists: artists.map(|r| r.items.items.into_iter().take(10).map(artist_card).collect()).unwrap_or_default(),
                 playlists: playlists.map(|r| r.items.items.into_iter().take(12).map(playlist_card).collect()).unwrap_or_default(),
             })
         },
         done,
     );
+}
+
+/// A plain YouTube video as a song. Not what cannot be listened to as one.
+fn video(item: VideoItem) -> Option<YtTrack> {
+    if item.is_live || item.is_upcoming || item.is_short {
+        return None;
+    }
+    Some(YtTrack {
+        duration: f64::from(item.duration?),
+        thumbnail: best(&item.thumbnail),
+        artist: item.channel.map(|c| c.name.trim_end_matches(" - Topic").to_string()).unwrap_or_default(),
+        id: item.id,
+        title: item.name,
+        album: String::new(),
+        artist_id: None,
+    })
+}
+
+/// What was typed is the name of a video more than of any song. YouTube Music only knows what is
+/// published as music: covers, game music or live takes someone uploaded are plain videos.
+fn sounds_like_a_video(query: &str, songs: &[YtTrack], videos: &[YtTrack]) -> bool {
+    let asked = words(query);
+    // How much of what was typed is in the title and artist of the best of the first ones.
+    let best = |list: &[YtTrack]| {
+        let says = |t: &YtTrack| {
+            let has = words(&format!("{} {}", t.title, t.artist));
+            asked.iter().filter(|w| has.contains(*w)).count() as f32 / asked.len().max(1) as f32
+        };
+        list.iter().take(5).map(says).fold(0.0, f32::max)
+    };
+    !videos.is_empty() && (songs.is_empty() || asked.len() > 1 && best(videos) >= 0.6 && best(videos) > best(songs) + 0.15)
+}
+
+fn words(text: &str) -> std::collections::HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric()).map(plain).filter(|w| !w.is_empty()).collect()
 }
 
 fn cache_file(id: &str) -> PathBuf {
@@ -346,6 +396,33 @@ pub fn find_artist(name: String, done: impl FnOnce(Result<Option<(String, Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_only_videos_have_opens_the_videos() {
+        let t = |title: &str, artist: &str| YtTrack {
+            id: String::new(), title: title.into(), artist: artist.into(), album: String::new(), duration: 200.0, thumbnail: None, artist_id: None,
+        };
+        let game = "F-Zero GX/AX Music: Paper Engine (Outer Space)";
+        assert!(sounds_like_a_video(game, &[t("Paper Engine", "Someone"), t("Outer Space", "Other")], &[t(game, "A channel")]));
+        assert!(!sounds_like_a_video("coldplay clocks", &[t("Clocks", "Coldplay")], &[t("Coldplay - Clocks (Live)", "Coldplay")]));
+        assert!(!sounds_like_a_video("clocks", &[t("Reloj", "x")], &[t("Clocks", "y")]));
+        assert!(sounds_like_a_video("clocks", &[], &[t("Clocks", "y")]));
+        assert!(!sounds_like_a_video("clocks", &[], &[]));
+    }
+
+    /// Asks YouTube once: `cargo test --lib finds_a_plain_video -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn finds_a_plain_video() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        search("F-Zero GX/AX Music: Paper Engine (Outer Space)".into(), move |r| drop(tx.send(r)));
+        let found = rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+        println!("opens the videos: {}", found.on_videos);
+        for t in found.tracks.iter().take(3).chain(found.videos.iter().take(4)) {
+            println!("{} | {} | {} | {}", t.id, t.title, t.artist, t.duration);
+        }
+        assert!(found.on_videos && found.videos.iter().take(3).any(|t| t.id == "KmC5RbdomN8"));
+    }
 
     #[test]
     fn follower_counts_read_naturally() {

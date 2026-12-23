@@ -1,5 +1,5 @@
 import { ListView, LineEdit, ScrollView } from "std-widgets.slint";
-import { Field, Picker } from "controls.slint";
+import { Field, Picker, Typing } from "controls.slint";
 import { Theme, Space, Radius, Font, Motion, Breakpoint, Perf, Sound, Hear } from "design.slint";
 import { Orbit } from "orbit.slint";
 import { RecapView, RecapSong, RecapBar, RecapTrait } from "recap.slint";
@@ -1071,6 +1071,156 @@ component EffectSection inherits VerticalLayout {
             if !p.advanced || root.fine-open: ParamRow { param: p; changed(v) => { root.changed(i, v); } }
         }
         if root.has-fine: FineToggle { open <=> root.fine-open; }
+    }
+}
+
+// How the others see this person. Kept when they stop writing (every letter would rebuild it).
+export global Initial {
+    pure callback of(string) -> string;
+}
+
+component JamName inherits VerticalLayout {
+    in property <string> hint: "Tu nombre en la sala";
+    in property <string> value;
+    in property <bool> phone;
+    callback renamed(string);
+    name := Field {
+        placeholder-text: root.hint;
+        touch: root.phone;
+        init => { self.text = root.value; }
+        edited(text) => { root.renamed(text); }
+    }
+}
+
+// One choice of `PlayTools`: they share the row.
+component ToolChoice inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    callback clicked();
+    height: Device.touch ? 44px : 36px;
+    horizontal-stretch: 1;
+    min-width: name.preferred-width + 12px;
+    border-radius: Radius.sm;
+    background: root.selected ? Theme.accent : area.pressed ? Theme.line : area.has-hover ? Theme.line : Theme.hover;
+    animate background { duration: Motion.fast; easing: Motion.ease-out; }
+    accessible-role: button;
+    accessible-label: root.label;
+    area := TouchArea { clicked => { root.clicked(); } }
+    name := Text { text: root.label; color: root.selected ? Theme.on-accent : Theme.text; font-size: Font.small; font-weight: 600; }
+}
+
+// The timer that stops the music and the stretch that repeats. Over the button that opens it on a
+// computer, a sheet from the bottom on a phone. It stays open: a stretch is marked while listening.
+component PlayTools inherits Rectangle {
+    in-out property <bool> open;
+    in property <bool> phone;
+    in property <length> bottom;
+    in property <bool> has-now;
+    in property <bool> jam;
+    in property <int> sleep-choice;
+    in property <string> sleep-text;
+    in property <string> stretch-text;
+    in property <string> stretch-label;
+    callback sleep(int);
+    callback mark();
+    // Pressing the one already set takes it off.
+    function choose(choice: int) { root.sleep(root.sleep-choice == choice ? 0 : choice); }
+    x: 0;
+    y: 0;
+    width: 100%;
+    height: 100%;
+    visible: self.opacity > 0.01;
+    opacity: root.open ? 1 : 0;
+    animate opacity { duration: root.open ? Motion.base : Motion.fast; easing: Motion.ease-out; }
+    background: root.phone ? Theme.scrim : transparent;
+    TouchArea { clicked => { root.open = false; } }
+    card := Rectangle {
+        width: root.phone ? parent.width : 348px;
+        height: box.preferred-height;
+        x: root.phone ? 0px : parent.width - self.width - Space.lg;
+        y: parent.height - self.height - (root.phone ? 0px : root.bottom + Space.sm) + (root.open ? 0px : root.phone ? self.height : 8px);
+        animate y { duration: root.open ? Motion.base : Motion.fast; easing: Motion.ease-out; }
+        background: Theme.raised;
+        border-top-left-radius: Radius.xl;
+        border-top-right-radius: Radius.xl;
+        border-bottom-left-radius: root.phone ? 0px : Radius.xl;
+        border-bottom-right-radius: root.phone ? 0px : Radius.xl;
+        border-width: root.phone ? 0px : 1px;
+        border-color: Theme.line;
+        TouchArea { }
+        box := VerticalLayout {
+            padding: Space.lg;
+            padding-bottom: Space.lg + (root.phone ? root.bottom : 0px);
+            spacing: Space.md;
+            HorizontalLayout {
+                spacing: Space.sm;
+                Text { text: "Apagar la música"; color: Theme.text; font-size: Font.callout; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                if root.sleep-choice > 0: Button { label: "Cancelar"; clicked => { root.sleep(0); } }
+            }
+            Text {
+                text: root.sleep-text != "" ? root.sleep-text : "Baja el volumen poco a poco antes de parar.";
+                color: root.sleep-text != "" ? Theme.accent : Theme.muted;
+                font-size: Font.small;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                for name[i] in ["15 min", "30", "45", "1 h", "2 h"]: ToolChoice { label: name; selected: root.sleep-choice == i + 1; clicked => { root.choose(i + 1); } }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                ToolChoice { label: "Al terminar la canción"; selected: root.sleep-choice == 6; clicked => { root.choose(6); } }
+                ToolChoice { label: "Al terminar la lista"; selected: root.sleep-choice == 7; clicked => { root.choose(7); } }
+            }
+            if root.has-now && !root.jam: Rectangle { height: 1px; background: Theme.line; }
+            if root.has-now && !root.jam: HorizontalLayout {
+                spacing: Space.md;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: Space.xxs;
+                    horizontal-stretch: 1;
+                    Text { text: "Repetir un tramo"; color: Theme.text; font-size: Font.callout; font-weight: 700; }
+                    Text {
+                        text: root.stretch-text != "" ? root.stretch-text : "Marca el inicio y el final.";
+                        color: root.stretch-text != "" ? Theme.accent : Theme.muted;
+                        font-size: Font.small;
+                        wrap: word-wrap;
+                    }
+                }
+                VerticalLayout { alignment: center; Button { label: root.stretch-label; primary: root.stretch-text != "" && root.stretch-label == "Marcar final"; clicked => { root.mark(); } } }
+            }
+        }
+    }
+}
+
+// One effect in the list: its name, what it is doing, and its switch. The rest of the row opens it.
+component EffectRow inherits Rectangle {
+    in property <string> name;
+    in property <string> status;
+    in property <bool> on;
+    in property <bool> has-switch;
+    callback open();
+    callback toggled(bool);
+    height: Device.touch ? 60px : 50px;
+    border-radius: Radius.sm;
+    background: area.pressed ? Theme.hover : area.has-hover ? Theme.raised : transparent;
+    animate background { duration: Motion.fast; easing: Motion.ease-out; }
+    accessible-role: button;
+    accessible-label: root.name + ". " + root.status;
+    area := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.open(); } }
+    HorizontalLayout {
+        padding-left: Space.sm;
+        padding-right: Space.sm;
+        spacing: Space.sm;
+        VerticalLayout {
+            alignment: center;
+            spacing: 1px;
+            horizontal-stretch: 1;
+            Text { text: root.name; color: Theme.text; font-size: Font.body; font-weight: 600; overflow: elide; }
+            Text { text: root.status; color: root.on ? Theme.accent : Theme.muted; font-size: Font.small; overflow: elide; }
+        }
+        if root.has-switch: VerticalLayout { alignment: center; Switch { checked: root.on; toggled(on) => { root.toggled(on); } } }
+        VerticalLayout { alignment: center; Icon { source: @image-url("icons/caret-right.svg"); width: 16px; height: 16px; tint: Theme.faint; } }
     }
 }
 
@@ -3324,6 +3474,9 @@ component VoiceSettings inherits VerticalLayout {
 component SettingsView inherits PageScroll {
     in-out property <int> tab;
     changed tab => { root.content-y = 0px; }
+    /// How others see you: in a room, for now.
+    in property <string> profile-name;
+    callback profile-renamed(string);
     in property <bool> desktop: true;
     in property <bool> visualizer-available: true;
     in property <bool> voice-available: true;
@@ -3686,6 +3839,31 @@ component SettingsView inherits PageScroll {
         }
         if root.tab == 10: VerticalLayout {
             spacing: 22px;
+            Rectangle {
+                border-radius: Radius.lg;
+                background: Theme.raised;
+                HorizontalLayout {
+                    padding: Space.lg;
+                    spacing: Space.lg;
+                    VerticalLayout {
+                        alignment: start;
+                        Rectangle {
+                            width: 64px;
+                            height: 64px;
+                            border-radius: self.width / 2;
+                            background: root.profile-name == "" ? Theme.hover : Theme.accent;
+                            Text { text: root.profile-name == "" ? "?" : Initial.of(root.profile-name); color: root.profile-name == "" ? Theme.muted : Theme.on-accent; font-size: Font.title; font-weight: 700; }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: Space.sm;
+                        horizontal-stretch: 1;
+                        Text { text: "Tu perfil"; color: Theme.text; font-size: Font.headline; font-weight: 700; }
+                        JamName { value: root.profile-name; phone: !root.desktop; hint: "Tu nombre"; renamed(text) => { root.profile-renamed(text); } }
+                        Text { text: "Así te ven los demás cuando escuchan contigo. Se queda en este equipo hasta que entras en una sala."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                    }
+                }
+            }
             ytm-card := Rectangle {
                 property <bool> narrow: self.width < 520px;
                 border-radius: Radius.lg;
@@ -4538,6 +4716,8 @@ component BigPicture inherits Rectangle {
     /// Phone: the queue and the effects, opened from here (they show over Big Picture).
     callback open-queue();
     callback open-effects();
+    callback open-tools();
+    in property <bool> tools-on;
     callback play-up-next(int);
     /// Lyrics in place of the up-next list (wide) or of the cover (narrow).
     in property <bool> show-lyrics;
@@ -4610,6 +4790,12 @@ component BigPicture inherits Rectangle {
     }
     // Readable text over any scene: darker toward the bottom, where the queue and controls are.
     if root.scene-on: Rectangle { background: @linear-gradient(180deg, #00000026 0%, #00000059 55%, #000000a6 100%); }
+    // Words cross the whole scene, bright parts included. Without them it shines as it is.
+    if root.scene-on: Rectangle {
+        background: #000000;
+        opacity: root.show-lyrics && root.lyrics-lines.length > 0 ? 0.48 : root.info-shown ? 0.3 : 0;
+        animate opacity { duration: Perf.low ? 0ms : Motion.crossfade; easing: ease-in-out; }
+    }
 
     // Animated wallpaper: the backdrop dims a little more so the page stays readable.
     if root.orbit: Rectangle { background: #00000059; }
@@ -4957,6 +5143,7 @@ component BigPicture inherits Rectangle {
                 spacing: Space.sm;
                 if !root.desktop: IconButton { icon: @image-url("icons/queue.svg"); size: 40px; tint: Theme.text; clicked => { root.wake(); root.open-queue(); } }
                 if !root.desktop: IconButton { icon: @image-url("icons/sliders-horizontal.svg"); size: 40px; tint: Theme.text; clicked => { root.wake(); root.open-effects(); } }
+                IconButton { icon: @image-url("icons/timer.svg"); size: root.desktop ? 36px : 40px; tint: Theme.text; active: root.tools-on; clicked => { root.wake(); root.open-tools(); } }
                 IconButton { icon: @image-url("icons/lyrics.svg"); size: root.desktop ? 36px : 40px; tint: Theme.text; active: root.show-lyrics; clicked => { root.wake(); root.toggle-lyrics(); } }
                 // Full screen or the simplified view in a window (remembered).
                 if root.desktop: IconButton {
@@ -4993,6 +5180,9 @@ export component AppWindow inherits Window {
     in property <string> action-label;
     in property <bool> searchable;
     in property <string> search-hint: "Buscar en tu biblioteca";
+    // Results of a search online: -1 none, 0 songs (YouTube Music), 1 videos (YouTube).
+    in property <int> search-side: -1;
+    callback search-side-changed(int);
     in-out property <string> search-text;
     in property <image> header-cover;
     in property <bool> has-header-cover;
@@ -5155,13 +5345,17 @@ export component AppWindow inherits Window {
     in property <bool> set-skip-talk;
     in property <bool> set-sound-per-output;
     // Sleep timer (src/sleep.rs): the choices, the one set, and "Se apaga en 23 min".
-    in property <[string]> sleep-options;
-    in-out property <int> sleep-choice;
+    in property <int> sleep-choice;
     in property <string> sleep-text;
     callback sleep-changed(int);
     in property <string> stretch-text;
     in property <string> stretch-label: "Marcar inicio";
     callback mark-stretch();
+    /// Where the repeated stretch is, 0..1 of the song (-1: not marked).
+    in property <float> stretch-from: -1;
+    in property <float> stretch-to: -1;
+    /// The timer and the stretch: a small panel of their own (`PlayTools`).
+    in-out property <bool> tools-open: false;
     /// Ctrl+K: go to anything, or do it, from the keyboard.
     in-out property <bool> palette-open;
     in property <[PaletteRow]> palette-rows;
@@ -5240,6 +5434,26 @@ export component AppWindow inherits Window {
     callback import-playlist-url(string);
     callback export-playlist();
     callback queue-clear();
+    // «Escuchar juntos»: the room this Koda is in.
+    in property <bool> jam-on;
+    in property <bool> jam-leads;
+    in property <bool> jam-all-control;
+    in property <string> jam-status;
+    in property <string> jam-people;
+    in property <string> jam-name;
+    callback jam-start();
+    callback jam-join(string);
+    callback jam-leave();
+    callback jam-end();
+    callback jam-invite();
+    callback jam-share();
+    /// An invitation that came from outside waits for an answer.
+    in property <bool> jam-pending;
+    callback jam-answer(bool);
+    in property <image> jam-qr;
+    callback jam-show-qr();
+    callback jam-rename(string);
+    callback jam-control-toggled(bool);
     in property <string> library-roots;
     in property <color> app-color: #2dd4bf;
     in property <bool> set-windows-accent;
@@ -5310,7 +5524,12 @@ export component AppWindow inherits Window {
 
     // Effects (applied and saved as they change)
     in-out property <bool> effects-open: false;
-    in-out property <int> effects-tab: 0;
+    /// The effect on show, in the order of the list (-1: the list of all of them).
+    in-out property <int> effects-page: -1;
+    /// What each one is doing, or what it is for while it is off.
+    in property <[string]> effects-status;
+    in property <bool> rate-changed;
+    property <bool> deleting-profile: false;
     in property <[string]> eq-presets;
     /// 0 = "Personalizado" (the user's own curve), then VLC's presets.
     in-out property <int> eq-preset-index: 0;
@@ -5467,7 +5686,8 @@ export component AppWindow inherits Window {
     property <bool> in-library: root.library-any && !root.detail;
     property <bool> library-detail: root.library-any && root.detail;
     property <string> library-page: "songs";
-    changed page => { if (root.library-any) { root.library-page = root.page; } }
+    changed page => { Typing.over += 1; if (root.library-any) { root.library-page = root.page; } }
+    changed big-picture => { Typing.over += 1; }
     in property <image> big-cover-a;
     in property <image> big-cover-b;
     in property <image> backdrop-a;
@@ -5534,6 +5754,7 @@ export component AppWindow inherits Window {
             if (event.text == Key.RightArrow && event.modifiers.control) { root.next(); return accept; }
             if (event.text == Key.LeftArrow && event.modifiers.control) { root.previous(); return accept; }
             if (event.text == "l" && event.modifiers.control) { root.queue-open = !root.queue-open; return accept; }
+            if (event.text == Key.Escape && root.tools-open) { root.tools-open = false; return accept; }
             if (event.text == Key.Escape && Hear.state != 0) { Hear.close(); return accept; }
             if (event.text == "k" && event.modifiers.control && !event.modifiers.alt) { root.palette-search(""); root.palette-open = true; return accept; }
             if (event.text == "m" && event.modifiers.control) { root.mini-player(); return accept; }
@@ -5700,7 +5921,7 @@ export component AppWindow inherits Window {
                             min-width: self.fills-bar ? 120px : self.fixed;
                             preferred-width: self.fills-bar ? 180px : self.fixed;
                             max-width: self.fills-bar ? 100000px : self.fixed;
-                            placeholder-text: root.tiny ? "Buscar" : root.search-hint;
+                            placeholder-text: root.tiny && !self.fills-bar ? "Buscar" : root.search-hint;
                             icon: @image-url("icons/magnifying-glass.svg");
                             has-icon: true;
                             touch: root.touch;
@@ -5727,6 +5948,19 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    if root.search-side >= 0: HorizontalLayout {
+                        height: 34px;
+                        spacing: Space.sm;
+                        alignment: start;
+                        Pill { y: (parent.height - self.height) / 2; label: "Canciones"; selected: root.search-side == 0; clicked => { root.search-side-changed(0); } }
+                        Pill { y: (parent.height - self.height) / 2; label: "Vídeos"; selected: root.search-side == 1; clicked => { root.search-side-changed(1); } }
+                        Text {
+                            text: root.search-side == 1 ? "de YouTube" : "de YouTube Music";
+                            color: Theme.muted;
+                            font-size: Font.small;
+                            vertical-alignment: center;
+                        }
+                    }
                     if root.in-library: Flickable {
                         height: 34px;
                         content-width: max(self.width, library-tabs.preferred-width);
@@ -5888,6 +6122,8 @@ export component AppWindow inherits Window {
 
                     if root.page == "settings": SettingsView {
                         tab <=> root.settings-tab;
+                        profile-name: root.jam-name;
+                        profile-renamed(text) => { root.jam-rename(text); }
                         vertical-stretch: 1;
                         desktop: root.desktop;
                         visualizer-available: root.visualizer-available;
@@ -6051,7 +6287,7 @@ export component AppWindow inherits Window {
                         tab: root.shelf-tab;
                         tile: root.shelf-tile;
                         tab-changed(i) => { root.shelf-tab-changed(i); }
-                        activate(i) => { root.activate-shelf(i); }
+                        activate(i) => { Typing.over += 1; root.activate-shelf(i); }
                         action(i, a) => { root.shelf-action(i, a); }
                     }
                     if root.grid-mode && root.cards.length > 0: Rectangle {
@@ -6070,10 +6306,10 @@ export component AppWindow inherits Window {
                             strip-tab: root.shelf-tab;
                             strip-tile: root.shelf-tile;
                             strip-tab-changed(i) => { root.shelf-tab-changed(i); }
-                            strip-activate(i) => { root.activate-shelf(i); }
+                            strip-activate(i) => { Typing.over += 1; root.activate-shelf(i); }
                             strip-action(i, a) => { root.shelf-action(i, a); }
                             playlists: root.playlist-names;
-                            activate(i) => { root.activate-card(i); }
+                            activate(i) => { Typing.over += 1; root.activate-card(i); }
                             action(i, a) => { root.card-action(i, a); }
                             add-to-playlist(i, p) => { root.card-to-playlist(i, p); }
                         }
@@ -6112,7 +6348,7 @@ export component AppWindow inherits Window {
                             playlists: root.playlist-names;
                             in-playlist: root.page == "playlist";
                             offer-download: !root.set-auto-save;
-                            activate(i) => { root.activate(i); }
+                            activate(i) => { Typing.over += 1; root.activate(i); }
                             action(i, a) => { root.row-action(i, a); }
                             add-to-playlist(i, p) => { root.row-to-playlist(i, p); }
                         }
@@ -6168,7 +6404,7 @@ export component AppWindow inherits Window {
                             horizontal-stretch: 1;
                             overflow: elide;
                         }
-                        if !qpanel.rail && root.queue-entries.length > 1: Button {
+                        if !qpanel.rail && !root.jam-on && root.queue-entries.length > 1: Button {
                             label: "Vaciar";
                             clicked => { root.queue-clear(); }
                         }
@@ -6177,6 +6413,83 @@ export component AppWindow inherits Window {
                             clicked => { root.toggle-queue-compact(); }
                         }
                         if !qpanel.rail: IconButton { icon: @image-url("icons/x.svg"); clicked => { root.queue-open = false; } }
+                    }
+                    if !qpanel.rail && !root.connect-remote-active: jam-box := Rectangle {
+                        // As tall as what it says: the list takes the rest.
+                        vertical-stretch: 0;
+                        property <bool> open: false;
+                        property <bool> qr: false;
+                        background: root.jam-on || root.jam-pending || self.open ? Theme.surface : transparent;
+                        border-width: root.jam-on || root.jam-pending || self.open ? 1px : 0px;
+                        border-color: Theme.line;
+                        border-radius: Radius.md;
+                        VerticalLayout {
+                            padding: root.jam-on || root.jam-pending || jam-box.open ? Space.md : 0px;
+                            spacing: Space.sm;
+                            if root.jam-pending: VerticalLayout {
+                                spacing: Space.sm;
+                                Text { text: "Te invitaron a escuchar juntos"; color: Theme.text; font-size: Font.body; font-weight: 700; }
+                                Text { text: "Oirás lo mismo que los demás, a la vez. Tu cola te espera para cuando salgas."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                                JamName { value: root.jam-name; phone: root.touch; renamed(text) => { root.jam-rename(text); } }
+                                HorizontalLayout {
+                                    spacing: Space.sm;
+                                    alignment: start;
+                                    Button { label: "Entrar"; primary: true; clicked => { root.jam-answer(true); } }
+                                    Button { label: "Ahora no"; clicked => { root.jam-answer(false); } }
+                                }
+                            }
+                            if !root.jam-on && !root.jam-pending && !jam-box.open: HorizontalLayout {
+                                alignment: start;
+                                Button { label: "Escuchar juntos"; icon: @image-url("icons/radio.svg"); has-icon: true; clicked => { jam-box.open = true; } }
+                            }
+                            if !root.jam-on && !root.jam-pending && jam-box.open: VerticalLayout {
+                                spacing: Space.sm;
+                                HorizontalLayout {
+                                    Text { text: "Escuchar juntos"; color: Theme.text; font-size: Font.body; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                                    IconButton { icon: @image-url("icons/x.svg"); clicked => { jam-box.open = false; } }
+                                }
+                                Text { text: "Todos oyen lo mismo a la vez, estén donde estén. Cada uno añade canciones a la cola."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                                JamName { value: root.jam-name; phone: root.touch; renamed(text) => { root.jam-rename(text); } }
+                                Button { label: "Crear una sala"; primary: true; clicked => { jam-box.open = false; root.jam-start(); } }
+                                Field { placeholder-text: "O pega una invitación"; touch: root.touch; accepted(text) => { jam-box.open = false; root.jam-join(text); } edited(text) => { if (text.character-count > 45) { jam-box.open = false; root.jam-join(text); } } }
+                            }
+                            if root.jam-on: VerticalLayout {
+                                spacing: Space.sm;
+                                Text { text: "Escuchando juntos"; color: Theme.text; font-size: Font.body; font-weight: 700; }
+                                Text { text: root.jam-status; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                                if root.jam-people != "": Text { text: root.jam-people; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                                if root.jam-leads: HorizontalLayout {
+                                    spacing: Space.sm;
+                                    Text { text: "Todos pueden pausar y saltar"; color: Theme.text; font-size: Font.small; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+                                    VerticalLayout { alignment: center; Switch { checked: root.jam-all-control; toggled(on) => { root.jam-control-toggled(on); } } }
+                                }
+                                HorizontalLayout {
+                                    spacing: Space.sm;
+                                    alignment: start;
+                                    Button { label: "Compartir"; primary: true; clicked => { root.jam-share(); } }
+                                    Button { label: "Copiar"; clicked => { root.jam-invite(); } }
+                                    Button { label: "QR"; clicked => { jam-box.qr = !jam-box.qr; if (jam-box.qr) { root.jam-show-qr(); } } }
+                                }
+                                if jam-box.qr: HorizontalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 188px;
+                                        height: 188px;
+                                        border-radius: Radius.sm;
+                                        background: white;
+                                        clip: true;
+                                        Image { width: 100%; height: 100%; source: root.jam-qr; image-rendering: pixelated; }
+                                    }
+                                }
+                                if jam-box.qr: Text { text: "Apúntale con la cámara del teléfono"; color: Theme.muted; font-size: Font.small; horizontal-alignment: center; }
+                                HorizontalLayout {
+                                    spacing: Space.sm;
+                                    alignment: start;
+                                    Button { label: "Salir"; clicked => { root.jam-leave(); } }
+                                    if root.jam-leads: Button { label: "Terminar para todos"; clicked => { root.jam-end(); } }
+                                }
+                            }
+                        }
                     }
                     if !qpanel.rail && root.queue-entries.length == 0: Text { text: "La cola está vacía. Reproduce algo y aparecerá aquí."; color: Theme.muted; wrap: word-wrap; }
                     Rectangle {
@@ -6288,38 +6601,6 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    // What comes after the last song: silence at a set time.
-                    if !qpanel.rail && !root.connect-remote-active && root.has-now: HorizontalLayout {
-                        spacing: Space.md;
-                        Text {
-                            text: root.stretch-text != "" ? root.stretch-text : "Repetir un tramo";
-                            color: root.stretch-text != "" ? Theme.accent : Theme.muted;
-                            font-size: Font.footnote;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                            overflow: elide;
-                        }
-                        Button { min-width: 170px; label: root.stretch-label; clicked => { root.mark-stretch(); } }
-                    }
-                    if !qpanel.rail && !root.connect-remote-active && root.queue-entries.length > 0: HorizontalLayout {
-                        spacing: Space.md;
-                        Text {
-                            text: root.sleep-text != "" ? root.sleep-text : "Temporizador";
-                            color: root.sleep-text != "" ? Theme.accent : Theme.muted;
-                            font-size: Font.footnote;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                            wrap: word-wrap;
-                        }
-                        sleep-picker := Picker {
-                            preferred-width: 170px;
-                            max-width: 170px;
-                            above: true;
-                            model: root.sleep-options;
-                            current-index <=> root.sleep-choice;
-                            selected => { root.sleep-changed(self.current-index); }
-                        }
-                    }
                 }
             }
 
@@ -6368,52 +6649,61 @@ export component AppWindow inherits Window {
                     spacing: 14px;
                     HorizontalLayout {
                         spacing: Space.sm;
-                        Text {
-                            text: root.connect-remote-active ? "Efectos · " + root.connect-paired-name : "Efectos";
-                            color: Theme.text;
-                            font-size: Font.headline;
-                            font-weight: 700;
-                            vertical-alignment: center;
+                        if root.effects-page >= 0: IconButton { icon: @image-url("icons/caret-left.svg"); accessible-role: button; accessible-label: "Todos los efectos"; clicked => { root.effects-page = -1; } }
+                        title-area := TouchArea {
                             horizontal-stretch: 1;
-                            overflow: elide;
+                            enabled: root.effects-page >= 0;
+                            clicked => { root.effects-page = -1; }
+                            Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: root.effects-page >= 0 ? "Todos los efectos" : root.connect-remote-active ? "Efectos · " + root.connect-paired-name : "Efectos";
+                                color: root.effects-page >= 0 && !title-area.has-hover ? Theme.muted : Theme.text;
+                                font-size: root.effects-page >= 0 ? Font.callout : Font.headline;
+                                font-weight: root.effects-page >= 0 ? 600 : 700;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
                         }
                         IconButton { icon: @image-url("icons/x.svg"); clicked => { root.effects-open = false; } }
                     }
                     // Saved profiles: load one, save the current settings under a name, delete.
-                    HorizontalLayout {
+                    if root.effects-page < 0: VerticalLayout {
                         spacing: Space.sm;
-                        Picker {
-                            horizontal-stretch: 1;
-                            model: root.effect-profiles;
-                            current-index <=> root.effect-profile-index;
-                            selected => { root.effects-profile(self.current-index); }
+                        Text { text: "Perfil guardado"; color: Theme.muted; font-size: Font.small; font-weight: 600; }
+                        HorizontalLayout {
+                            spacing: Space.sm;
+                            Picker {
+                                horizontal-stretch: 1;
+                                model: root.effect-profiles;
+                                current-index <=> root.effect-profile-index;
+                                selected => { root.deleting-profile = false; root.effects-profile(self.current-index); }
+                            }
+                            // What fits the moment: a profile in use can go, anything else can be kept.
+                            if root.effect-profile-index > 0: IconButton { icon: @image-url("icons/menu/trash.svg"); active: root.deleting-profile; accessible-role: button; accessible-label: "Eliminar este perfil"; clicked => { root.deleting-profile = !root.deleting-profile; } }
+                            if root.effect-profile-index <= 0 && !root.naming-profile: Button { label: "Guardar"; clicked => { root.naming-profile = true; } }
                         }
-                        IconButton { icon: @image-url("icons/plus.svg"); active: root.naming-profile; clicked => { root.naming-profile = !root.naming-profile; } }
-                        if root.effect-profile-index > 0: IconButton {
-                            icon: @image-url("icons/menu/trash.svg");
-                            clicked => { root.effects-delete-profile(root.effect-profile-index); }
+                        if root.naming-profile: HorizontalLayout {
+                            spacing: Space.sm;
+                            profile-name := Field {
+                                horizontal-stretch: 1;
+                                placeholder-text: "Nombre del perfil";
+                                touch: root.touch;
+                                init => { self.focus(); }
+                                accepted(name) => { root.effects-save-profile(name); root.naming-profile = false; }
+                            }
+                            Button { label: "Guardar"; primary: true; clicked => { root.effects-save-profile(profile-name.text); root.naming-profile = false; } }
                         }
-                    }
-                    if root.naming-profile: HorizontalLayout {
-                        spacing: Space.sm;
-                        profile-name := Field {
-                            horizontal-stretch: 1;
-                            placeholder-text: "Nombre del perfil";
-                            accepted(name) => { root.effects-save-profile(name); root.naming-profile = false; }
+                        if root.deleting-profile && root.effect-profile-index > 0: HorizontalLayout {
+                            spacing: Space.sm;
+                            Text { text: "¿Eliminar este perfil?"; color: Theme.text; font-size: Font.small; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                            Button { label: "No"; clicked => { root.deleting-profile = false; } }
+                            Button { label: "Eliminar"; primary: true; clicked => { root.deleting-profile = false; root.effects-delete-profile(root.effect-profile-index); } }
                         }
-                        Button { label: "Guardar"; primary: true; clicked => { root.effects-save-profile(profile-name.text); root.naming-profile = false; } }
-                    }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        alignment: start;
-                        Pill { label: "EQ"; selected: root.effects-tab == 0; clicked => { root.effects-tab = 0; } }
-                        Pill { label: "Dinámica"; selected: root.effects-tab == 1; clicked => { root.effects-tab = 1; } }
-                        Pill { label: "Espacio"; selected: root.effects-tab == 2; clicked => { root.effects-tab = 2; } }
-                        Pill { label: "Tono"; selected: root.effects-tab == 3; clicked => { root.effects-tab = 3; } }
                     }
                     // The equalizer bands stay out of the scrolling area so vertical drags never
                     // fight PageScroll.
-                    if root.effects-tab == 0: VerticalLayout {
+                    if root.effects-page == 0: VerticalLayout {
                         spacing: 12px;
                         vertical-stretch: 0;
                         padding-right: Device.touch ? 0px : 10px;
@@ -6457,7 +6747,28 @@ export component AppWindow inherits Window {
                             alignment: start;
                             padding-bottom: Device.touch ? 40px : Space.lg;
                             spacing: 14px;
-                            if root.effects-tab == 0: VerticalLayout {
+                            // Everything there is, and what is on, at a glance. A press opens one.
+                            if root.effects-page < 0: VerticalLayout {
+                                spacing: Space.xxs;
+                                for entry[i] in [
+                                    { key: "eq", name: "Ecualizador", on: root.eq-enabled },
+                                    { key: "bass", name: "Graves profundos", on: root.bass-enabled },
+                                    { key: "agc", name: "Volumen uniforme", on: root.agc-enabled },
+                                    { key: "comp", name: "Compresor", on: root.comp-enabled },
+                                    { key: "widen", name: "Escena para auriculares", on: root.widen-enabled },
+                                    { key: "spat", name: "Ambiente", on: root.spat-enabled },
+                                    { key: "pitch", name: "Semitonos", on: root.pitch-enabled },
+                                    { key: "", name: "Velocidad", on: root.rate-changed },
+                                ]: EffectRow {
+                                    name: entry.name;
+                                    status: root.effects-status[i];
+                                    on: entry.on;
+                                    has-switch: entry.key != "";
+                                    open => { root.effects-page = i; }
+                                    toggled(on) => { root.effect-toggled(entry.key, on); }
+                                }
+                            }
+                            if root.effects-page == 0: VerticalLayout {
                                 spacing: 14px;
                                 VerticalLayout {
                                     spacing: 6px;
@@ -6490,7 +6801,8 @@ export component AppWindow inherits Window {
                                         Text { text: root.limiter-status; color: Theme.faint; font-family: Font.mono; font-size: Font.caption; wrap: word-wrap; }
                                     }
                                 }
-                                Rectangle { height: Space.xs; }
+                            }
+                            if root.effects-page == 1: VerticalLayout {
                                 EffectSection {
                                     title: "Graves profundos";
                                     help: "Refuerza los graves más bajos con armónicos cálidos y un filtro que quita los retumbes inaudibles: más cuerpo sin tapar las voces ni saturar altavoces pequeños.";
@@ -6500,9 +6812,9 @@ export component AppWindow inherits Window {
                                     changed(i, v) => { root.effect-changed("bass", i, v); }
                                 }
                             }
-                            if root.effects-tab == 1: VerticalLayout {
+                            if root.effects-page == 2 || root.effects-page == 3: VerticalLayout {
                                 spacing: Space.xxl;
-                                EffectSection {
+                                if root.effects-page == 2: EffectSection {
                                     title: "Volumen uniforme";
                                     help: "Iguala el volumen entre canciones suaves y canciones muy fuertes (medido como lo oye el oído, norma EBU R128), sin aplastar la dinámica.";
                                     enabled: root.agc-enabled;
@@ -6510,7 +6822,7 @@ export component AppWindow inherits Window {
                                     toggled(on) => { root.effect-toggled("agc", on); }
                                     changed(i, v) => { root.effect-changed("agc", i, v); }
                                 }
-                                VerticalLayout {
+                                if root.effects-page == 3: VerticalLayout {
                                     spacing: Space.sm;
                                     EffectSection {
                                         title: "Compresor";
@@ -6523,9 +6835,9 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                            if root.effects-tab == 2: VerticalLayout {
+                            if root.effects-page == 4 || root.effects-page == 5: VerticalLayout {
                                 spacing: Space.xxl;
-                                EffectSection {
+                                if root.effects-page == 4: EffectSection {
                                     title: "Escena para auriculares";
                                     help: "Con auriculares la música parece sonar dentro de la cabeza. Esto deja que cada oído escuche un poco del otro lado, como con altavoces, y abre los instrumentos hacia los lados: más natural y menos cansado.";
                                     has-fine: true;
@@ -6534,7 +6846,7 @@ export component AppWindow inherits Window {
                                     toggled(on) => { root.effect-toggled("widen", on); }
                                     changed(i, v) => { root.effect-changed("widen", i, v); }
                                 }
-                                EffectSection {
+                                if root.effects-page == 5: EffectSection {
                                     title: "Ambiente";
                                     help: "Suena como si estuvieras en otro lugar: una habitación, un escenario, un cine o un estadio. Elige el lugar y ajusta la intensidad; en «Ajuste fino» puedes crear el tuyo.";
                                     has-fine: true;
@@ -6549,9 +6861,9 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                            if root.effects-tab == 3: VerticalLayout {
+                            if root.effects-page == 6 || root.effects-page == 7: VerticalLayout {
                                 spacing: Space.xxl;
-                                VerticalLayout {
+                                if root.effects-page == 6: VerticalLayout {
                                     spacing: Space.sm;
                                     EffectSection {
                                         title: "Semitonos";
@@ -6573,7 +6885,7 @@ export component AppWindow inherits Window {
                                         Pill { label: "+1 st"; selected: false; clicked => { root.pitch-step(1.0); } }
                                     }
                                 }
-                                VerticalLayout {
+                                if root.effects-page == 7: VerticalLayout {
                                     spacing: 14px;
                                     Text { text: "Velocidad"; color: Theme.text; font-size: Font.callout; font-weight: 600; }
                                     for p[i] in root.rate-params: ParamRow { param: p; changed(v) => { root.effect-changed("rate", i, v); } }
@@ -6581,7 +6893,7 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    HorizontalLayout {
+                    if root.effects-page < 0: HorizontalLayout {
                         spacing: Space.sm;
                         alignment: end;
                         Text { text: "Los cambios se guardan solos"; color: Theme.faint; font-size: Font.small; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
@@ -6872,6 +7184,15 @@ export component AppWindow inherits Window {
                     fine-step: 1;
                     value <=> root.position;
                     changed(v) => { root.seek(v); }
+                    // The stretch being repeated, on the line itself.
+                    if root.stretch-from >= 0: Rectangle {
+                        x: parent.width * root.stretch-from;
+                        y: parent.height / 2 + 6px;
+                        width: max(3px, parent.width * ((root.stretch-to >= 0 ? root.stretch-to : root.stretch-from) - root.stretch-from));
+                        height: 3px;
+                        border-radius: 1.5px;
+                        background: Theme.accent;
+                    }
                 }
                 Text { text: root.duration-text; color: Theme.muted; font-size: Font.caption; font-family: Font.mono; vertical-alignment: center; width: 44px; }
             }
@@ -6945,13 +7266,14 @@ export component AppWindow inherits Window {
                     }
                 }
                 IconButton { icon: @image-url("icons/sliders-horizontal.svg"); active: root.effects-open; y: (parent.height - self.height) / 2; clicked => { root.effects-open = !root.effects-open; } }
+                if !root.connect-remote-active && bar.right-room >= 168px: IconButton { icon: @image-url("icons/timer.svg"); active: root.tools-open || root.sleep-text != "" || root.stretch-text != ""; y: (parent.height - self.height) / 2; clicked => { root.tools-open = !root.tools-open; } }
                 // Lower priority groups appear only when they fit whole (Big Picture also opens from
                 // the cover, the mini player with Ctrl+M).
-                if bar.right-room >= 212px: IconButton { icon: @image-url("icons/arrows-out-simple.svg"); y: (parent.height - self.height) / 2; clicked => { root.toggle-big-picture(); } }
-                if root.desktop && bar.right-room >= 256px: IconButton { icon: @image-url("icons/picture-in-picture.svg"); y: (parent.height - self.height) / 2; clicked => { root.mini-player(); } }
-                if bar.right-room < 340px: VolumeButton { y: (parent.height - self.height) / 2; }
-                if bar.right-room >= 340px: Icon { source: @image-url("icons/speaker-high.svg"); tint: Theme.muted; y: (parent.height - self.height) / 2; }
-                if bar.right-room >= 340px: WheelSlider {
+                if bar.right-room >= 256px: IconButton { icon: @image-url("icons/arrows-out-simple.svg"); y: (parent.height - self.height) / 2; clicked => { root.toggle-big-picture(); } }
+                if root.desktop && bar.right-room >= 300px: IconButton { icon: @image-url("icons/picture-in-picture.svg"); y: (parent.height - self.height) / 2; clicked => { root.mini-player(); } }
+                if bar.right-room < 384px: VolumeButton { y: (parent.height - self.height) / 2; }
+                if bar.right-room >= 384px: Icon { source: @image-url("icons/speaker-high.svg"); tint: Theme.muted; y: (parent.height - self.height) / 2; }
+                if bar.right-room >= 384px: WheelSlider {
                     width: 88px;
                     minimum: 0;
                     maximum: 200;
@@ -6960,7 +7282,7 @@ export component AppWindow inherits Window {
                     value <=> root.volume;
                     changed(v) => { root.volume-changed(v); }
                 }
-                if bar.right-room >= 400px: Text { text: round(root.volume) + "%"; color: root.volume > 100 ? Theme.accent : Theme.faint; font-size: Font.caption; font-family: Font.mono; vertical-alignment: center; width: 40px; horizontal-alignment: right; }
+                if bar.right-room >= 444px: Text { text: round(root.volume) + "%"; color: root.volume > 100 ? Theme.accent : Theme.faint; font-size: Font.caption; font-family: Font.mono; vertical-alignment: center; width: 40px; horizontal-alignment: right; }
             }
         }
     }
@@ -7027,6 +7349,7 @@ export component AppWindow inherits Window {
                     NavItem { icon: @image-url("icons/queue.svg"); label: "Cola"; selected: root.queue-open && !root.effects-open; clicked => { root.more-open = false; root.effects-open = false; root.lyrics-open = false; root.queue-open = true; } }
                     NavItem { icon: @image-url("icons/lyrics.svg"); label: "Letra"; selected: root.lyrics-open && !root.queue-open; clicked => { root.more-open = false; root.effects-open = false; root.queue-open = false; root.lyrics-open = true; root.lyrics-toggled(true); } }
                     NavItem { icon: @image-url("icons/sliders-horizontal.svg"); label: "Efectos"; selected: root.effects-open; clicked => { root.more-open = false; root.queue-open = false; root.effects-open = true; } }
+                    if !root.connect-remote-active: NavItem { icon: @image-url("icons/timer.svg"); label: root.sleep-text != "" ? "Temporizador · " + root.sleep-text : "Temporizador y repetir tramo"; selected: root.sleep-text != "" || root.stretch-text != ""; clicked => { root.more-open = false; root.tools-open = true; } }
                     NavItem { icon: @image-url("icons/radio.svg"); label: "Control remoto"; selected: root.page == "settings" && root.settings-tab == 8; clicked => { root.settings-tab = 8; root.go-tab("settings"); } }
                     NavItem { icon: @image-url("icons/gear-six.svg"); label: "Ajustes"; selected: root.page == "settings" && root.settings-tab != 8; clicked => { if (root.settings-tab == 8) { root.settings-tab = 0; } root.go-tab("settings"); } }
                 }
@@ -7034,10 +7357,27 @@ export component AppWindow inherits Window {
         }
     }
 
+    tools := PlayTools {
+        z: 1;
+        open <=> root.tools-open;
+        phone: root.tiny;
+        bottom: root.tiny ? root.inset-bottom : 92px;
+        has-now: root.has-now;
+        jam: root.jam-on;
+        sleep-choice: root.sleep-choice;
+        sleep-text: root.sleep-text;
+        stretch-text: root.stretch-text;
+        stretch-label: root.stretch-label;
+        sleep(choice) => { root.sleep-changed(choice); }
+        mark => { root.mark-stretch(); }
+    }
+
     // The queue or the effects opened from Big Picture take its place while they are open;
     // closing them brings Big Picture back.
     if root.big-picture && !(root.panel-from-big && (root.queue-open || root.effects-open)): BigPicture {
         open-queue => { root.panel-from-big = true; root.effects-open = false; root.queue-open = true; }
+        tools-on: root.sleep-text != "" || root.stretch-text != "";
+        open-tools => { root.tools-open = true; }
         open-effects => { root.panel-from-big = true; root.queue-open = false; root.effects-open = true; }
         x: 0;
         y: 0;

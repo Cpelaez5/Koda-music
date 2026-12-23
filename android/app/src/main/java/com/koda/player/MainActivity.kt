@@ -58,6 +58,8 @@ class MainActivity : NativeActivity() {
             insets
         }
 
+        if (savedInstanceState == null) openLink(intent)
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val cb = OnBackInvokedCallback { handleBackPress() }
             backCallback = cb
@@ -66,6 +68,21 @@ class MainActivity : NativeActivity() {
                 cb,
             )
         }
+    }
+
+    /** An invitation («koda://jam#…») opened from the web page or a QR code. Koda asks before going in. */
+    private fun openLink(from: Intent?) {
+        val link = from?.data ?: return
+        val old = from.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        from.data = null
+        val invitation = link.scheme == "koda" || link.host == "koda-player.pages.dev"
+        if (!old && invitation) KodaBridge.safeOpenLink(link.toString())
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        openLink(intent)
     }
 
     override fun onResume() {
@@ -189,10 +206,5 @@ class MainActivity : NativeActivity() {
                 KodaBridge.safeOnLibraryPermissionGranted()
             }
         }
-    }
-
-    override fun onNewIntent(intent: Intent?) {
-        super.onNewIntent(intent)
-        setIntent(intent)
     }
 }

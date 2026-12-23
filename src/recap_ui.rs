@@ -205,6 +205,9 @@ impl App {
     }
 
     pub(crate) fn open_recap(&mut self, which: usize) {
+        if self.jam_says_no("Tu resumen") {
+            return;
+        }
         let Some(period) = self.recap_periods.get(which).cloned() else { return };
         let offset = self.utc_offset;
         std::thread::spawn(move || {

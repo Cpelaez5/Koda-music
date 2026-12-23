@@ -394,6 +394,19 @@ object KodaBridge {
         }.getOrDefault(false)
     }
 
+    /** The system's own "share with" sheet: WhatsApp, Telegram, mail… */
+    @JvmStatic
+    fun shareText(text: String): Boolean {
+        val ctx = appContext ?: return false
+        return runCatching {
+            val send = android.content.Intent(android.content.Intent.ACTION_SEND)
+                .setType("text/plain")
+                .putExtra(android.content.Intent.EXTRA_TEXT, text)
+            ctx.startActivity(android.content.Intent.createChooser(send, null).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        }.getOrDefault(false)
+    }
+
     /** Copies a PNG into the gallery (Pictures/Koda). Returns "OK" or what went wrong. */
     @JvmStatic
     fun savePicture(stagedPath: String, displayName: String): String {
@@ -606,6 +619,11 @@ object KodaBridge {
         runCatching { nativeMediaSeek(positionMs) }
     }
 
+    fun safeOpenLink(link: String) {
+        ensureNativeLoaded()
+        runCatching { nativeOpenLink(link) }
+    }
+
     fun safeOnBackPressed(): Boolean {
         ensureNativeLoaded()
         return runCatching { nativeOnBackPressed() }.getOrDefault(false)
@@ -644,6 +662,9 @@ object KodaBridge {
 
     @JvmStatic
     external fun nativeMediaSeek(positionMs: Long)
+
+    @JvmStatic
+    external fun nativeOpenLink(link: String)
 
     @JvmStatic
     external fun nativeOnBackPressed(): Boolean

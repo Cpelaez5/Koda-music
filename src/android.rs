@@ -427,6 +427,25 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     })
 }
 
+/// The system's "share with" sheet.
+pub fn share_text(text: &str) -> Result<(), String> {
+    with_bridge(|env, bridge, _| {
+        let j_text = JString::from_str(env, text).map_err(|e| e.to_string())?;
+        let val = env
+            .call_static_method(
+                bridge,
+                jni_str!("shareText"),
+                jni_sig!("(Ljava/lang/String;)Z"),
+                &[JValue::Object(j_text.as_ref())],
+            )
+            .map_err(|e| e.to_string())?;
+        match val {
+            JValueOwned::Bool(ok) if ok == JNI_TRUE => Ok(()),
+            _ => Err("No se pudo abrir el menú de compartir".into()),
+        }
+    })
+}
+
 pub fn save_to_music_library(staged_path: &Path, display_name: &str, mime_type: &str) -> Result<PathBuf, String> {
     with_bridge(|env, bridge, _| {
         let j_src = JString::from_str(env, staged_path.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
@@ -627,7 +646,7 @@ pub extern "system" fn Java_com_koda_player_KodaBridge_nativeMediaAction<'caller
                 2 => {
                     if app.connect_remote_active {
                         app.send_remote_cmd(crate::connect::RemoteCmd::Pause);
-                    } else if app.playing {
+                    } else if app.playing && !app.jam_hold() {
                         app.engine.send(Command::Pause);
                     }
                 }
@@ -637,6 +656,7 @@ pub extern "system" fn Java_com_koda_player_KodaBridge_nativeMediaAction<'caller
                     if app.connect_remote_active {
                         app.send_remote_cmd(crate::connect::RemoteCmd::Pause);
                     } else {
+                        app.jam_leave();
                         app.engine.send(Command::Stop);
                     }
                 }
@@ -645,6 +665,33 @@ pub extern "system" fn Java_com_koda_player_KodaBridge_nativeMediaAction<'caller
                 _ => {}
             });
         });
+        Ok(())
+    });
+}
+
+/// A link that opened Koda, until the app is there to answer it.
+static LINK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn open_waiting_link() {
+    with_app(|app| {
+        if let Some(link) = LINK.lock().ok().and_then(|mut l| l.take()) {
+            app.jam_invited(&link);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_koda_player_KodaBridge_nativeOpenLink<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    link: JString<'caller>,
+) {
+    let _ = unowned_env.with_env(|env| -> Result<(), jni::errors::Error> {
+        let link = link.try_to_string(env)?;
+        if let Ok(mut waiting) = LINK.lock() {
+            *waiting = Some(link);
+        }
+        let _ = slint::invoke_from_event_loop(open_waiting_link);
         Ok(())
     });
 }
@@ -661,7 +708,7 @@ pub extern "system" fn Java_com_koda_player_KodaBridge_nativeMediaSeek<'caller>(
             with_app(|app| {
                 if app.connect_remote_active {
                     app.send_remote_cmd(crate::connect::RemoteCmd::Seek(seconds));
-                } else {
+                } else if !app.jam_seeks(seconds) {
                     app.engine.send(Command::Seek(seconds));
                 }
             });

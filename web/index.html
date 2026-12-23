@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Koda: reproductor de música para Windows y Android</title>
+<meta name="description" content="Tu música y la música en línea en un solo reproductor, gratis y sin cuenta. Escucha a la vez con quien quieras, esté donde esté.">
+<meta property="og:title" content="Koda, reproductor de música"><meta property="og:description" content="Gratis, sin cuenta y sin anuncios. Para Windows y Android."><meta property="og:url" content="https://koda-player.pages.dev/"><meta property="og:type" content="website"><meta property="og:image" content="https://koda-player.pages.dev/img/portada.jpg"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta name="twitter:card" content="summary_large_image"><link rel="canonical" href="https://koda-player.pages.dev/">
+<meta name="theme-color" content="#0e0e11">
+<link rel="icon" href="/koda.svg" type="image/svg+xml">
+<link rel="preload" href="/fonts/geist-bold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<a class="skip" href="#contenido">Ir al contenido</a>
+<canvas class="backdrop" aria-hidden="true"></canvas>
+<audio preload="none" loop></audio>
+<header class="top wrap"><a class="mark" href="/"><img src="/koda.svg" alt="" width="32" height="32">Koda</a>
+<nav aria-label="Secciones"><a href="#sonido">Sonido</a><a href="#juntos">Escuchar juntos</a><a href="#preguntas">Preguntas</a><a href="#novedades">Novedades</a></nav></header>
+
+<main id="contenido">
+<section class="hero open"><div class="wrap">
+<div class="say-it"><h1>Toda tu música, en un solo lugar.</h1>
+<p class="lead">Las canciones de tu equipo y la música en línea, juntas. Gratis y sin crear una cuenta.</p>
+<div class="cta"><a class="btn main" data-get="android" href="https://github.com/Cpelaez5/Koda-music/releases/latest">Descargar para Android</a><a class="btn" data-get="windows" href="https://github.com/Cpelaez5/Koda-music/releases/latest">Descargar para Windows</a></div></div>
+<div class="shelf" role="group" aria-label="Pruébalo con música">
+<label class="cover own" data-own><input type="file" accept="audio/*" data-file><span><b class="drag">Suelta aquí una canción tuya</b><b class="tap">Prueba con una canción tuya</b><small>Suena solo en tu navegador</small></span></label>
+<button type="button" class="cover" data-song="faro" aria-pressed="false" aria-label="Escuchar Faro encendido, de Marea Alta"><img src="/songs/faro.webp" width="640" height="640" alt=""></button>
+<button type="button" class="cover" data-song="pista" aria-pressed="false" aria-label="Escuchar Pista dos, de Club Ámbar"><img src="/songs/pista.webp" width="640" height="640" alt=""></button>
+<button type="button" class="cover" data-song="neon" aria-pressed="false" aria-label="Escuchar Neón de invierno, de Violeta Norte"><img src="/songs/neon.webp" width="640" height="640" alt=""></button>
+<button type="button" class="cover" data-song="tropico" aria-pressed="false" aria-label="Escuchar Trópico, de Palma Roja"><img src="/songs/tropico.webp" width="640" height="640" alt=""></button>
+</div>
+</div></section>
+
+<section class="block look"><div class="wrap">
+<h2>Ordenada desde el primer día</h2>
+<p>Abre Koda y ya están tus carpetas, tus listas y lo último que escuchaste.</p>
+<div class="stage"><div class="window"><img src="/img/pc-home.webp" width="1600" height="1000" alt="Koda en Windows" loading="lazy"></div><div class="phone"><img src="/img/ph-home.webp" width="720" height="1560" alt="Koda en un teléfono Android" loading="lazy"></div></div>
+</div></section>
+
+<section class="lyrics open" id="letra" aria-labelledby="letra-t"><div class="wrap">
+<div><h2 id="letra-t">La letra, al ritmo de la canción</h2><p>Toca un verso y la canción salta hasta ahí.</p></div>
+<div class="words"><ol></ol></div>
+</div></section>
+
+<section class="block sound" id="sonido"><div class="wrap">
+<div class="desk"><h2>Que suene como te gusta</h2><p>Enciende un efecto y escúchalo ahora mismo, también en tu canción.</p>
+<div class="switches">
+<button type="button" role="switch" aria-checked="false" data-effect="bass"><span><b>Graves profundos</b>El bajo gana peso.</span><i></i></button>
+<button type="button" role="switch" aria-checked="false" data-effect="room"><span><b>Ambiente</b>Como en una sala grande.</span><i></i></button>
+<button type="button" role="switch" aria-checked="false" data-effect="stage"><span><b>Escena para auriculares</b>El sonido se abre delante de ti.</span><i></i></button>
+<label class="speed"><span><b>Velocidad</b><output data-speed-now>1×</output></span><input type="range" min="0.75" max="1.5" step="0.05" value="1" data-speed></label>
+</div></div>
+<picture class="shot"><source media="(min-width:861px)" srcset="/img/pc-effects.webp"><img loading="lazy" src="/img/ph-effects.webp" alt="La lista de efectos de Koda"></picture>
+</div></section>
+
+<section class="scenes open" id="escenas" aria-labelledby="escenas-t"><div class="wrap">
+<h2 id="escenas-t">Mira cómo se mueve</h2>
+<p>Son las escenas de Koda, dibujadas en vivo. Elige una.</p>
+<div class="picks" role="radiogroup" aria-label="Escena"></div>
+<label class="btn mine">Usar una canción mía<input type="file" accept="audio/*" data-file></label>
+</div></section>
+
+<section class="together band" id="juntos" data-name="Escuchar juntos"><div class="scene"><div class="wrap">
+<h2>Escuchen lo mismo, cada quien en su casa</h2>
+<ol class="steps">
+<li><b>Crea una sala</b><span>Desde la cola, con lo que ya está sonando.</span></li>
+<li><b>Manda la invitación</b><span>Por la aplicación que uses o con un código QR. Nadie tiene que registrarse.</span></li>
+<li><b>Suena a la vez en todas partes</b><span>Aunque estén en países distintos. Cada uno añade sus canciones.</span></li>
+</ol>
+<div class="show"><div class="pair"><div class="window"><img loading="lazy" src="/img/pc-jam.webp" width="1600" height="1000" alt="Una sala abierta en Koda para Windows"></div><div class="phone other"><img loading="lazy" src="/img/ph-jam.webp" width="540" height="1170" alt="Una sala abierta en un teléfono"></div><div class="phone guest"><img loading="lazy" src="/img/ph-big.webp" width="540" height="1170" alt="La misma canción en otro teléfono"></div></div>
+<div class="sync" aria-hidden="true"><i></i></div></div>
+</div></div></section>
+
+<section class="block pocket"><div class="wrap"><h2>Completa también en el teléfono</h2><p>Y sirve de mando: maneja la música del PC o de otro teléfono por tu Wi-Fi.</p></div>
+<ul class="gallery" tabindex="0" aria-label="Pantallas de Koda en Android">
+<li><div class="phone"><img loading="lazy" src="/img/ph-library.webp" width="720" height="1560" alt="Tu biblioteca en Koda para Android"></div></li>
+<li><div class="phone"><img loading="lazy" src="/img/ph-album.webp" width="720" height="1560" alt="Un álbum en Koda para Android"></div></li>
+<li><div class="phone"><img loading="lazy" src="/img/ph-lists.webp" width="720" height="1560" alt="Tus listas en Koda para Android"></div></li>
+<li><div class="phone"><img loading="lazy" src="/img/ph-big.webp" width="720" height="1560" alt="La canción que suena en Koda para Android"></div></li>
+<li><div class="phone"><img loading="lazy" src="/img/ph-effects.webp" width="720" height="1560" alt="Los efectos en Koda para Android"></div></li>
+</ul></section>
+
+<section class="block"><div class="wrap">
+<h2>Y además</h2>
+<dl class="also">
+<div><dt>Funciona sin conexión</dt><dd>Tu biblioteca suena siempre: MP3, FLAC, Opus, M4A, OGG y WAV.</dd></div>
+<div><dt>Reconoce lo que suena</dt><dd>Acerca el teléfono y Koda te dice qué canción es.</dd></div>
+<div><dt>Se apaga sola</dt><dd>Al rato que elijas, al terminar la canción o al terminar la lista.</dd></div>
+<div><dt>Tu resumen del año</dt><dd>Lo que más escuchaste, calculado en tu propio equipo.</dd></div>
+<div><dt>No te rastrea</dt><dd>Tu historial se queda en tus dispositivos. Las salas viajan cifradas y el servidor no puede leerlas.</dd></div>
+<div><dt>Código abierto</dt><dd>Cualquiera puede revisar cómo funciona, con licencia GPL 3.</dd></div>
+</dl>
+</div></section>
+
+<section class="block band" id="descargar" data-name="Instalar Koda"><div class="wrap">
+<h2>Instalar Koda</h2>
+<div class="get">
+<div class="windows"><h3>En Windows</h3><ol><li>Descarga el ZIP y descomprímelo donde quieras. No hay instalador.</li><li>Abre <strong>Koda.exe</strong>.</li><li>Windows puede avisar de que no conoce la aplicación, porque Koda no paga un certificado. Si la descargaste de aquí, pulsa «Más información» y «Ejecutar de todas formas».</li></ol><a class="btn main" data-get="windows" href="https://github.com/Cpelaez5/Koda-music/releases/latest">Descargar para Windows</a></div>
+<div><h3>En Android</h3><ol><li>Descarga el APK en el teléfono y ábrelo.</li><li>Permite instalar desde el navegador. Koda no está en Google Play.</li><li>Las próximas versiones llegan dentro de la app.</li></ol><img class="qr" src="/img/qr.svg" width="132" height="132" alt="Código QR para abrir esta página en el teléfono" loading="lazy"><a class="btn main" data-get="android" href="https://github.com/Cpelaez5/Koda-music/releases/latest">Descargar para Android</a></div>
+</div>
+<p class="small"><span id="version">Windows 10 y 11 de 64 bits, Android 8 o posterior.</span> Las huellas SHA-256 de cada archivo están en <a href="https://github.com/Cpelaez5/Koda-music/releases/latest">GitHub</a>.</p>
+</div></section>
+
+<section class="block" id="preguntas"><div class="wrap faq">
+<h2>Preguntas</h2>
+<div class="log">
+<details name="faq" open><summary>¿De verdad es gratis?</summary><p class="notes">Sí. No hay versión de pago ni anuncios de Koda, y el código es abierto.</p></details>
+<details name="faq"><summary>¿Necesito una cuenta?</summary><p class="notes">No. Solo si quieres traer tus listas de YouTube puedes iniciar sesión con Google, y es opcional.</p></details>
+<details name="faq"><summary>¿De dónde sale la música en línea?</summary><p class="notes">Koda la busca en YouTube Music. Tus archivos siguen sonando sin conexión.</p></details>
+<details name="faq"><summary>¿Qué sabe el servidor de las salas?</summary><p class="notes">No puede leer qué escuchan ni quiénes son, porque todo va cifrado entre sus equipos. Como cualquier servidor, sí ve la dirección IP de cada conexión.</p></details>
+<details name="faq"><summary>¿Hay versión para iPhone, Mac o Linux?</summary><p class="notes">Por ahora no. Koda funciona en Windows 10 y 11, y en Android 8 o posterior.</p></details>
+</div></div></section>
+
+<section class="block" id="novedades" data-name="Novedades"><div class="wrap">
+<h2>Novedades</h2>
+<div class="log" id="log"><p class="small">Cargando las versiones. También están en <a href="https://github.com/Cpelaez5/Koda-music/releases">GitHub</a>.</p></div>
+</div></section>
+</main>
+<div class="player" role="region" aria-label="Reproductor">
+<img data-cover src="/songs/faro.webp" width="44" height="44" alt=""><p><b data-title>Faro encendido</b><span data-artist>Marea Alta</span></p>
+<button type="button" class="play" data-play aria-label="Reproducir"></button><a class="btn main" href="#descargar">Descargar</a><i></i></div>
+<p class="toast" data-say role="status"></p>
+<div class="drop" aria-hidden="true"><b>Suelta tu canción</b></div>
+
+<footer><div class="wrap">
+<nav aria-label="Enlaces"><a href="https://github.com/Cpelaez5/Koda-music">Código fuente</a><a href="https://github.com/Cpelaez5/Koda-music/issues">Informar de un fallo</a><a href="https://github.com/Cpelaez5/Koda-music/blob/main/LICENSE">Licencia</a></nav>
+<p>Koda es un proyecto independiente, sin relación con los servicios de música que permite consultar. Respeta los derechos de autor y las condiciones de cada servicio.</p>
+<p>Esta página no usa cookies. La lista de versiones se pide a GitHub.</p>
+</div></footer>
+<script src="/vendor/gsap.min.js" defer></script>
+<script src="/vendor/ScrollTrigger.min.js" defer></script>
+<script src="/site.js" defer></script>
+<script src="/play.js" type="module"></script>
+<script src="/motion.js" defer></script>
+</body>
+</html>

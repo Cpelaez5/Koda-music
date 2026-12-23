@@ -99,12 +99,48 @@ septiembre de 2026):
 
 Las cuñas van en su propia carpeta con su licencia aparte, para no mezclarlas con la GPL del código.
 
-**Guiones para probar** (estilo: *radio jingle, warm analog synth, punchy, female voice in Spanish, 8 seconds*):
+**Estilo de las cuñas** (23 de diciembre de 2026, decidido escuchando las primeras):
 
-- «Koda. Tu música, a tu manera.»
-- «Son las en punto en Radio Koda.»
-- «Todos a la vez. La misma canción. Koda.»
-- «Seguimos. Sin anuncios. Koda.»
+- Solo «Koda Radio» o «Koda Music». Otra frase, solo si queda muy bien y sigue siendo rápida.
+- El nombre va siempre al final: primero la música, y la voz cierra la cuña.
+- Voz grave, cálida, cerca del micrófono (la de «Late nights sound better here»), de hombre y
+  también de mujer. Nunca gritada ni en voz alta: la energía la pone la música.
+- De 3 a 5 segundos. Suno las hace de 8 a 20: se recortan.
+- Radio moderna con algo de electrónica. Sin rock.
+- Cada cuña lleva su género y Koda elige la que pega con lo que suena.
+
+En Suno, pestaña Speech, «Variety» apagado. El plan gratuito deja 7 descargas y hace esperar unos
+minutos entre creaciones: se baja solo lo elegido. Estilo de voz común: «Radio ident, starts
+with a short burst of (música), then the voice says the name at the very end and it stops. Warm soft
+deep male (o low female) voice, close to the microphone, calm and confident, never shouting», y la
+música de cada una:
+
+| Género | Texto | Música |
+|---|---|---|
+| General (hombre y mujer) | Koda Radio. | energetic modern electronic music, punchy beat, synth whoosh |
+| Dubstep | Koda Radio. | aggressive dubstep, short riser, growling wobble bass drop, glitch vocal chops |
+| Electrónica | Koda Music. | festival EDM, fast riser, bass drop |
+| Urbano y afrobeat | Koda Radio. | reggaeton beat with afrobeat percussion, log drum, bright guitar licks |
+| Bandas sonoras | Koda Music. | epic cinematic trailer, braams, big drum hit |
+| Lo-fi, jazz, baladas | Late nights sound better here. Koda Radio. | lo-fi mellow keys (hecha, gustó) |
+
+Primeros guiones, descartados casi todos por largos o tranquilos:
+
+**Guiones** (en inglés, por decisión del 23 de diciembre de 2026; algunas acaban en «Koda Music» o
+«Koda Radio»). De 5 a 10 segundos. En Suno, modo personalizado, con el texto en la letra:
+
+| Texto | Estilo |
+|---|---|
+| Your music. Your way. Koda Music. | radio jingle, warm analog synth, punchy, female voice |
+| Turn it up. This is Koda Radio. | radio station ident, energetic, male announcer, riser and hit |
+| All together now. Same song. Same second. Koda Radio. | group vocals, claps, uplifting pop jingle |
+| No ads. No noise. Just music. Koda Radio. | minimal, deep bass, whispered female voice |
+| Late nights sound better here. Koda Radio. | lo-fi, mellow keys, soft male voice |
+| Good morning. Let's play something good. | bright acoustic guitar, cheerful female voice |
+| Friends near, friends far. One playlist. Koda Music. | latin percussion, warm choir |
+| You're listening to Koda Radio. | short sung station ID, vocal harmony, a cappella |
+| Up next: something you'll love. | quick transition, funky bass, playful voice |
+| Koda. | sonic logo, three notes, 3 seconds |
 
 ## 6. Sincronía
 
@@ -183,6 +219,33 @@ arranca a una hora acordada; lo que varía con el país es qué canciones están
   ofrece esa conexión local.
 - **Qué escucho ahora** para los amigos: el mismo interruptor de privacidad, apagado de serie.
 
+### Tu perfil (pedido el 23 de diciembre de 2026)
+
+- **Dónde:** Ajustes, arriba del todo: nombre y foto, o un icono si no se quiere foto. Es el mismo en
+  las salas, con los amigos y en las listas públicas. El campo del nombre de la sala solo lo enseña.
+- **Privado de serie:** vive en el equipo y sale solo al compartir algo o entrar en una sala.
+- **Fotos** (perfil y listas): se recortan en cuadrado, se guardan de nuevo a 512 px como mucho y
+  pierden los datos ocultos (lugar, fecha, cámara). Al recibir una de otra persona se comprueba el
+  tamaño y se vuelve a dibujar; nunca se abre tal cual.
+- **Listas públicas:** nombre, descripción e imagen propias. Sin imagen, mosaico de carátulas.
+  Solo quien la creó cambia el nombre y la imagen; una imagen o un nombre denunciados se ocultan.
+
+### Reacciones en vivo (pedido el 23 de diciembre de 2026)
+
+Mientras suena una canción, cada persona puede reaccionar y todos ven subir el emoticono con el icono de quien lo mandó.
+
+- **Dónde:** primero en «Escuchar juntos» y después en la Radio, con el mismo código. Se ven sobre la carátula, en la pantalla completa y en la cola; nunca encima de los botones ni de la letra.
+- **Cómo se usa:** un botón con seis reacciones. Un toque manda una; mantener pulsado manda una ráfaga. Sin escribir y sin salir de la canción.
+- **Cómo se ve:** el emoticono sube unos 2 segundos con una deriva suave y el icono de la persona al lado (su inicial mientras no haya foto). Si llegan muchas iguales se juntan en una más grande con el número, en lugar de llenar la pantalla. El visualizador da un pulso con cada ráfaga.
+- **Momentos de la canción:** cada reacción lleva el segundo de la canción, no la hora. Al terminar se puede enseñar «lo que más gustó» sobre la barra de tiempo.
+- **En la Radio, con mucha gente:** no se manda cada toque a todos. El servidor suma y reparte un resumen cada segundo, y se ven los iconos de unos pocos. Las cuentas van por emisora.
+- **Servidor:** las salas ya reparten mensajes cifrados a todos (`all`) con un límite por persona, así que no hay que cambiarlo. Una versión sin reacciones las ignora. La Radio sí necesita la suma.
+- **Abuso y privacidad:** solo un número de reacción de una lista fija (ni texto ni imágenes), como mucho 3 por segundo y persona, sin guardar nada en el servidor. Se pueden ocultar, y se apagan con «reducir movimiento».
+- **Consumo:** como mucho 12 emoticonos a la vez, solo posición y opacidad, y nada en marcha cuando no hay ninguno. Hay que medirlo en el teléfono antes de darlo por bueno.
+- **Dibujos:** propios o de un juego con licencia libre, incluidos en Koda, para que se vean igual en Windows y en Android.
+
+Orden: salas (0.4.3, junto con la foto de perfil) → resumen por canción → Radio.
+
 ### Listas de la comunidad (pedido y aprobado el 23 de diciembre de 2026)
 
 - Una lista pública que cualquiera con Koda puede abrir, seguir y alimentar. Sin tope de personas.
@@ -210,3 +273,12 @@ arranca a una hora acordada; lo que varía con el país es qué canciones están
   [programa de socios](https://www.digitalmusicnews.com/2026/07/03/suno-is-opening-an-api-partner-program/)
 - Cloudflare: [precios de Durable Objects](https://developers.cloudflare.com/durable-objects/platform/pricing/)
 - Aeri (`grapedjuice/ytm-rs`): relé, anfitrión con autoridad y límite por invitado, como idea
+
+## Compartir (pedido el 23/12/2026)
+
+- Salas y listas (también las públicas) se comparten con un botón **Compartir** y con un **QR**.
+- Android: la hoja de compartir del sistema (WhatsApp, Telegram, correo…). Windows: el
+  menú de compartir del sistema; si no lo hay, se copia. Para las salas ya está hecho (`jam_share`).
+- El QR necesita una dirección web: la cámara del teléfono no abre un código suelto. Llevará a la
+  página de Koda, que abre la app o enseña cómo instalarla. La clave va detrás del `#`, que el
+  navegador no envía a ningún servidor.

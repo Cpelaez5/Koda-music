@@ -1,6 +1,6 @@
 [package]
 name = "zuno-vlc"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "Reproductor de música nativo y local-first en Rust para Windows y Android"
 license = "GPL-3.0-only"
@@ -43,11 +43,18 @@ whisper-rs = { version = "0.16", optional = true }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # Koda Connect: X25519 ECDH, PBKDF2-HMAC-SHA256, HKDF-SHA256 and ChaCha20-Poly1305 AEAD over LAN.
 ring = "0.17"
+# Listening together over the internet: the connection to the relay (server/).
+tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 base64 = "0.22"
+qrcodegen = "1.8.0"
 
 [target.'cfg(windows)'.dependencies]
 # Work area (to place the Dynamic Island) and the tool-window style (keeps it off the taskbar).
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_Registry", "Win32_Media", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_Time", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Pipes", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_IO", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+
+# The system's own share menu (WinRT; the same version Slint and the audio already bring).
+windows = { version = "0.62", features = ["ApplicationModel_DataTransfer", "Foundation", "Win32_Foundation", "Win32_UI_Shell"] }
 
 # YouTube Music sign-in window (Google's page in WebView2, in a helper process: see google_login.rs).
 wry = { version = "0.58", optional = true }

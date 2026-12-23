@@ -10,6 +10,7 @@ mod dsp;
 mod engine;
 mod follow;
 mod host;
+mod jam;
 mod index;
 mod intent;
 #[cfg(feature = "desktop")]
@@ -31,6 +32,8 @@ mod paths;
 mod platform;
 mod recap;
 mod recognize;
+mod relay;
+mod room;
 mod recap_ui;
 mod playlists;
 mod scenes;
@@ -199,6 +202,8 @@ struct Settings {
     ytm_lists: Vec<YtmListInfo>,
     /// Koda Connect LAN remote control server (off by default).
     connect_enabled: bool,
+    /// How the others see this person when they listen together (empty: the device).
+    jam_name: String,
     /// Developer option: also reach phones plugged in by USB (`adb reverse`, see `usb_bridge`).
     connect_usb: bool,
     /// Selected hardware audio output device name (empty = OS default).
@@ -303,6 +308,7 @@ impl Default for Settings {
             ytm_hidden: Vec::new(),
             ytm_lists: Vec::new(),
             connect_enabled: false,
+            jam_name: String::new(),
             connect_usb: false,
             output_device: String::new(),
             bit_perfect: false,
@@ -1007,6 +1013,9 @@ struct App {
     folder_meta: HashMap<PathBuf, Song>,
     // youtube
     yt_results: Vec<YtTrack>,
+    /// The same search among plain YouTube videos, and whether the page shows those.
+    yt_videos: Vec<YtTrack>,
+    yt_on_videos: bool,
     yt_busy: bool,
     /// Songs that failed to start one after another (stops the skipping at 2).
     failures_in_row: u32,
@@ -1164,6 +1173,10 @@ struct App {
     connect_store: connect::ConnectStore,
     connect_server: Option<connect::ServerHandle>,
     connect_remote_active: bool,
+    jam: Option<jam_ui::Jam>,
+    jam_timer: Timer,
+    jam_serial: u64,
+    jam_pending: Option<relay::Invite>,
     connect_busy: bool,
     connect_poll_busy: bool,
     connect_poll_failures: u32,
@@ -1300,6 +1313,8 @@ macro_rules! trace {
         }
     };
 }
+
+mod jam_ui;
 
 /// The id the remote control uses for a PC-local cover: a hash of its art key, so the song's path
 /// never leaves the PC.
@@ -1801,6 +1816,28 @@ impl App {
             .iter()
             .position(|p| p.effects.clone().clamped() == fx.clone().clamped() && (p.rate - self.draft_rate).abs() < 0.001);
         ui.set_effect_profile_index(profile.map_or(0, |i| i as i32 + 1));
+        ui.set_rate_changed((self.draft_rate - 1.0).abs() > 0.004);
+        ui.set_effects_status(strings(self.effects_status(preset, room).into_iter()));
+    }
+
+    /// One line per effect, in the order of the panel: what it is doing, or what it is for.
+    fn effects_status(&self, preset: Option<usize>, room: Option<usize>) -> [String; 8] {
+        let fx = &self.draft;
+        let say = |on: bool, doing: String, purpose: &str| if on { doing } else { purpose.to_string() };
+        let signed = |v: f32| format!("{}{}", if v > 0.0 { "+" } else { "" }, (v * 10.0).round() / 10.0);
+        let curve = preset.and_then(|i| self.presets.get(i)).map_or("Tu propia curva".to_string(), |p| p.name.to_string());
+        let place = room.map_or("A tu medida".to_string(), |i| dsp::spatial::ROOM_PRESETS[i].0.to_string());
+        let rate = (self.draft_rate * 100.0).round() / 100.0;
+        [
+            say(fx.eq_enabled, curve, "Graves, medios y agudos a tu gusto"),
+            say(fx.bass_enabled, format!("Intensidad {:.0} %", fx.bass), "Más cuerpo en los bajos"),
+            say(fx.agc_enabled, format!("Intensidad {:.0} %", fx.agc), "Todas las canciones igual de fuertes"),
+            say(fx.compressor_enabled, "Activado".into(), "Para oír bien donde hay ruido"),
+            say(fx.widen_enabled, "Activada".into(), "Suena más natural y abierto"),
+            say(fx.spatializer_enabled, place, "Como en una sala, un cine o un estadio"),
+            say(fx.pitch_enabled, format!("{} semitonos", signed(fx.pitch)), "Más grave o más agudo, a la misma velocidad"),
+            say((rate - 1.0).abs() > 0.004, format!("{rate} ×"), "Más lento o más rápido"),
+        ]
     }
 
     fn refresh_limiter_status(&self) {
@@ -1845,7 +1882,10 @@ impl App {
         }
         if self.draft_rate != self.settings.rate {
             self.settings.rate = self.draft_rate;
-            self.engine.send(Command::Rate(self.settings.rate));
+            // In a room the speed is what keeps everyone together.
+            if self.jam.is_none() {
+                self.engine.send(Command::Rate(self.settings.rate));
+            }
         }
         self.persist_soon();
         self.push_effect_choices();
@@ -2181,6 +2221,7 @@ impl App {
 
     fn push_settings(&self) {
         let Some(ui) = self.ui() else { return };
+        ui.set_jam_name(self.settings.jam_name.as_str().into());
         let s = &self.settings;
         ui.set_set_background(s.background);
         ui.set_set_island(s.island);
@@ -3191,6 +3232,14 @@ impl App {
         }
         // A panel opened from Big Picture shows over it: Back closes the panel first.
         if let Some(ui) = self.ui() {
+            if ui.get_tools_open() {
+                ui.set_tools_open(false);
+                return true;
+            }
+            if self.big_picture && ui.get_effects_open() && ui.get_effects_page() >= 0 {
+                ui.set_effects_page(-1);
+                return true;
+            }
             if self.big_picture && (ui.get_effects_open() || ui.get_queue_open()) {
                 ui.set_effects_open(false);
                 ui.set_queue_open(false);
@@ -3207,7 +3256,11 @@ impl App {
                 return true;
             }
             if ui.get_effects_open() {
-                ui.set_effects_open(false);
+                if ui.get_effects_page() >= 0 {
+                    ui.set_effects_page(-1);
+                } else {
+                    ui.set_effects_open(false);
+                }
                 return true;
             }
             if ui.get_queue_open() {
@@ -3664,14 +3717,18 @@ impl App {
         match action {
             Action::Toggle => self.toggle_play(),
             Action::Play if !self.playing => self.toggle_play(),
+            Action::Pause | Action::Stop if self.playing && self.jam_hold() => {}
             Action::Pause | Action::Stop if self.playing => self.engine.send(Command::Pause),
             Action::Play | Action::Pause | Action::Stop => {}
             Action::Next => self.next(),
             Action::Previous => self.previous(),
+            Action::SeekTo(seconds) if self.jam_seeks(seconds) => {}
             Action::SeekTo(seconds) => self.engine.send(Command::Seek(seconds)),
             Action::SeekBy(seconds) => {
                 let target = (self.position + seconds).clamp(0.0, self.duration.max(0.0));
-                self.engine.send(Command::Seek(target));
+                if !self.jam_seeks(target) {
+                    self.engine.send(Command::Seek(target));
+                }
             }
             Action::Raise => self.show_main(),
         }
@@ -4022,15 +4079,21 @@ impl App {
             }
             View::YouTube => {
                 title = if self.search.is_empty() { "Buscar".into() } else { format!("«{}»", self.search) };
-                let results = self.yt_results.clone();
+                let videos = self.yt_on_videos;
+                let results = if videos { self.yt_videos.clone() } else { self.yt_results.clone() };
                 self.tracks = results.iter().map(|t| self.yt_track(t)).collect();
                 empty_title = "Busca en YouTube Music".into();
                 empty_hint = "Escribe una canción o artista y pulsa Enter. Se reproduce con VLC, sin anuncios.".into();
                 if !self.tracks.is_empty() {
                     status = count(self.tracks.len(), "resultado", "resultados");
-                    list_title = "Canciones".into();
+                    list_title = if videos { "" } else { "Canciones" }.into();
+                } else if !self.search.is_empty() && !self.yt_busy {
+                    empty_title = if videos { "No hay vídeos con ese nombre" } else { "YouTube Music no tiene esa canción" }.into();
+                    empty_hint = if videos { "Prueba con otras palabras o pega el enlace del vídeo." } else { "Mira en «Vídeos», o pega el enlace de YouTube en el buscador." }.into();
                 }
-                shelves = vec![("Artistas".into(), self.yt_artists.clone()), ("Playlists".into(), self.yt_playlists.clone())];
+                if !videos {
+                    shelves = vec![("Artistas".into(), self.yt_artists.clone()), ("Playlists".into(), self.yt_playlists.clone())];
+                }
             }
             View::OnlineArtist(ref id) => match self.artist_pages.get(id).cloned() {
                 Some(page) => {
@@ -4148,12 +4211,16 @@ impl App {
         ui.set_can_back(self.view.has_back());
         ui.set_sortable(self.view.sortable());
         ui.set_search_hint(match self.view {
-            View::YouTube | View::Home => "Canciones, artistas o álbumes",
+            View::YouTube | View::Home => "Busca o pega un enlace",
             View::Playlists => "Buscar en tus listas",
             _ => "Buscar en tu biblioteca",
         }
         .into());
         ui.set_search_text(self.search.as_str().into());
+        ui.set_search_side(match self.view {
+            View::YouTube if !self.search.is_empty() => i32::from(self.yt_on_videos),
+            _ => -1,
+        });
         ui.set_action_label(match self.view {
             View::Folders => "Abrir carpeta",
             View::Playlists => "Nueva lista",
@@ -4316,6 +4383,12 @@ impl App {
     }
 
     fn search(&mut self, text: String) {
+        if self.jam_invited(&text) {
+            if let Some(ui) = self.ui() {
+                ui.set_search_text(SharedString::new());
+            }
+            return;
+        }
         if let Some(link) = links::parse(&text) {
             return self.open_link(link);
         }
@@ -4337,6 +4410,8 @@ impl App {
         }
         self.yt_busy = true;
         self.yt_results.clear();
+        self.yt_videos.clear();
+        self.yt_on_videos = false;
         self.yt_artists.clear();
         self.yt_playlists.clear();
         self.shelf_tab = 0;
@@ -4348,6 +4423,8 @@ impl App {
                     match result {
                         Ok(found) => {
                             app.yt_results = found.tracks;
+                            app.yt_videos = found.videos;
+                            app.yt_on_videos = found.on_videos;
                             app.yt_artists = found.artists;
                             app.yt_playlists = found.playlists;
                         }
@@ -4359,6 +4436,14 @@ impl App {
                 })
             });
         });
+    }
+
+    /// «Canciones» or «Vídeos», over the results.
+    fn search_side(&mut self, videos: bool) {
+        if self.yt_on_videos != videos {
+            self.yt_on_videos = videos;
+            self.render();
+        }
     }
 
     // ---- library scanning ------------------------------------------------------------------
@@ -6097,7 +6182,7 @@ impl App {
                 "Canción anterior".into()
             }
             I::Pause => {
-                if self.playing {
+                if self.playing && !self.jam_toggles() {
                     self.engine.send(Command::Pause);
                 }
                 "En pausa".into()
@@ -6607,6 +6692,11 @@ impl App {
             }
             return;
         }
+        match action {
+            "play-next" if self.jam_plays_next(row) => return,
+            "remove-queue" if self.jam_removes(row) => return,
+            _ => {}
+        }
         let Some(&index) = self.order.get(row) else { return };
         match action {
             "play-next" => {
@@ -6644,7 +6734,7 @@ impl App {
             }
             return;
         }
-        if from >= self.order.len() || to >= self.order.len() || from == to {
+        if self.jam_moves(from, to) || from >= self.order.len() || to >= self.order.len() || from == to {
             return;
         }
         let item = self.order.remove(from);
@@ -6667,6 +6757,9 @@ impl App {
         if self.connect_remote_active {
             self.send_remote_cmd(connect::RemoteCmd::QueueClear);
             self.notify(format!("Cola vaciada en {}", self.there()));
+            return;
+        }
+        if self.jam_says_no("Vaciar la cola") {
             return;
         }
         if let Some(current) = self.index {
@@ -7680,7 +7773,7 @@ impl App {
 
     /// The track after `index` in play order. `user` skips ignore "repeat one".
     fn after(&self, index: usize, user: bool) -> Option<usize> {
-        if self.settings.repeat == 2 && !user {
+        if self.settings.repeat == 2 && !user && !self.sleeps_after_list() {
             return Some(index);
         }
         let position = self.order.iter().position(|&i| i == index)?;
@@ -7776,6 +7869,9 @@ impl App {
             });
             return;
         }
+        if self.jam_adds(&tracks[start.min(tracks.len() - 1)..], false) {
+            return;
+        }
         // The user chose something new: a fresh start for the failure count.
         self.failures_in_row = 0;
         self.queue = tracks;
@@ -7809,6 +7905,9 @@ impl App {
             self.notify(format!("{} a continuación en {}", count(n, "canción", "canciones"), self.there()));
             return;
         }
+        if self.jam_adds(&tracks, true) {
+            return;
+        }
         let Some(current) = self.index else {
             return self.play_list(tracks, 0, false);
         };
@@ -7828,7 +7927,7 @@ impl App {
         let before = self.order.len();
         let had_queue = self.index.is_some();
         self.append(tracks);
-        if had_queue && !self.connect_remote_active && at < before {
+        if had_queue && !self.connect_remote_active && self.jam.is_none() && at < before {
             let dropped = self.order.split_off(before);
             self.order.splice(at..at, dropped);
             self.queue_changed();
@@ -7853,6 +7952,9 @@ impl App {
             self.notify(format!("{} a la cola de {}", count(n, "canción añadida", "canciones añadidas"), self.there()));
             return;
         }
+        if self.jam_adds(&tracks, false) {
+            return;
+        }
         if self.index.is_none() {
             return self.play_list(tracks, 0, false);
         }
@@ -7872,6 +7974,9 @@ impl App {
             self.send_remote_cmd(connect::RemoteCmd::ToggleShuffle);
             return;
         }
+        if self.jam_says_no("Aleatorio") {
+            return;
+        }
         self.settings.shuffle = !self.settings.shuffle;
         if let Some(current) = self.index {
             self.rebuild_order(current);
@@ -7884,6 +7989,9 @@ impl App {
     fn cycle_repeat(&mut self) {
         if self.connect_remote_active {
             self.send_remote_cmd(connect::RemoteCmd::CycleRepeat);
+            return;
+        }
+        if self.jam_says_no("Repetir") {
             return;
         }
         self.settings.repeat = (self.settings.repeat + 1) % 3;
@@ -7906,6 +8014,10 @@ impl App {
             }
             Some(Row::Track(i)) => {
                 let (tracks, start) = (self.tracks.clone(), *i);
+                // In a room, only that song: nobody wants the whole album of each.
+                if self.jam_adds(&tracks[start..=start], false) {
+                    return;
+                }
                 self.play_list(tracks, start, false);
             }
             None => {}
@@ -8012,7 +8124,7 @@ impl App {
     }
 
     fn preload_after(&mut self, index: usize) {
-        if self.sleeps_after_song() {
+        if self.sleeps_after_song() || self.jam.is_some() {
             return self.engine.send(Command::ClearPreload);
         }
         match self.after(index, false).and_then(|next| self.queue.get(next).cloned().map(|t| (next, t))) {
@@ -8046,6 +8158,7 @@ impl App {
                     }
                     self.preload_after(index);
                 }
+                self.jam_ready();
                 // After `set_current`, which forgets the lyrics of the song before: when one song
                 // led to the next by itself, asking first left the new one without lyrics.
                 self.ensure_lyrics();
@@ -8059,6 +8172,7 @@ impl App {
             }
             Event::Position { id, position, duration } => {
                 self.listen_progress(id, position, duration);
+                self.jam_heard(position);
                 self.skip_talk(position);
                 self.repeat_stretch(position);
                 self.lyrics_progress(position);
@@ -8136,6 +8250,9 @@ impl App {
                 if self.sleeps_after_song() {
                     return self.sleep_now();
                 }
+                if self.jam_finished() {
+                    return;
+                }
                 // Nothing was preloaded (e.g. the next one failed): continue if the order allows.
                 if let Some(next) = self.index.and_then(|i| self.after(i, false)) {
                     self.play_index(next);
@@ -8146,6 +8263,9 @@ impl App {
                     // (The next song failing to get ready says nothing about this one.)
                     if Some(index) == self.index {
                         ui.set_error_text(message.as_str().into());
+                        if self.jam_failed(&message) {
+                            return;
+                        }
                         // Skip a song that fails, but not a whole mix in a row: when YouTube is
                         // blocking, every skip asks again and keeps the block going.
                         self.failures_in_row += 1;
@@ -8182,7 +8302,7 @@ impl App {
     }
 
     fn skip_talk(&mut self, position: f64) {
-        if !self.settings.skip_talk {
+        if !self.settings.skip_talk || self.jam.is_some() {
             return;
         }
         let Some(Source::YouTube { id, .. }) = self.index.and_then(|i| self.queue.get(i)).map(|t| &t.source) else { return };
@@ -8202,7 +8322,7 @@ impl App {
 
     /// One button, three presses: here it starts, here it ends, enough.
     fn mark_stretch(&mut self) {
-        if self.index.is_none() || self.connect_remote_active {
+        if self.index.is_none() || self.connect_remote_active || self.jam_says_no("Repetir un tramo") {
             return;
         }
         self.stretch = match self.stretch {
@@ -8225,6 +8345,9 @@ impl App {
             Some((start, None)) => (format!("Desde {}", library::format_time(start)), "Marcar final"),
             Some((start, Some(end))) => (format!("Tramo {} – {}", library::format_time(start), library::format_time(end)), "Quitar"),
         };
+        let at = |seconds: f64| if self.duration > 0.0 { (seconds / self.duration).clamp(0.0, 1.0) as f32 } else { -1.0 };
+        ui.set_stretch_from(self.stretch.map_or(-1.0, |(start, _)| at(start)));
+        ui.set_stretch_to(self.stretch.and_then(|(_, end)| end).map_or(-1.0, at));
         ui.set_stretch_text(text.into());
         ui.set_stretch_label(label.into());
     }
@@ -8245,6 +8368,9 @@ impl App {
             self.send_remote_cmd(connect::RemoteCmd::TogglePlay);
             return;
         }
+        if self.jam_toggles() {
+            return;
+        }
         if self.index.is_some() {
             self.engine.send(Command::Toggle);
         } else {
@@ -8257,6 +8383,9 @@ impl App {
             self.send_remote_cmd(connect::RemoteCmd::Next);
             return;
         }
+        if self.jam_skips() {
+            return;
+        }
         self.failures_in_row = 0;
         if let Some(next) = self.index.and_then(|i| self.after(i, true)) {
             self.play_index(next);
@@ -8266,6 +8395,9 @@ impl App {
     fn previous(&mut self) {
         if self.connect_remote_active {
             self.send_remote_cmd(connect::RemoteCmd::Previous);
+            return;
+        }
+        if self.jam_seeks(0.0) {
             return;
         }
         let Some(index) = self.index else { return };
@@ -8529,12 +8661,13 @@ impl App {
                         }
                     }
                     connect::RemoteCmd::Pause => {
-                        if self.playing {
+                        if self.playing && !self.jam_toggles() {
                             self.engine.send(Command::Pause);
                         }
                     }
                     connect::RemoteCmd::Next => self.next(),
                     connect::RemoteCmd::Previous => self.previous(),
+                    connect::RemoteCmd::Seek(s) if self.jam_seeks(s) => {}
                     connect::RemoteCmd::Seek(s) => self.engine.send(Command::Seek(s)),
                     // The volume of a phone is the phone's, the one its buttons move.
                     #[cfg(target_os = "android")]
@@ -8653,7 +8786,9 @@ impl App {
                         self.settings.effects = fx.clone();
                         self.settings.rate = r;
                         self.engine.send(Command::Effects(fx));
-                        self.engine.send(Command::Rate(r));
+                        if self.jam.is_none() {
+                            self.engine.send(Command::Rate(r));
+                        }
                         self.push_effect_models();
                         self.persist_soon();
                     }
@@ -8920,6 +9055,9 @@ impl App {
         // One role at a time (see host.rs).
         if active && self.settings.connect_enabled {
             self.connect_host(false);
+        }
+        if active {
+            self.jam_leave();
         }
         self.connect_remote_active = active;
         self.connect_poll_failures = 0;
@@ -10239,6 +10377,8 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             dir_items: Vec::new(),
             folder_meta: HashMap::new(),
             yt_results: Vec::new(),
+            yt_videos: Vec::new(),
+            yt_on_videos: false,
             yt_busy: false,
             failures_in_row: 0,
             lyrics_open: false,
@@ -10360,6 +10500,10 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             connect_store: connect::ConnectStore::load(),
             connect_server: None,
             connect_remote_active: false,
+            jam: None,
+            jam_timer: Timer::default(),
+            jam_serial: 0,
+            jam_pending: None,
             connect_busy: false,
             connect_poll_busy: false,
             connect_poll_failures: 0,
@@ -10404,6 +10548,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.global::<Karaoke>().on_sung(|line, time| {
         TIMED_LYRICS.with(|timed| timed.borrow().as_ref().and_then(|l| l.sung(line.max(0) as usize, time as f64))).unwrap_or(-1.0)
     });
+    ui.global::<Initial>().on_of(|name| name.trim().chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default().into());
     ui.on_navigate(|page| with_app(|app| {
         trace!("nav {page}");
         let view = match page.as_str() {
@@ -10427,6 +10572,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.on_back(|| with_app(App::back));
     ui.on_action(|| with_app(App::action));
     ui.on_search(|text| with_app(|app| app.search(text.to_string())));
+    ui.on_search_side_changed(|side| with_app(|app| app.search_side(side == 1)));
     ui.on_activate(|row| with_app(|app| app.activate_row(row as usize)));
     ui.on_activate_card(|i| with_app(|app| {
         if let Some(view) = app.card_views.get(i as usize).cloned() {
@@ -10441,7 +10587,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.on_seek(|seconds| with_app(|app| {
         if app.connect_remote_active {
             app.send_remote_cmd(connect::RemoteCmd::Seek(seconds as f64));
-        } else {
+        } else if !app.jam_seeks(seconds as f64) {
             app.engine.send(Command::Seek(seconds as f64));
         }
     }));
@@ -10477,12 +10623,34 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             app.send_remote_cmd(connect::RemoteCmd::QueueActivate(row.max(0) as usize));
             return;
         }
+        if app.jam_plays(row.max(0) as usize) {
+            return;
+        }
         if let Some(&index) = app.order.get(row as usize) {
             app.play_index(index);
         }
     }));
     ui.on_queue_action(|row, action| with_app(|app| app.queue_action(row.max(0) as usize, &action)));
     ui.on_queue_clear(|| with_app(App::queue_clear));
+    ui.on_jam_start(|| with_app(App::jam_start));
+    ui.on_jam_join(|text| with_app(|app| app.jam_join(&text)));
+    ui.on_jam_leave(|| with_app(App::jam_leave));
+    ui.on_jam_end(|| with_app(App::jam_end));
+    ui.on_jam_invite(|| with_app(App::jam_invite));
+    ui.on_jam_share(|| with_app(App::jam_share));
+    ui.on_jam_show_qr(|| with_app(|app| app.jam_qr()));
+    ui.on_jam_answer(|yes| with_app(|app| app.jam_answer(yes)));
+    // Koda was opened by an invitation.
+    #[cfg(target_os = "android")]
+    Timer::single_shot(Duration::from_millis(800), android::open_waiting_link);
+    // Tests: two copies of Koda in the same room without going through the clipboard.
+    if cfg!(debug_assertions) {
+        if let Ok(code) = std::env::var("KODA_JAM") {
+            Timer::single_shot(Duration::from_secs(3), move || with_app(|app| app.jam_join(&code)));
+        }
+    }
+    ui.on_jam_rename(|name| with_app(|app| app.jam_rename(&name)));
+    ui.on_jam_control_toggled(|on| with_app(|app| app.jam_rules(on)));
     ui.on_export_playlist(|| with_app(App::export_current_playlist_m3u8));
     ui.on_import_playlist_file(|| with_app(App::import_playlist_from_file));
     ui.on_import_stop(|| with_app(App::stop_spotify_import));

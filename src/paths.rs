@@ -18,6 +18,17 @@ pub fn init_roots(config: PathBuf, cache: PathBuf, data: PathBuf) -> Result<(), 
     ROOTS.set(Roots { config, cache, data }).map_err(|_| "paths::init_roots ya fue llamado".to_string())
 }
 
+/// Koda opens once per folder of data: "" for the user's own, something else for each test folder.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn instance() -> String {
+    use std::hash::{Hash, Hasher};
+    test_home().map_or(String::new(), |home| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        home.hash(&mut hasher);
+        format!(".{:x}", hasher.finish())
+    })
+}
+
 /// Debug builds only: `KODA_HOME=<folder>` keeps everything (settings, lists, history, caches) in
 /// that folder, so trying things out never touches the user's own data.
 fn test_home() -> Option<PathBuf> {

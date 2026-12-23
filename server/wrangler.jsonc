@@ -1,0 +1,10 @@
+{
+  // Koda's meeting point on the internet: see README.md. Cloudflare's free plan is enough.
+  "name": "koda-relay",
+  "main": "src/index.js",
+  "compatibility_date": "2026-04-07",
+  "durable_objects": { "bindings": [{ "name": "ROOMS", "class_name": "Room" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+  // Nothing about who connects is kept.
+  "observability": { "enabled": false }
+}

@@ -636,7 +636,7 @@ const PROG_ID: &str = "Koda.Audio";
 fn pipe_name() -> String {
     // Named pipes are machine-wide: one per user.
     let user: String = std::env::var("USERNAME").unwrap_or_default().chars().filter(|c| c.is_alphanumeric()).collect();
-    format!(r"\\.\pipe\Koda.Open.{user}")
+    format!(r"\\.\pipe\Koda.Open.{user}{}", crate::paths::instance())
 }
 
 #[cfg(windows)]
@@ -672,7 +672,7 @@ pub fn wait_first_instance(message: &str, timeout: std::time::Duration) -> bool 
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
-    let name: Vec<u16> = "Local\\Koda.SingleInstance".encode_utf16().chain(std::iter::once(0)).collect();
+    let name: Vec<u16> = format!("Local\\Koda.SingleInstance{}", crate::paths::instance()).encode_utf16().chain(std::iter::once(0)).collect();
     let deadline = std::time::Instant::now() + timeout;
     loop {
         let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
@@ -716,6 +716,44 @@ pub fn first_instance(_message: &str) -> bool {
 #[cfg(not(windows))]
 pub fn wait_first_instance(_message: &str, _timeout: std::time::Duration) -> bool {
     true
+}
+
+/// Opens the system's share menu over the window: the user picks the app and the person.
+#[cfg(windows)]
+pub fn share(window: &slint::Window, title: &str, text: &str, link: &str) -> Result<(), String> {
+    use windows::core::{factory, HSTRING};
+    use windows::ApplicationModel::DataTransfer::{DataRequestedEventArgs, DataTransferManager};
+    use windows::Foundation::{TypedEventHandler, Uri};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::IDataTransferManagerInterop;
+    thread_local! {
+        // One answer at a time: the last one asked for.
+        static ASKED: std::cell::RefCell<Option<(DataTransferManager, i64)>> = const { std::cell::RefCell::new(None) };
+    }
+    let hwnd = HWND(hwnd(window).ok_or("the window is not shown")?);
+    let (title, text, link) = (HSTRING::from(title), HSTRING::from(text), HSTRING::from(link));
+    let open = || -> windows::core::Result<()> {
+        let interop = factory::<DataTransferManager, IDataTransferManagerInterop>()?;
+        let manager: DataTransferManager = unsafe { interop.GetForWindow(hwnd)? };
+        if let Some((before, token)) = ASKED.take() {
+            let _ = before.RemoveDataRequested(token);
+        }
+        let token = manager.DataRequested(&TypedEventHandler::new(move |_, args: windows::core::Ref<DataRequestedEventArgs>| {
+            let data = args.ok()?.Request()?.Data()?;
+            data.Properties()?.SetTitle(&title)?;
+            data.SetText(&text)?;
+            data.SetWebLink(&Uri::CreateUri(&link)?)
+        }))?;
+        ASKED.set(Some((manager, token)));
+        unsafe { interop.ShowShareUIForWindow(hwnd) }
+    };
+    open().map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn share(_window: &slint::Window, _title: &str, _text: &str, _link: &str) -> Result<(), String> {
+    Err("no share menu here".into())
 }
 
 /// Receives what later launches send (see `first_instance`), on a thread of its own.

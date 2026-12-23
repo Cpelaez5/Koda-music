@@ -679,7 +679,7 @@ fn default_remote_rate() -> f32 {
     1.0
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct RemoteTrackSpec {
     pub yt_id: Option<String>,
     pub title: String,

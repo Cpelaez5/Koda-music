@@ -79,6 +79,7 @@ fn commands() -> Vec<(&'static str, &'static str, Do)> {
         ("Vaciar la cola", "limpiar", Do::Clear),
         ("Apagar en 30 minutos", "temporizador dormir sleep", Do::Sleep(2)),
         ("Apagar al terminar la canción", "temporizador dormir sleep", Do::Sleep(6)),
+        ("Apagar al terminar la lista", "temporizador dormir sleep cola", Do::Sleep(7)),
         ("Quitar el temporizador", "dormir sleep", Do::Sleep(0)),
     ];
     for (name, words, tab) in [

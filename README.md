@@ -5,7 +5,7 @@
 # Koda
 
 **Reproductor de música nativo y *local-first* para Windows y Android, escrito en Rust.**  
-Hecho para escuchar, sin cuentas obligatorias ni rastreo: biblioteca local, descubrimiento musical, radio y letras sincronizadas, motor DSP de doble plato, visualizadores GPU, asistente de voz offline y sincronización LAN cifrada.
+Tu música y la música en línea en un solo lugar, gratis, sin cuenta obligatoria y sin rastreo. Escucha a la vez con quien quieras, esté donde esté.
 
 [![Último Release](https://img.shields.io/github/v/release/Cpelaez5/Koda-music?style=flat-square&label=release&color=2dd4bf)](https://github.com/Cpelaez5/Koda-music/releases/latest)
 [![Build Release](https://img.shields.io/github/actions/workflow/status/Cpelaez5/Koda-music/release.yml?style=flat-square&label=build)](https://github.com/Cpelaez5/Koda-music/actions/workflows/release.yml)
@@ -16,6 +16,8 @@ Hecho para escuchar, sin cuentas obligatorias ni rastreo: biblioteca local, desc
 [![Apoyar con Binance Pay](https://img.shields.io/badge/apoyar-Binance%20Pay-F0B90B?style=flat-square&logo=binance&logoColor=white)](#apoya-el-proyecto)
 
 <p>
+  <a href="https://koda-player.pages.dev"><strong>Web de Koda</strong></a>
+  &nbsp;·&nbsp;
   <a href="https://github.com/Cpelaez5/Koda-music/releases/latest"><strong>Descargar para Windows (x64 Portable)</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Cpelaez5/Koda-music/releases/latest"><strong>Descargar APK para Android (ARM64)</strong></a>
@@ -31,7 +33,7 @@ Hecho para escuchar, sin cuentas obligatorias ni rastreo: biblioteca local, desc
 
 <br />
 
-<img src="docs/screenshots/hero-desktop.png" width="100%" alt="Koda en Windows con Isla Dinámica flotante, mixes personalizados y paleta dinámica" />
+<img src="docs/screenshots/inicio.webp" width="100%" alt="Koda en Windows y en un teléfono Android" />
 
 </div>
 
@@ -43,6 +45,7 @@ Koda combina la inmediatez y ligereza de un reproductor de escritorio nativo (si
 
 - **Arranque instantáneo y consumo mínimo**: interfaz nativa renderizada con **Slint 1.18** a altos fotogramas por segundo y binario portable en Windows con el runtime de C++ enlazado estáticamente (sin instalador).
 - **Privacidad *local-first* sin cuentas obligatorias**: cero telemetría, cero rastreadores ocultos; tu biblioteca, favoritos, listas e historial se guardan únicamente en tus dispositivos.
+- **Escuchar juntos por internet**: una sala que se abre con un enlace o un código QR, sin registrarse. Todos oyen lo mismo a la vez y lo que viaja va cifrado de extremo a extremo.
 - **Ecosistema conectado en tu propia red**: controla tu PC desde el móvil y fusiona tus listas, favoritos, artistas seguidos y estadísticas por Wi-Fi con cifrado autenticado **`ChaCha20-Poly1305`**, sin servidores intermedios ni nubes de terceros.
 
 ---
@@ -50,6 +53,11 @@ Koda combina la inmediatez y ligereza de un reproductor de escritorio nativo (si
 ## Funciones principales
 
 ### 1. Biblioteca local ultrarrápida y paleta adaptativa
+
+<p align="center">
+  <img src="docs/screenshots/biblioteca.webp" width="100%" alt="Álbumes de la biblioteca de Koda" />
+</p>
+
 - **Formatos soportados**: `MP3`, `FLAC`, `Opus`, `M4A / AAC`, `OGG` y `WAV`, con lectura multihilo de metadatos y carátulas embebidas (`lofty`) y caché incremental en disco.
 - **Organización inteligente**: vistas por **Canciones**, **Álbumes** (con agrupación automática de álbumes con artistas invitados), **Artistas**, **Géneros**, **Carpetas del sistema** y listas personalizadas.
 - **Color vivo de portada**: Koda extrae el color dominante de la pista activa y adapta suavemente los acentos de la interfaz, el vinilo giratorio y los indicadores del sistema.
@@ -59,10 +67,7 @@ Koda combina la inmediatez y ligereza de un reproductor de escritorio nativo (si
 
 ### 2. Descubrimiento musical, radio online y caché local
 
-<p align="center">
-  <img src="docs/screenshots/youtube-music.png" width="100%" alt="Exploración y búsqueda online integrada en Koda" />
-</p>
-
+- **Canciones y vídeos por separado**: la búsqueda no los mezcla, un interruptor cambia de unos a otros y también puedes pegar un enlace.
 - **Exploración y descubrimiento**: busca canciones, álbumes, artistas y listas públicas, explora lanzamientos, tendencias, estados de ánimo (*Concentración*, *Ejercicio*, *Energía*, *Fiesta*, *Gaming*…) y radios automáticas (`Mix de…`) compatibles con YouTube Music.
 - **Reproducción con caché progresiva**: los flujos escuchados se almacenan temporalmente en caché local (con límite configurable en ajustes) para reproducirse de inmediato sin transferencias repetidas.
 - **Guardado local con metadatos (Windows y Android)**:
@@ -74,11 +79,11 @@ Koda combina la inmediatez y ligereza de un reproductor de escritorio nativo (si
 ### 3. Pantalla Completa (Big Picture), Letras sincronizadas y Visualizadores GPU
 
 <p align="center">
-  <img src="docs/screenshots/big-picture.png" width="100%" alt="Modo Pantalla Completa de Koda con letras sincronizadas, espectro y cola siguiente" />
+  <img src="docs/screenshots/pantalla-completa.webp" width="100%" alt="Letra sincronizada a pantalla completa sobre una escena de Koda" />
 </p>
 
 - **Letras sincronizadas y modo Karaoke**: lectura de archivos `.lrc` locales, etiquetas embebidas o búsqueda automática en `LRCLIB`, con resaltado en tiempo real, autodesplazamiento suave y ajuste fino de sincronía en vivo (`±0,25 s`).
-- **13 escenas visuales OpenGL por GPU**: shaders reactivos al pulso de graves y al análisis FFT de 24 bandas en tiempo real, con un **Director visual automático** que encadena escenas según la dinámica musical.
+- **14 escenas visuales OpenGL por GPU**: shaders reactivos al pulso de graves y al análisis FFT de 36 bandas en tiempo real, con un **Director visual automático** que encadena escenas según la dinámica musical.
 - **Mini-reproductor (`Ctrl+M`)**: ventana compacta siempre visible para controlar tu música mientras trabajas o juegas.
 
 ---
@@ -86,9 +91,10 @@ Koda combina la inmediatez y ligereza de un reproductor de escritorio nativo (si
 ### 4. Motor de audio de doble plato y rack DSP en tiempo real
 
 <p align="center">
-  <img src="docs/screenshots/audio-effects.png" width="100%" alt="Biblioteca de canciones junto al panel de Efectos con ecualizador de 10 bandas, preamplificador, dinámica, espacio y tono" />
+  <img src="docs/screenshots/efectos.webp" width="100%" alt="Panel de efectos de Koda, cada uno con su interruptor" />
 </p>
 
+- **Todo a la vista**: ocho efectos en una lista, cada uno con su interruptor y su resumen. Entra al detalle solo si quieres afinar, y guarda tus perfiles.
 - **Doble plato sobre libVLC 3**: transición **sin pausas (*gapless*)** cuando el fundido está en `0 s` o **fundido cruzado (*crossfade*)** suave configurable de `1 s` a `12 s`.
 - **Procesamiento DSP en vivo** (aplicado directamente sobre la salida de audio sin cortar la reproducción):
   - **EQ y X-Bass**: ecualizador gráfico de **10 bandas (`31 Hz – 16 kHz`)**, preamplificador, refuerzo de graves y *presets* acústicos.
@@ -98,10 +104,23 @@ Koda combina la inmediatez y ligereza de un reproductor de escritorio nativo (si
 
 ---
 
-### 5. Aplicación nativa para Android (ARM64)
+### 5. Escuchar juntos
 
 <p align="center">
-  <img src="docs/screenshots/android-showcase.png" width="100%" alt="Koda para Android mostrando Inicio, Biblioteca local de canciones con mini-reproductor y Mix online" />
+  <img src="docs/screenshots/juntos.webp" width="100%" alt="Una sala de Koda con dos personas" />
+</p>
+
+- **Crea una sala desde la cola** e invita con el menú de compartir del sistema, copiando el enlace o con un código QR. Quien entra no necesita cuenta.
+- **Todos oyen lo mismo a la vez**, aunque estén en países distintos: cada Koda reproduce la canción por su cuenta y solo viajan la cola y el reloj. Koda no emite ni guarda audio.
+- **Cada uno añade canciones**, y quien dirige decide si los demás pueden pausar y saltar. Al salir, tu cola te espera como estaba.
+- **Cifrado de extremo a extremo** con `ChaCha20-Poly1305`: la clave viaja en la parte del enlace que nunca llega al servidor, que no puede leer nombres, canciones ni mensajes. Sí ve, como cualquier servidor, las direcciones IP que se conectan.
+
+---
+
+### 6. Aplicación nativa para Android (ARM64)
+
+<p align="center">
+  <img src="docs/screenshots/android.webp" width="100%" alt="Koda en Android" />
 </p>
 
 - **100 % nativa en Rust (`aarch64-linux-android`)**: comparte el mismo motor de biblioteca, listas, estadísticas, efectos, actualizador y Koda Connect que la versión de escritorio.
@@ -110,13 +129,13 @@ Koda combina la inmediatez y ligereza de un reproductor de escritorio nativo (si
 
 ---
 
-### 6. Koda Connect (Control Remoto + Sincronización LAN E2E), Estadísticas y Voz Offline
+### 7. Koda Connect (Control Remoto + Sincronización LAN E2E), Estadísticas y Voz Offline
 
 <p align="center">
-  <img src="docs/screenshots/stats-and-settings.png" width="100%" alt="Estadísticas de escucha detalladas y panel de Ajustes con Koda Connect, Isla Dinámica, Asistente y Actualizaciones" />
+  <img src="docs/screenshots/estadisticas.webp" width="100%" alt="Estadísticas de escucha de Koda" />
 </p>
 
-- **Koda Connect — Control remoto y sincronización bidireccional por Wi-Fi**:
+- **Koda Connect, control remoto y sincronización bidireccional por Wi-Fi**:
   - **Descubrimiento automático** en red local (`UDP multicast 239.255.75.79:41871`) o conexión directa por IP:puerto.
   - **Modo Control Remoto**: maneja desde Android la reproducción, pausa, salto de pista, posición, volumen, aleatorio y repetición de Koda en Windows con estado y carátula en vivo.
   - **Sincronización sin pérdidas**: fusiona de forma idempotente **Mis favoritos**, **listas de reproducción**, **artistas seguidos** e **historial/estadísticas de escucha** entre PC y móvil (eliminando rutas locales privadas para que cada dispositivo resuelva las pistas por huella de metadatos o identificador).
@@ -202,9 +221,10 @@ ymusic-vlc-app/
 │   ├── online.rs         # Exploración y búsqueda de catálogos online (RustyPipe / JNI)
 │   ├── youtube.rs        # Caché progresiva de flujos, exportación local y etiquetado
 │   ├── connect.rs        # Koda Connect: descubrimiento UDP, X25519+PBKDF2+ChaCha20-Poly1305 y fusión LAN
+│   ├── jam.rs / room.rs / relay.rs  # Escuchar juntos: sala, reloj común y transporte cifrado
 │   ├── update.rs         # Auto-actualizador GitHub Releases con validación SHA-256
 │   ├── voice.rs          # Asistente de voz offline sobre whisper.cpp + coincidencia fonética
-│   ├── visual.rs / scenes.rs / spectrum.rs  # Analizador FFT y 13 visualizadores OpenGL por GPU
+│   ├── visual.rs / scenes.rs / spectrum.rs  # Analizador FFT y 14 visualizadores OpenGL por GPU
 │   ├── island.rs         # Isla Dinámica flotante con recorte geométrico en Windows
 │   └── android.rs        # Puente JNI (MediaSession, AudioFocus, MediaStore, permisos e insets)
 ├── ui/
@@ -212,6 +232,8 @@ ymusic-vlc-app/
 │   ├── app.slint         # Interfaz compartida adaptable (escritorio y móvil)
 │   └── desktop.slint     # Ventanas exclusivas de escritorio (Isla Dinámica, MiniPlayer y Bandeja)
 ├── android/              # Proyecto Gradle Kotlin (MainActivity, KodaPlaybackService, YouTubeExtractor)
+├── server/               # Relé de las salas (Cloudflare Worker): reenvía mensajes que no puede leer
+├── web/                  # Página de Koda
 ├── docs/                 # Documentación técnica (UPDATES.md, ANDROID-PORT.md, SECURITY-CONNECT.md)
 ├── DONATE.md             # Guía rápida y código QR para apoyar el proyecto
 ├── LICENSE               # Licencia GNU General Public License v3.0
