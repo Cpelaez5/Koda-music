@@ -134,10 +134,8 @@ object YouTubeExtractor {
             if (candidates.isEmpty()) {
                 return "ERR:No se encontró audio disponible para esta canción"
             }
-            val chosen = candidates.first()
-            val streamUrl = chosen.content
-            val ua = userAgentForStreamUrl(streamUrl)
-            "OK:$ua\t$streamUrl"
+            // Every stream, best first: YouTube sometimes refuses one and serves the next.
+            "OK:" + candidates.joinToString("\n") { "${userAgentForStreamUrl(it.content)}\t${it.content}" }
         }.getOrElse { e ->
             "ERR:${friendlyError(e)}"
         }

@@ -367,7 +367,8 @@ pub fn extract_youtube_playlist_id(input: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let raw_id = if let Some(idx) = trimmed.find("list=") {
+    // Phone keyboards may capitalise parts of a link; only the id is case-sensitive.
+    let raw_id = if let Some(idx) = trimmed.to_ascii_lowercase().find("list=") {
         trimmed[idx + 5..].split(['&', '#', ' ', '/']).next().unwrap_or("")
     } else if !trimmed.contains('/') && !trimmed.contains(' ') && trimmed.len() >= 10 {
         trimmed

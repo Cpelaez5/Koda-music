@@ -908,6 +908,19 @@ Reglas durante el refactor:
 - Hacer backup y restaurar `settings.json`, `playlists.json` e `history.jsonl` del usuario antes de
   probar.
 
+### 5.4 b Listas de Spotify (desde 0.3.10)
+
+- `spotify::fetch`: la página embed da el nombre, 100 canciones y un token anónimo; con él,
+  `spclient.wg.spotify.com/playlist/v2` da todas las URIs (páginas de 5000) y
+  `extended-metadata` (protobuf, 500 por petición) los títulos. No es una API documentada: si
+  falla, quedan las 100 primeras y `List::partial` lo dice en el mensaje final.
+- `App::spotify_step` busca de 60 en 60 y va llenando la lista. El trabajo vive en
+  `spotify-import.json` (config) y sigue solo al reabrir Koda; «Detener» lo borra.
+- Comprobaciones con red: `cargo test --lib a_long_list -- --ignored --nocapture` y
+  `KODA_SPOTIFY=<id> cargo test --lib real_songs -- --ignored --nocapture`.
+- `AUTOEQ_PROFILES`: añadir siempre al final (se guarda la posición); el orden que ve el usuario
+  sale de `display_order`.
+
 ### 5.5 Variables de entorno de diagnóstico (útiles en el refactor)
 
 | Variable | Efecto |

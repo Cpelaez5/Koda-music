@@ -35,7 +35,7 @@ pub fn latest_limiter_gr_db() -> f32 {
     f32::from_bits(LATEST_LIMITER_GR_DB.load(Ordering::Relaxed))
 }
 
-const MAX_EQ_BIQUADS: usize = 19; // 10 graphic + up to 6 AutoEq + 3 Studio parametric nodes
+const MAX_EQ_BIQUADS: usize = 23; // 10 graphic + up to 10 AutoEq + 3 Studio parametric nodes
 
 pub struct DspChain {
     sample_rate: u32,

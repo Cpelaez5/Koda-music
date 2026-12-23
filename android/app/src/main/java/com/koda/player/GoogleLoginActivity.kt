@@ -31,10 +31,18 @@ import android.widget.TextView
 class GoogleLoginActivity : Activity() {
     private var webView: WebView? = null
     private var delivered = false
+    private var sentToMusic = false
 
-    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // No WebView (disabled, or updating right now): say so instead of closing in silence.
+        runCatching { open() }.onFailure {
+            finishWith("ERR:No se pudo abrir la página de Google: activa o actualiza «Android System WebView» en Play Store y vuelve a intentarlo")
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun open() {
         wipe()
         window.statusBarColor = Color.rgb(24, 24, 27)
 
@@ -83,7 +91,13 @@ class GoogleLoginActivity : Activity() {
 
                 override fun onPageFinished(view: WebView, url: String?) {
                     address.text = android.net.Uri.parse(url ?: "").host ?: ""
-                    if (android.net.Uri.parse(url ?: "").host != "music.youtube.com") return
+                    val host = android.net.Uri.parse(url ?: "").host
+                    // Google sometimes leaves a new session on another YouTube page: go on by itself.
+                    if (host in STRAY_HOSTS && !sentToMusic) {
+                        sentToMusic = true
+                        view.loadUrl(MUSIC_ORIGIN)
+                    }
+                    if (host != "music.youtube.com") return
                     val cookie = CookieManager.getInstance().getCookie(MUSIC_ORIGIN).orEmpty()
                     val signedIn = cookie.split(';').map { it.trim().substringBefore('=') }
                         .any { it in AUTH_COOKIES }
@@ -121,7 +135,7 @@ class GoogleLoginActivity : Activity() {
         delivered = true
         KodaBridge.onGoogleSignIn(cookie)
         webView?.stopLoading()
-        wipe()
+        runCatching { wipe() }
         if (!isFinishing) finish()
     }
 
@@ -135,6 +149,7 @@ class GoogleLoginActivity : Activity() {
         private const val LOGIN_URL =
             "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F"
         private const val MUSIC_ORIGIN = "https://music.youtube.com"
+        private val STRAY_HOSTS = setOf("www.youtube.com", "m.youtube.com", "myaccount.google.com")
         private val AUTH_COOKIES = setOf("SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID")
     }
 }

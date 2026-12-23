@@ -75,6 +75,11 @@ slint::include_modules!();
 /// page (it then offers the button instead, so the page does not change under the user).
 const ONLINE_SWAP: Duration = Duration::from_millis(2500);
 
+/// Where a headphone profile is in the list the user sees.
+fn autoeq_row(profile: usize) -> i32 {
+    dsp::autoeq::display_order().iter().position(|&i| i == profile).unwrap_or(0) as i32
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
@@ -106,6 +111,10 @@ struct Settings {
     orbit: bool,
     /// Big Picture hides progress, transport and up-next when the mouse rests.
     big_hide_controls: bool,
+    /// ...and the cover and the title too: only the visualizer (and the lyrics) stay.
+    big_hide_all: bool,
+    /// Big Picture without the cover.
+    big_hide_cover: bool,
     /// Keep a listening history (statistics and recommendations).
     stats: bool,
     /// The queue folded to a rail of covers.
@@ -225,6 +234,8 @@ impl Default for Settings {
             spin_big: false,
             orbit: false,
             big_hide_controls: false,
+            big_hide_all: false,
+            big_hide_cover: false,
             stats: true,
             queue_compact: false,
             big_windowed: false,
@@ -1119,6 +1130,12 @@ struct App {
     remote_media_sig: String,
     remote_queue_art_keys: Vec<Option<String>>,
     import_busy: bool,
+    /// The Spotify list coming in, and which run of the import its answers belong to.
+    spotify_job: Option<spotify::Job>,
+    spotify_run: u64,
+    spotify_failures: u32,
+    /// Since when, and how many songs, for the time left.
+    spotify_pace: Option<(Instant, usize)>,
     output_device_ids: Vec<String>,
 }
 
@@ -1612,7 +1629,7 @@ impl App {
         ui.set_eq_bands(ModelRc::new(VecModel::from(bands)));
         ui.set_eq_preamp(params_with_step(&[("", "Preamplificador (dB)", -20.0, 20.0)], &[fx.eq_preamp], Some(0.5)));
         ui.set_eq_enabled(fx.eq_enabled);
-        ui.set_autoeq_index(fx.autoeq_index as i32);
+        ui.set_autoeq_index(autoeq_row(fx.autoeq_index));
         ui.set_studio_mode(fx.studio_mode);
         let studio_params = |n: &vlc::StudioNode| {
             let specs = [
@@ -1768,7 +1785,7 @@ impl App {
         }
         self.draft.autoeq_index = clamped;
         if let Some(ui) = self.ui() {
-            ui.set_autoeq_index(clamped as i32);
+            ui.set_autoeq_index(autoeq_row(clamped));
         }
         self.commit_effects();
         if clamped > 0 {
@@ -2061,7 +2078,8 @@ impl App {
         ui.set_set_spectrum_soft(s.spectrum_soft);
         ui.set_set_spin_big(s.spin_big);
         ui.set_set_orbit(s.orbit);
-        ui.set_set_big_hide_controls(s.big_hide_controls);
+        ui.set_set_big_rest(if s.big_hide_all { 2 } else { i32::from(s.big_hide_controls) });
+        ui.set_set_big_cover(!s.big_hide_cover);
         ui.set_set_stats(s.stats);
         ui.set_queue_compact(s.queue_compact);
         ui.set_big_windowed(s.big_windowed);
@@ -2203,7 +2221,7 @@ impl App {
                 self.settings.orbit = value;
                 self.update_spectrum();
             }
-            "big-hide-controls" => self.settings.big_hide_controls = value,
+            "big-cover" => self.settings.big_hide_cover = !value,
             "visualizer-soft" => {
                 self.settings.visualizer_soft = value;
                 self.update_spectrum();
@@ -2314,6 +2332,13 @@ impl App {
             self.push_settings();
             return;
         }
+        if key == "big-rest" {
+            self.settings.big_hide_controls = value >= 1;
+            self.settings.big_hide_all = value >= 2;
+            self.persist_soon();
+            self.push_settings();
+            return;
+        }
         if key == "visualizer" {
             // `value` is the position in the list (which leaves Órbita out on phones).
             self.settings.visualizer = visual::setting_from_choice(value.clamp(0, visual::choices() as i32 - 1) as usize) as i32;
@@ -2364,7 +2389,7 @@ impl App {
         let status = if self.ytm_busy {
             if self.ytm_connected { "Sincronizando tus listas…".to_string() } else { "Esperando a que inicies sesión en Google…".to_string() }
         } else if !self.ytm_connected {
-            String::new()
+            self.ytm_problem.clone().unwrap_or_default()
         } else if self.settings.ytm_last_sync == 0 {
             "Cuenta conectada".to_string()
         } else {
@@ -2418,16 +2443,17 @@ impl App {
             Ok(Some(cookie)) => ytm::connect(cookie, |result| {
                 let _ = slint::invoke_from_event_loop(move || with_app(|app| app.ytm_connected_done(result)));
             }),
-            Ok(None) => {
-                self.ytm_busy = false;
-                self.ytm_push();
-            }
-            Err(error) => {
-                self.ytm_busy = false;
-                self.ytm_push();
-                self.notify(error);
-            }
+            Ok(None) => self.ytm_not_connected("No se completó el inicio de sesión. Al terminar con Google, esa ventana se cierra sola: no hace falta cerrarla.".into()),
+            Err(error) => self.ytm_not_connected(error),
         }
+    }
+
+    /// Says why the account isn't connected, and leaves it written under the button.
+    fn ytm_not_connected(&mut self, why: String) {
+        self.ytm_busy = false;
+        self.ytm_problem = Some(why.clone());
+        self.ytm_push();
+        self.notify(why);
     }
 
     fn ytm_connected_done(&mut self, result: Result<(), String>) {
@@ -2435,10 +2461,11 @@ impl App {
         match result {
             Ok(()) => {
                 self.ytm_connected = true;
+                self.ytm_problem = None;
                 self.notify("Cuenta de YouTube Music conectada".into());
                 self.ytm_sync(true);
             }
-            Err(error) => self.notify(error),
+            Err(error) => return self.ytm_not_connected(format!("Google inició sesión, pero YouTube Music no aceptó la cuenta: {error}")),
         }
         self.ytm_push();
     }
@@ -2519,6 +2546,12 @@ impl App {
         self.ytm_busy = false;
         let library = match result {
             Ok(library) => library,
+            Err(error) if error == ytm::SIGNED_OUT => {
+                self.ytm_connected = false;
+                // That session is dead: nothing to keep.
+                ytm::disconnect(|_| {});
+                return self.ytm_not_connected(error);
+            }
             Err(error) => {
                 self.ytm_problem = Some(error.trim_start_matches("YouTube Music: ").to_string());
                 self.ytm_push();
@@ -2545,6 +2578,9 @@ impl App {
             infos.push(YtmListInfo { id: ytm::LIKED_ID.into(), name: "Me gusta".into(), count: liked.len(), music: true });
         } else if let Some(old) = self.settings.ytm_lists.iter().find(|l| l.id == ytm::LIKED_ID) {
             infos.push(old.clone());
+        }
+        if !library.lists_read {
+            infos.extend(self.settings.ytm_lists.iter().filter(|l| l.id != ytm::LIKED_ID).cloned());
         }
         infos.extend(library.lists.iter().map(|l| YtmListInfo { id: l.id.clone(), name: l.name.clone(), count: l.tracks.len(), music: l.music }));
         self.settings.ytm_lists = infos;
@@ -3624,20 +3660,25 @@ impl App {
                     sort_tracks(&mut self.tracks, sort_key, sort_desc);
                 }
                 if let View::Album(_) = self.view {
-                    let minutes = self.tracks.iter().map(|t| t.duration).sum::<f64>() / 60.0;
+                    let minutes = 0.0 + self.tracks.iter().map(|t| t.duration).sum::<f64>() / 60.0; // 0.0 +: an empty sum is -0
                     subtitle = format!("{subtitle}  ·  {}  ·  {} min", count(self.tracks.len(), "canción", "canciones"), minutes.round());
                 }
             }
             View::Playlist(id) => {
                 self.tracks = self.tracks_of(&self.view);
                 title = self.playlists.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
-                let minutes = self.tracks.iter().map(|t| t.duration).sum::<f64>() / 60.0;
+                let minutes = 0.0 + self.tracks.iter().map(|t| t.duration).sum::<f64>() / 60.0; // 0.0 +: an empty sum is -0
                 subtitle = format!("{}  ·  {} min", count(self.tracks.len(), "canción", "canciones"), minutes.round());
                 if self.playlists.iter().any(|p| p.id == id && p.origin.is_some()) {
                     subtitle.push_str("  ·  De YouTube Music");
                 }
                 empty_title = "Esta lista está vacía".into();
-                empty_hint = "Haz clic derecho en cualquier canción, local o de YouTube, y elige Añadir a lista.".into();
+                empty_hint = if cfg!(target_os = "android") {
+                    "Toca los tres puntos de cualquier canción, del teléfono o de YouTube, y elige Añadir a lista."
+                } else {
+                    "Haz clic derecho en cualquier canción, local o de YouTube, y elige Añadir a lista."
+                }
+                .into();
             }
             View::Playlists => {
                 title = "Tus listas".into();
@@ -3876,7 +3917,7 @@ impl App {
             View::Playlists => {
                 // A new list opens with its name ready to type.
                 let index = self.new_playlist(Vec::new());
-                self.open_playlist(index);
+                self.go(View::Playlist(self.playlists[index].id));
                 if let Some(ui) = self.ui() {
                     ui.set_playlist_renaming(true);
                 }
@@ -7497,7 +7538,6 @@ impl App {
         match event {
             Event::Started { id, duration } => {
                 self.failures_in_row = 0;
-                self.ensure_lyrics();
                 self.begin_listen(id, duration);
                 trace!("started id={id}");
                 if let Some(&index) = self.ids.get(&id) {
@@ -7510,6 +7550,9 @@ impl App {
                     }
                     self.preload_after(index);
                 }
+                // After `set_current`, which forgets the lyrics of the song before: when one song
+                // led to the next by itself, asking first left the new one without lyrics.
+                self.ensure_lyrics();
                 if duration > 0.0 {
                     self.duration = duration;
                     ui.set_duration(duration as f32);
@@ -8735,32 +8778,84 @@ impl App {
     }
 
     /// A public Spotify playlist: its songs from your music first, the rest from YouTube Music.
+    /// The list appears with its first songs and fills up while Koda is used; a long one
+    /// (thousands of songs take minutes) goes on where it was if Koda is closed meanwhile.
     fn import_spotify(&mut self, id: String) {
         self.set_import_busy(true);
+        if let Some(job) = spotify::load_job().filter(|job| job.id == id) {
+            self.notify(format!("Sigo trayendo «{}» donde quedó", job.name));
+            return self.start_spotify_job(job);
+        }
         self.notify("Leyendo la lista de Spotify…".into());
+        self.push_import_status("Leyendo la lista de Spotify…".into());
         std::thread::spawn(move || {
             let result = spotify::fetch(&id);
-            let _ = slint::invoke_from_event_loop(move || with_app(|app| app.spotify_fetched(result)));
+            let _ = slint::invoke_from_event_loop(move || with_app(|app| app.spotify_fetched(id, result)));
         });
     }
 
-    fn spotify_fetched(&mut self, result: Result<spotify::List, String>) {
+    fn push_import_status(&self, text: String) {
+        if let Some(ui) = self.ui() {
+            ui.set_import_status(text.into());
+            ui.set_import_stoppable(self.spotify_job.is_some());
+        }
+    }
+
+    fn spotify_fetched(&mut self, id: String, result: Result<spotify::List, String>) {
         let list = match result {
             Ok(list) => list,
             Err(error) => {
                 self.set_import_busy(false);
+                self.push_import_status(error.clone());
                 return self.notify(error);
             }
         };
+        if let Some(ui) = self.ui() {
+            ui.set_import_url_input(SharedString::new());
+        }
+        self.notify(format!("«{}»: {}. Puedes seguir usando Koda mientras se llena", list.name, count(list.songs.len(), "canción", "canciones")));
+        let name = if list.name.is_empty() { playlists::next_name(&self.playlists) } else { list.name };
+        let total = list.total.unwrap_or(list.songs.len());
+        self.start_spotify_job(spotify::Job { id, playlist: None, name, songs: list.songs, next: 0, found: 0, from_library: 0, total, partial: list.partial });
+    }
+
+    fn start_spotify_job(&mut self, job: spotify::Job) {
+        self.set_import_busy(true);
+        spotify::save_job(Some(&job));
+        self.spotify_job = Some(job);
+        self.spotify_run += 1;
+        self.spotify_failures = 0;
+        self.spotify_pace = Some((Instant::now(), 0));
+        self.spotify_step(self.spotify_run);
+    }
+
+    /// Looks for the next few songs. `run` tells a waiting step that the import was stopped.
+    fn spotify_step(&mut self, run: u64) {
+        if run != self.spotify_run {
+            return;
+        }
+        let Some(job) = &self.spotify_job else { return };
+        // The user deleted the list while it was filling: enough.
+        if job.playlist.is_some_and(|id| !self.playlists.iter().any(|p| p.id == id)) {
+            return self.stop_spotify_import();
+        }
+        if job.next >= job.songs.len() {
+            return self.finish_spotify_import();
+        }
+        // Few at first, so the list shows up at once.
+        let size = if job.next == 0 { 24 } else { 60 };
+        let songs: Vec<spotify::Song> = job.songs[job.next..].iter().take(size).cloned().collect();
+        let mut status = format!("«{}»: {} de {}", job.name, job.next, job.songs.len());
+        if let Some((since, done)) = self.spotify_pace.filter(|(_, done)| *done >= 60) {
+            let left = since.elapsed().as_secs_f64() / done as f64 * (job.songs.len() - job.next) as f64;
+            status.push_str(&if left < 60.0 { " · queda menos de un minuto".to_string() } else { format!(" · quedan unos {} min", (left / 60.0).ceil() as u64) });
+        }
+        self.push_import_status(status);
         // Songs already in the library play from the user's files.
-        let local: Vec<Option<Item>> = list.songs.iter().map(|song| self.library_item_for(song)).collect();
-        let missing: Vec<usize> = (0..list.songs.len()).filter(|&i| local[i].is_none()).collect();
-        let wanted: Vec<spotify::Song> = missing.iter().map(|&i| list.songs[i].clone()).collect();
-        self.notify(format!("Buscando {} de «{}» en YouTube Music…", count(wanted.len(), "canción", "canciones"), list.name));
+        let local: Vec<Option<Item>> = songs.iter().map(|song| self.library_item_for(song)).collect();
+        let wanted: Vec<spotify::Song> = songs.iter().zip(&local).filter(|(_, item)| item.is_none()).map(|(song, _)| song.clone()).collect();
         online::match_songs(wanted, move |result| {
-            let _ = slint::invoke_from_event_loop(move || {
-                with_app(|app| app.spotify_matched(list, local, missing, result));
-            });
+            let _ = slint::invoke_from_event_loop(move || with_app(|app| app.spotify_matched(run, songs, local, result)));
         });
     }
 
@@ -8768,7 +8863,8 @@ impl App {
     /// length.
     fn library_item_for(&self, song: &spotify::Song) -> Option<Item> {
         let title = song.title.as_str();
-        let base = title.split(" (").next().unwrap_or(title);
+        // Without what a "(feat. X)" adds; a remix without its "(X Remix)" would be the original.
+        let base = if online::is_version(title) { title } else { title.split(" (").next().unwrap_or(title) };
         let path = song
             .artists
             .iter()
@@ -8780,48 +8876,98 @@ impl App {
         library.get(&path).map(|s| Track::from_song(s).to_item())
     }
 
-    fn spotify_matched(&mut self, list: spotify::List, mut items: Vec<Option<Item>>, missing: Vec<usize>, result: Result<Vec<Option<youtube::YtTrack>>, String>) {
-        self.set_import_busy(false);
-        let from_library = items.iter().filter(|i| i.is_some()).count();
-        match result {
-            Ok(found) => {
-                for (&index, track) in missing.iter().zip(found) {
-                    let song = &list.songs[index];
-                    items[index] = track.map(|t| Item::YouTube {
-                        id: t.id,
-                        title: song.title.clone(),
-                        artist: song.artists.join(", "),
-                        album: t.album,
-                        duration: if song.duration > 0.0 { song.duration } else { t.duration },
-                        thumbnail: t.thumbnail,
-                    });
+    fn spotify_matched(&mut self, run: u64, songs: Vec<spotify::Song>, local: Vec<Option<Item>>, result: Result<Vec<Option<youtube::YtTrack>>, String>) {
+        if run != self.spotify_run {
+            return;
+        }
+        let Some(mut job) = self.spotify_job.take() else { return };
+        let found = match result {
+            Ok(found) => found,
+            Err(error) => {
+                trace!("spotify import: {error}");
+                self.spotify_failures += 1;
+                let wait = 30 * u64::from(self.spotify_failures);
+                let name = job.name.clone();
+                self.spotify_job = Some(job);
+                if self.spotify_failures <= 4 {
+                    self.push_import_status(format!("«{name}»: YouTube Music no responde, vuelvo a intentarlo en {wait} s"));
+                    Timer::single_shot(Duration::from_secs(wait), move || with_app(|app| app.spotify_step(run)));
+                } else {
+                    // Kept on disk: it goes on when Koda opens again or the link is pasted again.
+                    self.spotify_job = None;
+                    self.spotify_run += 1;
+                    self.set_import_busy(false);
+                    self.push_import_status(format!("«{name}» quedó en pausa: YouTube Music no responde. Sigue sola al volver a abrir Koda, o pega otra vez su enlace."));
+                    self.notify(format!("«{name}» quedó en pausa: YouTube Music no responde"));
+                }
+                return;
+            }
+        };
+        self.spotify_failures = 0;
+        let mut found = found.into_iter();
+        let mut items = Vec::new();
+        for (song, local) in songs.iter().zip(local) {
+            if let Some(item) = local {
+                job.from_library += 1;
+                items.push(item);
+            } else if let Some(t) = found.next().flatten() {
+                items.push(Item::YouTube {
+                    id: t.id,
+                    title: song.title.clone(),
+                    artist: song.artists.join(", "),
+                    album: t.album,
+                    duration: if song.duration > 0.0 { song.duration } else { t.duration },
+                    thumbnail: t.thumbnail,
+                });
+            }
+        }
+        job.next += songs.len();
+        job.found += items.len();
+        if let Some((_, done)) = &mut self.spotify_pace {
+            *done += songs.len();
+        }
+        if !items.is_empty() {
+            match job.playlist {
+                Some(id) => {
+                    if let Some(list) = self.playlists.iter_mut().find(|p| p.id == id) {
+                        list.items.extend(items);
+                        self.save_playlists();
+                        if matches!(self.view, View::Playlist(v) if v == id) {
+                            self.render();
+                        }
+                    }
+                }
+                None => {
+                    let id = playlists::next_id(&self.playlists);
+                    self.playlists.push(Playlist { pinned: None, renamed: false, id, name: job.name.clone(), items, origin: None });
+                    job.playlist = Some(id);
+                    self.save_playlists();
+                    self.open_playlist(self.playlists.len() - 1);
                 }
             }
-            Err(error) => self.notify(error),
         }
-        let total = list.songs.len();
-        let items: Vec<Item> = items.into_iter().flatten().collect();
-        if items.is_empty() {
-            return self.notify(format!("No se encontró ninguna canción de «{}»", list.name));
-        }
-        let lost = total - items.len();
-        let name = if list.name.is_empty() { playlists::next_name(&self.playlists) } else { list.name.clone() };
-        let id = playlists::next_id(&self.playlists);
-        self.playlists.push(Playlist { pinned: None, renamed: false, id, name: name.clone(), items, origin: None });
-        self.save_playlists();
-        if let Some(ui) = self.ui() {
-            ui.set_import_url_input(SharedString::new());
-        }
-        let index = self.playlists.len() - 1;
-        self.open_playlist(index);
-        let mut message = format!("«{name}» importada de Spotify: {} de {total}", count(total - lost, "canción", "canciones"));
-        if from_library > 0 {
-            message.push_str(&format!(" ({from_library} de tu música)"));
-        }
-        if lost > 0 {
-            message.push_str(&format!(" · {} sin encontrar", lost));
-        }
+        spotify::save_job(Some(&job));
+        self.spotify_job = Some(job);
+        self.spotify_step(run);
+    }
+
+    fn finish_spotify_import(&mut self) {
+        let Some(job) = self.spotify_job.take() else { return };
+        self.spotify_run += 1;
+        spotify::save_job(None);
+        self.set_import_busy(false);
+        let message = job.summary();
+        self.push_import_status(message.clone());
         self.notify(message);
+    }
+
+    /// The user's "Detener" (or the list was deleted): what came in stays.
+    fn stop_spotify_import(&mut self) {
+        let Some(job) = self.spotify_job.take() else { return };
+        self.spotify_run += 1;
+        spotify::save_job(None);
+        self.set_import_busy(false);
+        self.push_import_status(format!("Importación detenida: {} de «{}»", count(job.found, "canción", "canciones"), job.name));
     }
 
     fn import_playlist_from_url(&mut self, raw_url: String) {
@@ -8836,14 +8982,15 @@ impl App {
             return self.import_spotify(id);
         }
         let Some(list_id) = playlists::extract_youtube_playlist_id(&trimmed) else {
-            self.notify("Pega un enlace de una lista de YouTube Music (playlist?list=…) o de Spotify (open.spotify.com/playlist/…)".into());
+            // Under the button, where it stays: a notice is cut on a phone and gone in seconds.
+            self.push_import_status("Ese enlace no es de una lista. Vale uno de YouTube Music (…/playlist?list=…) o de Spotify (open.spotify.com/playlist/…).".into());
             return;
         };
         self.import_busy = true;
         if let Some(ui) = self.ui() {
             ui.set_import_busy(true);
         }
-        self.notify("Importando playlist desde YouTube Music…".into());
+        self.push_import_status("Leyendo la lista de YouTube Music…".into());
         online::list(Target::Playlist(list_id), move |res| {
             let _ = slint::invoke_from_event_loop(move || {
                 with_app(|app| {
@@ -8854,7 +9001,7 @@ impl App {
                     match res {
                         Ok(list) => {
                             if list.tracks.is_empty() {
-                                app.notify("La playlist está vacía o es privada".into());
+                                app.push_import_status("Esa lista está vacía o es privada. Hazla pública o «No listada» y prueba otra vez.".into());
                                 return;
                             }
                             let name = if list.name.trim().is_empty() {
@@ -8878,6 +9025,7 @@ impl App {
                             let id = playlists::next_id(&app.playlists);
                             app.playlists.push(Playlist { pinned: None, renamed: false, id, name: name.clone(), items, origin: None });
                             app.save_playlists();
+                            app.push_import_status(String::new());
                             if let Some(ui) = app.ui() {
                                 ui.set_import_url_input(SharedString::new());
                             }
@@ -8885,7 +9033,7 @@ impl App {
                             app.open_playlist(idx);
                             app.notify(format!("Playlist «{name}» importada ({n} canciones)"));
                         }
-                        Err(err) => app.notify(format!("No se pudo importar la playlist: {err}")),
+                        Err(err) => app.push_import_status(format!("No se pudo importar la lista: {err}")),
                     }
                 });
             });
@@ -9216,7 +9364,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             .chain(detected_devices.into_iter().map(|(_, name)| name)),
     ));
     ui.set_autoeq_profiles(strings(
-        dsp::autoeq::AUTOEQ_PROFILES.iter().map(|p| p.name.to_string()),
+        dsp::autoeq::display_order().into_iter().map(|i| dsp::autoeq::AUTOEQ_PROFILES[i].name.to_string()),
     ));
 
     let (presets, band_labels) = match vlc::get() {
@@ -9456,6 +9604,10 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             remote_media_sig: String::new(),
             remote_queue_art_keys: Vec::new(),
             import_busy: false,
+            spotify_job: None,
+            spotify_run: 0,
+            spotify_failures: 0,
+            spotify_pace: None,
             output_device_ids,
         })
     });
@@ -9509,7 +9661,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.on_effect_changed(|group, index, value| with_app(|app| app.effect_changed(&group, index as usize, value)));
     ui.on_eq_preset(|index| with_app(|app| app.apply_preset(index.max(0) as usize)));
     ui.on_room_preset(|index| with_app(|app| app.apply_room_preset(index.max(0) as usize)));
-    ui.on_autoeq_selected(|index| with_app(|app| app.apply_autoeq(index.max(0) as usize)));
+    ui.on_autoeq_selected(|index| with_app(|app| app.apply_autoeq(dsp::autoeq::display_order().get(index.max(0) as usize).copied().unwrap_or(0))));
     ui.on_pitch_step(|step| with_app(|app| app.step_pitch(step)));
     ui.on_effects_profile(|index| with_app(|app| app.load_effect_profile(index.max(0) as usize)));
     ui.on_effects_save_profile(|name| with_app(|app| app.save_effect_profile(&name)));
@@ -9531,6 +9683,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.on_queue_clear(|| with_app(App::queue_clear));
     ui.on_export_playlist(|| with_app(App::export_current_playlist_m3u8));
     ui.on_import_playlist_file(|| with_app(App::import_playlist_from_file));
+    ui.on_import_stop(|| with_app(App::stop_spotify_import));
     ui.on_import_playlist_url(|url| with_app(|app| app.import_playlist_from_url(url.to_string())));
     ui.on_queue_to_playlist(|row, playlist| with_app(|app| app.queue_to_playlist(row.max(0) as usize, playlist)));
     ui.on_queue_move(|from, to| with_app(|app| app.queue_move(from.max(0) as usize, to.max(0) as usize)));
@@ -9947,6 +10100,16 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
         }
         #[cfg(all(windows, feature = "desktop"))]
         std::thread::spawn(google_login::remove_stale_profiles);
+        // A Spotify list that was still coming in when Koda closed goes on.
+        Timer::single_shot(Duration::from_secs(8), || {
+            with_app(|app| {
+                if !app.import_busy {
+                    if let Some(job) = spotify::load_job() {
+                        app.start_spotify_job(job);
+                    }
+                }
+            })
+        });
         // A connected YouTube Music account brings its lists in again twice a day.
         Timer::single_shot(Duration::from_secs(6), || {
             with_app(|app| {

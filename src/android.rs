@@ -165,8 +165,9 @@ pub fn vault(input: &[u8], seal: bool) -> Option<Vec<u8>> {
     (!out.is_empty()).then(|| b64.decode(out).ok()).flatten()
 }
 
-/// Resolves a YouTube audio `(user_agent, stream_url)` pair through Kotlin's `NewPipeExtractor`.
-pub fn resolve_youtube_audio(video_id: &str, prefer_opus: bool) -> Result<(String, String), String> {
+/// Resolves a YouTube song's audio streams, best first, as `(user_agent, stream_url)` pairs
+/// through Kotlin's `NewPipeExtractor`. Never empty.
+pub fn resolve_youtube_audio(video_id: &str, prefer_opus: bool) -> Result<Vec<(String, String)>, String> {
     with_bridge(|env, bridge, _| {
         let id = JString::from_str(env, video_id).map_err(|e| e.to_string())?;
         let val = env
@@ -179,15 +180,14 @@ pub fn resolve_youtube_audio(video_id: &str, prefer_opus: bool) -> Result<(Strin
             .map_err(|e| format!("Error llamando a NewPipeExtractor: {e}"))?;
         let res = jstring_from_val(env, val)?;
         if let Some(payload) = res.strip_prefix("OK:") {
-            if let Some((ua, url)) = payload.split_once('\t') {
-                if !url.is_empty() {
-                    return Ok((ua.to_string(), url.to_string()));
-                }
-            } else if !payload.is_empty() {
-                return Ok((
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0".into(),
-                    payload.to_string(),
-                ));
+            let streams: Vec<(String, String)> = payload
+                .lines()
+                .filter_map(|line| line.split_once('\t'))
+                .filter(|(_, url)| !url.is_empty())
+                .map(|(ua, url)| (ua.to_string(), url.to_string()))
+                .collect();
+            if !streams.is_empty() {
+                return Ok(streams);
             }
         }
         Err(res.strip_prefix("ERR:").unwrap_or(&res).to_string())
@@ -676,7 +676,11 @@ pub extern "system" fn Java_com_koda_player_KodaBridge_nativeOnGoogleSignIn<'cal
     let _ = unowned_env.with_env(|env| -> Result<(), jni::errors::Error> {
         let cookie = cookie.try_to_string(env).unwrap_or_default();
         let _ = slint::invoke_from_event_loop(move || {
-            with_app(|app| app.ytm_signed_in(Ok(Some(cookie).filter(|c| !c.is_empty()))));
+            let result = match cookie.strip_prefix("ERR:") {
+                Some(error) => Err(error.to_string()),
+                None => Ok(Some(cookie).filter(|c| !c.is_empty())),
+            };
+            with_app(|app| app.ytm_signed_in(result));
         });
         Ok(())
     });

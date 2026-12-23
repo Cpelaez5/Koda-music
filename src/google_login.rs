@@ -24,6 +24,8 @@ const LOGIN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtub
 const MUSIC_URL: &str = "https://music.youtube.com";
 /// The session cookies YouTube signs requests with: present only once signed in.
 const AUTH_COOKIES: &[&str] = &["SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID"];
+/// The helper's exit code when WebView2 can't start (0 signed in, 1 closed by the user).
+const WEBVIEW_FAILED: i32 = 3;
 const PREFIX: &str = "KODA-SESSION:";
 
 /// Opens the sign-in window and waits for it. `Ok(Some(cookie))` once signed in, `Ok(None)` when
@@ -47,6 +49,11 @@ pub fn sign_in() -> Result<Option<String>, String> {
         .map_err(|e| format!("No se pudo abrir el inicio de sesión: {e}"));
     remove_profile(&profile);
     let output = output?;
+    match output.status.code() {
+        Some(0 | 1) => {}
+        Some(WEBVIEW_FAILED) => return Err("No se pudo abrir la página de Google: falta «Microsoft Edge WebView2» o está dañado. Instálalo desde la web de Microsoft y vuelve a intentarlo".into()),
+        code => return Err(format!("La ventana de inicio de sesión se cerró por un error ({})", code.map_or("sin código".into(), |c| c.to_string()))),
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     Ok(text.lines().find_map(|line| line.strip_prefix(PREFIX)).map(str::to_string).filter(|c| !c.is_empty()))
 }
@@ -114,9 +121,11 @@ pub fn run_window(profile: PathBuf) -> ! {
         .build(&window)
     {
         Ok(webview) => webview,
-        Err(_) => std::process::exit(3),
+        Err(_) => std::process::exit(WEBVIEW_FAILED),
     };
 
+    // Google sometimes leaves a new session on another YouTube page: Koda goes on by itself.
+    let mut sent_to_music = false;
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(700));
         match event {
@@ -124,8 +133,12 @@ pub fn run_window(profile: PathBuf) -> ! {
                 window.set_title(&format!("Iniciar sesión con Google · {}", host_of(&url)));
             }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
-                let on_music = webview.url().is_ok_and(|url| host_of(&url) == "music.youtube.com");
-                if !on_music {
+                let host = webview.url().map(|url| host_of(&url)).unwrap_or_default();
+                if matches!(host.as_str(), "www.youtube.com" | "m.youtube.com" | "myaccount.google.com") && !sent_to_music {
+                    sent_to_music = true;
+                    let _ = webview.load_url(MUSIC_URL);
+                }
+                if host != "music.youtube.com" {
                     return;
                 }
                 let Ok(cookies) = webview.cookies_for_url(MUSIC_URL) else { return };

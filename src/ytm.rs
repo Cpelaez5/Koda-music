@@ -19,6 +19,8 @@ const MAX_LISTS: usize = 200;
 
 /// The account's "Liked music" list.
 pub const LIKED_ID: &str = "LM";
+/// `fetch_library`'s error when Google ended the session.
+pub const SIGNED_OUT: &str = "Google cerró la sesión de este equipo. Vuelve a conectar tu cuenta; tus listas siguen en Koda";
 /// Lists that are not music collections ("Episodes for later").
 const SKIPPED_IDS: &[&str] = &[LIKED_ID, "SE"];
 
@@ -38,6 +40,8 @@ pub struct Library {
     /// `None` when they couldn't be read (the linked list then stays as it was).
     pub liked: Option<Vec<YtTrack>>,
     pub lists: Vec<RemoteList>,
+    /// `false`: the account's lists couldn't be read (`lists` is empty, not the account).
+    pub lists_read: bool,
     /// What couldn't be read, for the account card: one part failing doesn't stop the rest.
     pub problems: Vec<String>,
 }
@@ -113,10 +117,18 @@ pub fn fetch_library(done: impl FnOnce(Result<Library, String>) + Send + 'static
                     None
                 }
             };
+            // Google can end a session on its own. YouTube Music then answers as to a stranger
+            // (an odd page, no lists) instead of saying so: ask it plainly.
+            if liked.is_none() || saved.as_ref().is_none_or(|s| s.is_empty()) {
+                if let Err(rustypipe::error::Error::Auth(_)) = yt.client.user_auth_check_cookie().await {
+                    return Err(SIGNED_OUT.into());
+                }
+            }
             if liked.is_none() && saved.is_none() {
                 return Err(friendly(&problems.join(" · ")));
             }
 
+            let lists_read = saved.is_some();
             let mut lists = Vec::new();
             let mut failed = 0;
             for item in saved.unwrap_or_default().into_iter().filter(|p| !SKIPPED_IDS.contains(&p.id.as_str())) {
@@ -160,7 +172,7 @@ pub fn fetch_library(done: impl FnOnce(Result<Library, String>) + Send + 'static
             if failed > 1 {
                 problems.push(format!("y {} listas más", failed - 1));
             }
-            Ok(Library { liked, lists, problems })
+            Ok(Library { liked, lists, lists_read, problems })
         },
         done,
     );

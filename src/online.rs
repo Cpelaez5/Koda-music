@@ -314,7 +314,24 @@ mod tests {
 /// Title or name reduced to letters and digits ("Dancin (feat. Luvli) [Krono Remix]" and
 /// "Dancin (feat. Luvli) (Krono Remix)" match).
 fn simplify(text: &str) -> String {
-    text.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+    plain(text).chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// Lowercase and without accents.
+fn plain(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            c => c,
+        })
+        .collect()
 }
 
 fn same_name(a: &str, b: &str) -> bool {
@@ -323,38 +340,31 @@ fn same_name(a: &str, b: &str) -> bool {
 }
 
 /// The YouTube Music song that is this song from another service (a Spotify playlist), if a
-/// search finds one that clearly is: same artist, same title and about the same length.
+/// search finds one that clearly is: same artist, same title, same version and about the same
+/// length. `Err` when the searches themselves fail (no connection, YouTube asking for a pause):
+/// that is not "not found", so the caller can wait and ask again.
 pub fn match_songs(songs: Vec<crate::spotify::Song>, done: impl FnOnce(Result<Vec<Option<YtTrack>>, String>) + Send + 'static) {
     run(
         async move {
-            let yt = youtube::get()?;
             let mut found = Vec::with_capacity(songs.len());
             // A few searches at a time: fast, without hammering YouTube.
             for chunk in songs.chunks(6) {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .cloned()
-                    .map(|song| {
-                        let query = yt.client.query();
-                        tokio::spawn(async move {
-                            let artist = song.artists.first().cloned().unwrap_or_default();
-                            let text = format!("{artist} {}", base_title(&song.title));
-                            let results = query.music_search_tracks(&text).await.ok()?;
-                            results
-                                .items
-                                .items
-                                .into_iter()
-                                .take(6)
-                                .map(track)
-                                .map(|t| (song_score(&song, &t), t))
-                                .filter(|(score, _)| *score >= 60)
-                                .max_by_key(|(score, _)| *score)
-                                .map(|(_, t)| t)
-                        })
-                    })
-                    .collect();
+                let handles: Vec<_> = chunk.iter().cloned().map(|song| tokio::spawn(match_song(song))).collect();
+                let (mut failed, mut reason) = (0, String::new());
                 for handle in handles {
-                    found.push(handle.await.ok().flatten());
+                    found.push(match handle.await {
+                        Ok(Ok(track)) => track,
+                        Ok(Err(error)) => {
+                            failed += 1;
+                            reason = error;
+                            None
+                        }
+                        Err(_) => None,
+                    });
+                }
+                // One odd answer is that song's; several at once are the connection's.
+                if failed >= 2 && failed * 2 > chunk.len() {
+                    return Err(reason);
                 }
             }
             Ok(found)
@@ -363,19 +373,89 @@ pub fn match_songs(songs: Vec<crate::spotify::Song>, done: impl FnOnce(Result<Ve
     );
 }
 
+async fn match_song(song: crate::spotify::Song) -> Result<Option<YtTrack>, String> {
+    let artist = song.artists.first().cloned().unwrap_or_default();
+    // A remix or a live take is searched with its whole title, or only the original turns up.
+    let version = !version_words(&song.title).is_empty();
+    let title = if version { song.title.replace(['(', ')', '[', ']'], " ").replace(" - ", " ") } else { base_title(&song.title).to_string() };
+    let text = format!("{artist} {title}");
+    let songs = retrying(|| async { youtube::get()?.client.query().music_search_tracks(&text).await.map_err(|e| e.to_string()) }).await?;
+    if let Some(track) = best_match(&song, songs.items.items) {
+        return Ok(Some(track));
+    }
+    // Many remixes, and oddly some huge hits, only turn up as their official video.
+    let videos = retrying(|| async { youtube::get()?.client.query().music_search_videos(&text).await.map_err(|e| e.to_string()) }).await?;
+    Ok(best_match(&song, videos.items.items))
+}
+
+async fn retrying<T, F: std::future::Future<Output = Result<T, String>>>(ask: impl Fn() -> F) -> Result<T, String> {
+    for wait in [1, 4] {
+        if let Ok(answer) = ask().await {
+            return Ok(answer);
+        }
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
+    ask().await
+}
+
+fn best_match(song: &crate::spotify::Song, results: Vec<TrackItem>) -> Option<YtTrack> {
+    let mut best: Option<(i32, YtTrack)> = None;
+    for candidate in results.into_iter().take(8).map(track) {
+        let score = song_score(song, &candidate);
+        // On a tie the first stays: YouTube's own order.
+        if score >= 60 && best.as_ref().is_none_or(|(top, _)| score > *top) {
+            best = Some((score, candidate));
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
 /// A title without what versions add: "VOGUE (feat. X)" and "VOGUE - Remastered" are "VOGUE".
 fn base_title(title: &str) -> &str {
-    let cut = [" (", " [", " - "].iter().filter_map(|sep| title.find(sep)).min().unwrap_or(title.len());
-    title[..cut].trim()
+    split_version(title).0.trim()
+}
+
+/// The song's own title, and what versions add to it.
+fn split_version(title: &str) -> (&str, &str) {
+    title.split_at([" (", " [", " - "].iter().filter_map(|sep| title.find(sep)).min().unwrap_or(title.len()))
 }
 
 /// Words that make a different recording of the same song.
 fn version_words(title: &str) -> Vec<&'static str> {
-    let lower = title.to_lowercase();
-    ["remix", "live", "en vivo", "acoustic", "acústic", "instrumental", "sped up", "slowed", "karaoke", "cover"]
-        .into_iter()
-        .filter(|w| lower.contains(w))
-        .collect()
+    // Say so anywhere in the title.
+    const ANYWHERE: &[&str] = &["remix", "en vivo", "en directo", "sped up", "slowed", "karaoke", "nightcore", "mashup", "8d"];
+    // Ordinary words too ("Live Forever"): they only count in the part versions add.
+    const IN_VERSION: &[&str] = &[
+        "live", "acoustic", "acustica", "acustico", "instrumental", "cover", "reverb", "bootleg", "rework", "flip", "extended", "dub",
+        "demo", "a cappella", "acapella", "unplugged", "speed up", "club mix", "vip",
+    ];
+    let words = |text: &str| {
+        let folded = plain(text);
+        format!(" {} ", folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "))
+    };
+    let whole = words(title);
+    let added = words(split_version(title).1);
+    let has = |text: &str, word: &str| text.contains(&format!(" {word} "));
+    let mut found: Vec<&'static str> = ANYWHERE.iter().copied().filter(|w| has(&whole, w)).collect();
+    found.extend(IN_VERSION.iter().copied().filter(|w| has(&added, w)));
+    // The same thing in two languages or spellings.
+    for word in &mut found {
+        *word = match *word {
+            "en vivo" | "en directo" => "live",
+            "acustica" | "acustico" => "acoustic",
+            "speed up" => "sped up",
+            "acapella" => "a cappella",
+            other => other,
+        };
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// A remix, a live take… rather than the song as first released.
+pub fn is_version(title: &str) -> bool {
+    !version_words(title).is_empty()
 }
 
 /// How surely `candidate` is `song` (60 and up: it is).
@@ -387,7 +467,8 @@ fn song_score(song: &crate::spotify::Song, candidate: &YtTrack) -> i32 {
     } else {
         score -= 40;
     }
-    if simplify(&song.title) == simplify(&candidate.title) {
+    let same_title = simplify(&song.title) == simplify(&candidate.title);
+    if same_title {
         score += 40;
     } else if simplify(base_title(&song.title)) == simplify(base_title(&candidate.title)) {
         score += 25;
@@ -398,8 +479,18 @@ fn song_score(song: &crate::spotify::Song, candidate: &YtTrack) -> i32 {
         let diff = (song.duration - candidate.duration).abs();
         score += if diff <= 3.0 { 20 } else if diff <= 10.0 { 5 } else if diff > 20.0 { -30 } else { 0 };
     }
-    if version_words(&song.title) != version_words(&candidate.title) {
-        score -= 25;
+    let (wanted, got) = (version_words(&song.title), version_words(&candidate.title));
+    if wanted != got {
+        // Never the same recording, however well the rest fits.
+        return score.min(40);
+    }
+    // Two remixes of one song: the same only when the length says so.
+    if wanted.contains(&"remix") && !same_title && (song.duration - candidate.duration).abs() > 3.0 {
+        return score.min(40);
+    }
+    // The plain title on a live album.
+    if version_words(&format!(" - {}", candidate.album)).iter().any(|w| !wanted.contains(w)) {
+        score -= 15;
     }
     score
 }
@@ -421,6 +512,49 @@ mod match_tests {
         assert!(song_score(&song, &yt("Vogue", "Madonna", 316.0)) < 60, "another artist's song");
         assert!(song_score(&song, &yt("Lose My Mind", "Don Toliver", 187.0)) < 60, "another song of the artist");
         assert_eq!(base_title("Blinding Lights - Remastered 2020"), "Blinding Lights");
+    }
+
+    /// Real searches: `KODA_SPOTIFY=<playlist id> cargo test --lib real_songs -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "usa la red"]
+    fn real_songs_find_their_recording() {
+        let id = std::env::var("KODA_SPOTIFY").unwrap_or("37i9dQZF1DX5Ejj0EkURtP".into());
+        let mut songs = crate::spotify::fetch(&id).expect("fetched").songs;
+        println!("{} canciones", songs.len());
+        // Versions first: they are the hard ones.
+        songs.sort_by_key(|s| !is_version(&s.title));
+        songs.truncate(120);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let start = std::time::Instant::now();
+        match_songs(songs.clone(), move |r| tx.send(r).unwrap());
+        let found = rx.recv().unwrap().expect("searched");
+        for (song, track) in songs.iter().zip(&found) {
+            match track {
+                Some(t) if simplify(&t.title) == simplify(&song.title) => {}
+                Some(t) => println!("~ {} [{:.0}s] -> {} · {} [{:.0}s]", song.title, song.duration, t.title, t.artist, t.duration),
+                None => println!("x {} · {} [{:.0}s]", song.title, song.artists.join(", "), song.duration),
+            }
+        }
+        let hits = found.iter().flatten().count();
+        println!("{hits} de {} en {:.0?}", songs.len(), start.elapsed());
+        assert!(hits * 100 >= songs.len() * 75);
+    }
+
+    #[test]
+    fn a_version_only_matches_the_same_version() {
+        let song = |title: &str, duration: f64| crate::spotify::Song { title: title.into(), artists: vec!["Foster The People".into()], duration };
+        let by = |title: &str, duration: f64| yt(title, "Foster The People", duration);
+        let remix = song("Pumped Up Kicks - Bridge & Law Remix", 260.0);
+        assert!(song_score(&remix, &by("Pumped Up Kicks (Bridge & Law Remix)", 260.0)) >= 60);
+        assert!(song_score(&remix, &by("Pumped Up Kicks", 260.0)) < 60, "the original isn't the remix");
+        assert!(song_score(&remix, &by("Pumped Up Kicks (Chrome Canyon Remix)", 300.0)) < 60, "someone else's remix");
+        let original = song("Pumped Up Kicks", 239.0);
+        for other in ["Pumped Up Kicks (Live)", "Pumped Up Kicks (Sped Up)", "Pumped Up Kicks - En Vivo", "Pumped Up Kicks (Acústico)", "Pumped Up Kicks (slowed + reverb)"] {
+            assert!(song_score(&original, &by(other, 239.0)) < 60, "{other}");
+        }
+        assert!(song_score(&song("Song - En Vivo", 200.0), &by("Song (Live)", 201.0)) >= 60, "the same thing in two languages");
+        assert!(song_score(&song("Canción de Amor", 200.0), &by("Cancion De Amor", 200.0)) >= 60, "accents don't matter");
+        assert!(version_words("Live Forever").is_empty() && version_words("Alive (Remastered)").is_empty() && version_words("Discover").is_empty());
     }
 }
 

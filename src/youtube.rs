@@ -724,16 +724,45 @@ impl Read for RangeReader {
     }
 }
 
+/// Opens the best stream YouTube actually serves. A link can be refused (403) or missing (404)
+/// while another format works, and all of them can be stale: then they are asked for again.
+#[cfg(target_os = "android")]
+fn first_range(agent: &ureq::Agent, id: &str, prefer_opus: bool) -> Result<(String, String, ureq::BodyReader<'static>, Option<u64>), String> {
+    let mut last = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(700 * attempt));
+        }
+        let streams = match crate::android::resolve_youtube_audio(id, prefer_opus) {
+            Ok(streams) => streams,
+            Err(error) => {
+                last = error;
+                continue;
+            }
+        };
+        for (user_agent, url) in streams.into_iter().take(4) {
+            match open_range(agent, &url, &user_agent, 0, RANGE_CHUNK - 1) {
+                Ok((body, total)) => return Ok((url, user_agent, body, total)),
+                Err(error) => {
+                    crate::engine::debug!("yt stream refused for {id}: {error}");
+                    last = error;
+                }
+            }
+        }
+    }
+    // The codes mean nothing to who is listening.
+    Err(if last.contains("http status") { "YouTube no entregó esta canción. Vuelve a intentarlo en un momento, o prueba otra versión".into() } else { last })
+}
+
 #[cfg(target_os = "android")]
 fn android_open(id: &str, prefer_opus: bool) -> Result<Arc<StreamBuffer>, String> {
-    let (user_agent, url) = crate::android::resolve_youtube_audio(id, prefer_opus)?;
     // Per request, not per song: every range is a separate request.
     let agent: ureq::Agent = ureq::config::Config::builder()
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_global(Some(Duration::from_secs(90)))
         .build()
         .into();
-    let (first, total) = open_range(&agent, &url, &user_agent, 0, RANGE_CHUNK - 1)?;
+    let (url, user_agent, first, total) = first_range(&agent, id, prefer_opus)?;
     let size = total.unwrap_or(u64::MAX);
     let reader = RangeReader { agent, url, user_agent, next: 0, total: size, current: Some(first) };
     let buffer = StreamBuffer::new(size, None, Some(cache_file(id, prefer_opus)));

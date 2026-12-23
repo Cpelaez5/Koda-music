@@ -392,13 +392,14 @@ component EditableTitle inherits Rectangle {
         root.editing = false;
         root.committed(name);
     }
-    changed editing => {
-        if (root.editing) {
-            field.text = root.text;
-            root.armed = false;
-            arm.running = true;
-        }
+    function start() {
+        field.text = root.text;
+        root.armed = false;
+        arm.running = true;
     }
+    changed editing => { if (root.editing) { root.start(); } }
+    // A new list opens its page already in edit mode: `changed` doesn't fire for that first value.
+    init => { if (root.editing) { root.start(); } }
     arm := Timer {
         interval: 150ms;
         running: false;
@@ -2378,12 +2379,16 @@ component BigPreview inherits Rectangle {
     in property <bool> hole;
     in property <bool> orbit;
     in property <bool> hide-controls;
+    in property <bool> hide-all;
+    in property <bool> show-cover: true;
     in property <int> visualizer;
     in property <string> visualizer-name;
     in property <bool> visualizer-soft;
     /// 0 classic (cover left), 1 centred (cover above the title).
     in property <int> layout;
-    property <bool> centred: root.layout == 1;
+    // Without the cover, the title and the controls take the middle.
+    property <bool> centred: root.layout == 1 || !root.show-cover;
+    property <length> lift: root.show-cover ? 0px : 28px;
     width: 320px;
     height: 180px;
     border-radius: Radius.md;
@@ -2439,7 +2444,9 @@ component BigPreview inherits Rectangle {
         }
     }
     // Cover
-    Rectangle {
+    if root.show-cover: Rectangle {
+        opacity: root.info ? 1 : 0;
+        animate opacity { duration: Motion.base; easing: Motion.ease-out; }
         x: root.centred ? (parent.width - self.width) / 2 : 26px;
         y: root.centred ? 14px : 34px;
         width: root.centred ? 70px : 86px;
@@ -2460,11 +2467,12 @@ component BigPreview inherits Rectangle {
     }
     // Title and controls
     property <bool> controls: hover.has-hover || !root.hide-controls;
-    Rectangle { x: root.centred ? (parent.width - self.width) / 2 : 128px; y: root.centred ? 92px : 52px; width: 120px; height: 10px; border-radius: 3px; background: #ffffffd9; animate x, y { duration: Motion.slow; easing: Motion.ease-out; } }
-    Rectangle { x: root.centred ? (parent.width - self.width) / 2 : 128px; y: root.centred ? 107px : 68px; width: 80px; height: 7px; border-radius: 3px; background: #ffffff73; animate x, y { duration: Motion.slow; easing: Motion.ease-out; } }
+    property <bool> info: hover.has-hover || !root.hide-all;
+    Rectangle { x: root.centred ? (parent.width - self.width) / 2 : 128px; y: root.centred ? 92px - root.lift : 52px; opacity: root.info ? 1 : 0; animate opacity { duration: Motion.base; easing: Motion.ease-out; } width: 120px; height: 10px; border-radius: 3px; background: #ffffffd9; animate x, y { duration: Motion.slow; easing: Motion.ease-out; } }
+    Rectangle { x: root.centred ? (parent.width - self.width) / 2 : 128px; y: root.centred ? 107px - root.lift : 68px; opacity: root.info ? 1 : 0; animate opacity { duration: Motion.base; easing: Motion.ease-out; } width: 80px; height: 7px; border-radius: 3px; background: #ffffff73; animate x, y { duration: Motion.slow; easing: Motion.ease-out; } }
     Rectangle {
         x: root.centred ? (parent.width - self.width) / 2 : 128px;
-        y: root.centred ? 120px : 88px;
+        y: root.centred ? 120px - root.lift : 88px;
         animate x, y { duration: Motion.slow; easing: Motion.ease-out; }
         width: 160px;
         height: 30px;
@@ -2835,7 +2843,8 @@ component SettingsView inherits PageScroll {
     in property <bool> spectrum-soft;
     in property <bool> spin-big;
     in property <bool> orbit;
-    in property <bool> big-hide-controls;
+    in property <int> big-rest;
+    in property <bool> big-cover: true;
     in property <int> big-layout;
     in property <int> big-lyrics-layout;
     in property <bool> voice;
@@ -2864,6 +2873,9 @@ component SettingsView inherits PageScroll {
     in property <bool> bit-perfect: false;
     in-out property <string> import-url-input;
     in property <bool> import-busy: false;
+    in property <string> import-status;
+    in property <bool> import-stoppable;
+    callback import-stop();
     callback import-playlist-file();
     callback import-playlist-url(string);
     in property <string> library-roots;
@@ -3543,7 +3555,7 @@ component SettingsView inherits PageScroll {
             spacing: 22px;
             // The preview is a landscape desktop screen in miniature: on a phone it only got in the way.
             if root.desktop: PreviewCard {
-                caption: root.desktop ? "Así se verá con lo que elijas abajo. Pasa el mouse por la vista previa para ver los controles" + (root.big-hide-controls ? " (se ocultan solos al no moverlo)." : ".") : "Así se verá con lo que elijas abajo.";
+                caption: root.desktop ? "Así se verá con lo que elijas abajo. Pasa el mouse por la vista previa para ver los controles" + (root.big-rest > 0 ? " (se ocultan solos al no moverlo)." : ".") : "Así se verá con lo que elijas abajo.";
                 BigPreview {
                     cover: root.preview-cover;
                     has-cover: root.preview-has-cover;
@@ -3552,7 +3564,9 @@ component SettingsView inherits PageScroll {
                     spin: root.spin-big;
                     hole: root.spin-hole;
                     orbit: root.orbit;
-                    hide-controls: root.big-hide-controls;
+                    hide-controls: root.big-rest >= 1;
+                    hide-all: root.big-rest >= 2;
+                    show-cover: root.big-cover;
                     layout: root.big-layout;
                     visualizer: root.visualizer;
                     visualizer-name: root.visualizer-names.length > root.visualizer ? root.visualizer-names[root.visualizer] : "";
@@ -3591,10 +3605,16 @@ component SettingsView inherits PageScroll {
                 opacity: root.visualizer > 0 ? 1 : 0.45;
                 Switch { enabled: root.visualizer > 0; checked: root.visualizer-soft; toggled(on) => { root.setting-bool("visualizer-soft", on); } }
             }
-            if root.desktop: SettingRow {
-                title: "Ocultar los controles al no mover el mouse"; info: "A los 3 segundos sin mover el mouse se desvanecen la barra de progreso, los botones y la lista, y el título baja al centro. Al mover el mouse vuelven. El puntero se oculta siempre.";
-                hint: "Deja solo la carátula, el título y el visualizador.";
-                Switch { checked: root.big-hide-controls; toggled(on) => { root.setting-bool("big-hide-controls", on); } }
+            SettingRow {
+                title: "Mostrar la carátula"; info: "Apagado: la pantalla completa queda con el título, los controles y, detrás, el visualizador.";
+                hint: "Apágalo para dejarle todo el espacio al visualizador.";
+                Switch { checked: root.big-cover; toggled(on) => { root.setting-bool("big-cover", on); } }
+            }
+            SettingRow {
+                title: root.desktop ? "Al no mover el mouse" : "Al no tocar la pantalla";
+                info: (root.desktop ? "A los 3 segundos sin mover el mouse. " : "A los 3 segundos sin tocar la pantalla. ") + "Sin controles: se desvanecen la barra de progreso, los botones y la lista. Solo visuales: también la carátula y el título; si la letra está encendida, se queda. Todo vuelve " + (root.desktop ? "al mover el mouse." : "con un toque.");
+                hint: "Qué se queda en pantalla mientras suena la música.";
+                ComboBox { width: min(200px, root.width * 0.42); model: ["Dejar todo", "Sin controles", "Solo visuales"]; current-index: root.big-rest; selected => { root.setting-int("big-rest", self.current-index); } }
             }
             SettingRow {
                 title: "Espectro difuminado"; info: "Fuera de foco, como un resplandor detrás de la música. Apagado: barras nítidas.";
@@ -3659,10 +3679,11 @@ component SettingsView inherits PageScroll {
                     }
                     if root.visible-width < 440px: VerticalLayout {
                         spacing: Space.sm;
-                        LineEdit {
+                        // The keyboard closes on importing: it covers the status line below.
+                        link := LineEdit {
                             placeholder-text: "Enlace de YouTube Music o de Spotify";
                             text <=> root.import-url-input;
-                            accepted(u) => { if (!root.import-busy && u != "") { root.import-playlist-url(u); } }
+                            accepted(u) => { if (!root.import-busy && u != "") { link.clear-focus(); root.import-playlist-url(u); } }
                         }
                         HorizontalLayout {
                             alignment: start;
@@ -3670,9 +3691,23 @@ component SettingsView inherits PageScroll {
                                 label: root.import-busy ? "Importando…" : "Importar URL";
                                 primary: true;
                                 enabled: !root.import-busy && root.import-url-input != "";
-                                clicked => { root.import-playlist-url(root.import-url-input); }
+                                clicked => { link.clear-focus(); root.import-playlist-url(root.import-url-input); }
                             }
                         }
+                    }
+                    if root.import-status != "": HorizontalLayout {
+                        spacing: Space.md;
+                        Text { horizontal-stretch: 1; text: root.import-status; color: root.import-busy ? Theme.accent : Theme.muted; wrap: word-wrap; vertical-alignment: center; }
+                        if root.import-stoppable: VerticalLayout {
+                            alignment: center;
+                            Button { label: "Detener"; clicked => { root.import-stop(); } }
+                        }
+                    }
+                    Text {
+                        text: "¿Tus «Me gusta» de Spotify? Esa lista no tiene enlace. En Spotify para PC, ábrela, selecciona todo con Ctrl+A, haz clic derecho → «Añadir a la playlist» → «Nueva playlist», y pega aquí el enlace de esa lista.";
+                        color: Theme.muted;
+                        font-size: Font.small;
+                        wrap: word-wrap;
                     }
                     if root.desktop: HorizontalLayout {
                         alignment: start;
@@ -3923,6 +3958,9 @@ component BigPicture inherits Rectangle {
     /// Hide progress, transport and up-next too when the mouse rests (Ajustes). The pointer and
     /// the window buttons always rest.
     in property <bool> hide-controls;
+    /// ...and the cover and the title with them (the lyrics, if on, stay).
+    in property <bool> hide-all;
+    in property <bool> show-cover: true;
     /// The visualizer scene (drawn on the GPU by src/scenes.rs), behind everything; while it
     /// changes, the old one shows underneath the new one fading in.
     in property <bool> scene-on;
@@ -3931,6 +3969,7 @@ component BigPicture inherits Rectangle {
     in property <bool> scene-fading;
     in property <float> scene-mix;
     property <bool> controls-shown: root.awake || !root.hide-controls;
+    property <bool> info-shown: root.awake || !root.hide-all;
     property <bool> orbit: root.orbit-on && !Perf.low;
     callback toggle-play();
     callback next();
@@ -4049,12 +4088,14 @@ component BigPicture inherits Rectangle {
 
         // Classic: the cover, and beside it the title, the controls and what comes next.
         if root.mode == 0: HorizontalLayout {
+            opacity: root.info-shown ? 1 : 0;
+            animate opacity { duration: root.info-shown ? Motion.fast : 600ms; easing: Motion.ease-out; }
             padding-left: 88px;
             padding-right: 88px;
             padding-bottom: parent.height * 0.12;
             spacing: 64px;
             alignment: center;
-            VerticalLayout {
+            if root.show-cover: VerticalLayout {
                 alignment: center;
                 Rectangle {
                     width: root.art;
@@ -4068,6 +4109,7 @@ component BigPicture inherits Rectangle {
                 spacing: Space.xxxl;
                 width: clamp(root.width * 0.34, 340px, 600px);
                 NowPlayingInfo {
+                    centred: !root.show-cover;
                     // Centre of what stays: half of everything that fades below the title.
                     rest-offset: (self.controls-height + Space.xxxl + up-next-block.preferred-height) / 2;
                     track-title: root.track-title;
@@ -4103,13 +4145,15 @@ component BigPicture inherits Rectangle {
 
         // Centred: the cover above the title and controls (also every narrow window).
         if root.mode == 1: VerticalLayout {
+            opacity: root.info-shown ? 1 : 0;
+            animate opacity { duration: root.info-shown ? Motion.fast : 600ms; easing: Motion.ease-out; }
             padding-left: root.narrow ? Space.xl : Space.xxl;
             padding-right: self.padding-left;
             padding-top: root.inset-top + (root.narrow ? 56px : 64px);
             padding-bottom: root.inset-bottom + Space.xl;
             spacing: root.narrow ? Space.xl : Space.xxl;
             alignment: center;
-            HorizontalLayout {
+            if root.show-cover: HorizontalLayout {
                 alignment: center;
                 Rectangle {
                     width: min(root.width - 2 * Space.xxl, root.height * (root.narrow ? 0.42 : 0.40));
@@ -4161,9 +4205,11 @@ component BigPicture inherits Rectangle {
                 width: parent.side;
                 alignment: center;
                 spacing: Space.xl;
+                opacity: root.info-shown ? 1 : 0;
+                animate opacity { duration: root.info-shown ? Motion.fast : 600ms; easing: Motion.ease-out; }
                 HorizontalLayout {
                     spacing: Space.lg;
-                    Rectangle {
+                    if root.show-cover: Rectangle {
                         width: min(beside.side * 0.4, root.height * 0.22, 180px);
                         height: self.width;
                         Cover { width: parent.width; height: parent.height; source: root.cover-a; has-image: root.has-cover; spinning: root.spin; opacity: root.show-a ? 1 : 0; animate opacity { duration: root.fade / 2; easing: ease-in-out; } }
@@ -4259,12 +4305,14 @@ component BigPicture inherits Rectangle {
             // Narrow (phone): the side blocks are hidden at width 0, so no gaps around them
             // either, or the controls slide right and the duration runs into the edge.
             HorizontalLayout {
+                opacity: root.info-shown ? 1 : 0;
+                animate opacity { duration: root.info-shown ? Motion.fast : 600ms; easing: Motion.ease-out; }
                 spacing: root.narrow ? 0px : Space.xl;
                 HorizontalLayout {
                     width: root.narrow ? 0px : (parent.width - 340px) / 2 - Space.xl;
                     visible: !root.narrow;
                     spacing: Space.md;
-                    VerticalLayout {
+                    if root.show-cover: VerticalLayout {
                         alignment: center;
                         Rectangle {
                             width: 64px;
@@ -4335,13 +4383,19 @@ component BigPicture inherits Rectangle {
             }
         }
 
+        // A finger doesn't move before it presses, as the mouse does: with things hidden, the
+        // first tap only brings them back, instead of pressing a button nobody sees.
+        if !root.desktop && !root.awake && root.hide-controls: TouchArea {
+            clicked => { root.wake(); }
+        }
+
         // Window buttons, top right: mini player and back.
         chrome := TouchArea {
             x: parent.width - self.width - (root.narrow ? Space.md : Space.xl);
             y: (root.narrow ? Space.sm : Space.xl) + root.inset-top;
             width: buttons.preferred-width;
             height: buttons.preferred-height;
-            opacity: !root.desktop || root.awake ? 1 : 0;
+            opacity: root.awake || (!root.desktop && !root.hide-controls) ? 1 : 0;
             animate opacity { duration: root.awake ? Motion.fast : Motion.slow; easing: Motion.ease-out; }
             buttons := HorizontalLayout {
                 spacing: Space.sm;
@@ -4483,7 +4537,10 @@ export component AppWindow inherits Window {
     in property <bool> set-spectrum-soft;
     in property <bool> set-spin-big;
     in property <bool> set-orbit;
-    in property <bool> set-big-hide-controls;
+    /// With the pointer (or the finger) resting: 0 everything stays, 1 the controls go, 2 only
+    /// the visualizer stays.
+    in property <int> set-big-rest;
+    in property <bool> set-big-cover: true;
     in property <bool> set-stats;
     in property <int> set-visualizer;
     in property <int> set-big-layout;
@@ -4564,6 +4621,9 @@ export component AppWindow inherits Window {
     in property <bool> set-bit-perfect: false;
     in-out property <string> import-url-input;
     in property <bool> import-busy: false;
+    in property <string> import-status;
+    in property <bool> import-stoppable;
+    callback import-stop();
     callback import-playlist-file();
     callback import-playlist-url(string);
     callback export-playlist();
@@ -5131,7 +5191,8 @@ export component AppWindow inherits Window {
                         spectrum-soft: root.set-spectrum-soft;
                         spin-big: root.set-spin-big;
                         orbit: root.set-orbit;
-                        big-hide-controls: root.set-big-hide-controls;
+                        big-rest: root.set-big-rest;
+                        big-cover: root.set-big-cover;
                         stats: root.set-stats;
                         preview-cover: root.now-cover;
                         preview-has-cover: root.has-now-cover;
@@ -5159,6 +5220,9 @@ export component AppWindow inherits Window {
                         bit-perfect: root.set-bit-perfect;
                         import-url-input <=> root.import-url-input;
                         import-busy: root.import-busy;
+                        import-status: root.import-status;
+                        import-stoppable: root.import-stoppable;
+                        import-stop => { root.import-stop(); }
                         import-playlist-file => { root.import-playlist-file(); }
                         import-playlist-url(u) => { root.import-playlist-url(u); }
                         library-roots: root.library-roots;
@@ -6201,7 +6265,9 @@ export component AppWindow inherits Window {
         viz-energy: root.viz-energy;
         viz-kick: root.viz-kick;
         viz-phase: root.viz-phase;
-        hide-controls: root.set-big-hide-controls;
+        hide-controls: root.set-big-rest >= 1;
+        hide-all: root.set-big-rest >= 2;
+        show-cover: root.set-big-cover;
         scene-on: root.scene-on;
         show-lyrics: root.big-lyrics;
         lyrics-lines: root.lyrics-lines;
