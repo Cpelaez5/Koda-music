@@ -958,6 +958,16 @@ Reglas durante el refactor:
 - **Sonido por salida** (`output_is`): cada 4 s se mira la salida en uso, solo con el ajuste activo.
 - **Animación según se vea la ventana**: propiedades `awake`, `focused` y `beat` en `app.slint`.
 
+### 5.4 d Un teléfono como anfitrión (desde 0.4.1)
+
+- `src/host.rs`: papeles, tiempo despierto y reencuentro. Un equipo tiene un solo papel: activar «Permitir que lo controlen» apaga el modo de control, y al revés.
+- `connect::start_server` recibe un `PairGate`. En Android solo deja vincular con Koda delante y Ajustes › Control remoto abierto. Los ya vinculados no dependen de eso.
+- `phone` viaja en el anuncio y en las credenciales (`#[serde(default)]`, así que las versiones viejas siguen valiendo). A un teléfono no se intenta llegar por el túnel USB, y quien es anfitrión tampoco lo usa (`HOSTING`): su puerto local es su propio servidor.
+- Android: `KodaBridge.setHosting` hace que `KodaPlaybackService` mantenga WakeLock, WifiLock y MulticastLock con un aviso. `host_keep` los suelta tras 15 min en pausa y sin órdenes; se recuperan al abrir Koda.
+- El volumen remoto de un teléfono es el del sistema (`setMusicVolume`, 0 a 100), no `settings.volume`.
+- Si fallan 3 consultas, `find_host_again` busca el mismo `host_id` en la red; a las 8 se da por perdido.
+- Prueba con un teléfono real y el PC como mando: `drives_a_phone` (ignorada; `KODA_PIN`, `KODA_WATCH`).
+
 ### 5.5 Variables de entorno de diagnóstico (útiles en el refactor)
 
 | Variable | Efecto |

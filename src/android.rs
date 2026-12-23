@@ -299,6 +299,43 @@ pub fn set_remote_volume_state(active: bool, volume_pct: i32) {
     });
 }
 
+/// Keeps the phone awake and reachable (or lets it sleep) while another Koda may control it.
+pub fn set_hosting(active: bool) {
+    let _ = with_bridge(|env, bridge, _| {
+        env.call_static_method(bridge, jni_str!("setHosting"), jni_sig!("(Z)V"), &[JValue::Bool(if active { JNI_TRUE } else { JNI_FALSE })])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
+/// The phone's own music volume, 0 to 100.
+pub fn music_volume() -> f32 {
+    with_bridge(|env, bridge, _| {
+        let val = env.call_static_method(bridge, jni_str!("musicVolume"), jni_sig!("()I"), &[]).map_err(|e| e.to_string())?;
+        match val {
+            JValueOwned::Int(percent) => Ok(percent as f32),
+            _ => Err("musicVolume".into()),
+        }
+    })
+    .unwrap_or(100.0)
+}
+
+pub fn set_music_volume(percent: f32) {
+    let _ = with_bridge(|env, bridge, _| {
+        env.call_static_method(bridge, jni_str!("setMusicVolume"), jni_sig!("(I)V"), &[JValue::Int(percent.round() as i32)]).map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
+/// What the user calls this phone.
+pub fn device_name() -> Option<String> {
+    with_bridge(|env, bridge, _| {
+        let val = env.call_static_method(bridge, jni_str!("deviceName"), jni_sig!("()Ljava/lang/String;"), &[]).map_err(|e| e.to_string())?;
+        jstring_from_val(env, val)
+    })
+    .ok()
+}
+
 /// Keeps Android's back gesture off the fast-scroll handle: the band `top..bottom` (physical px)
 /// on the right edge, or none when `bottom <= top`.
 pub fn set_scroll_handle_zone(top: i32, bottom: i32, width: i32) {
@@ -603,6 +640,8 @@ pub extern "system" fn Java_com_koda_player_KodaBridge_nativeMediaAction<'caller
                         app.engine.send(Command::Stop);
                     }
                 }
+                // «Dejar de compartir», in the notification.
+                6 => app.connect_host(false),
                 _ => {}
             });
         });

@@ -45,7 +45,8 @@ const HEADER_PROTOCOL: &str = "x-koda-connect";
 const PBKDF2_ITERATIONS: u32 = 100_000;
 const MAX_PAIR_BODY: usize = 16 * 1024;
 const MAX_RPC_BODY: usize = 4 * 1024 * 1024;
-const MAX_CONCURRENT_CONNS: usize = 8;
+/// Every paired device (16) may ask at the same moment, some for a cover too.
+const MAX_CONCURRENT_CONNS: usize = 32;
 const MAX_FAILED_PIN_ATTEMPTS: u32 = 5;
 const LOCKOUT_DURATION: Duration = Duration::from_secs(300);
 const CHALLENGE_TTL: Duration = Duration::from_secs(45);
@@ -83,6 +84,9 @@ pub struct SavedTarget {
     pub addr: String,
     pub device_id: String,
     pub key_b64: String,
+    /// A phone (no USB cable leads to it, and its address changes often).
+    #[serde(default)]
+    pub phone: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -124,7 +128,8 @@ impl ConnectStore {
         if store.host_id.len() < 8 {
             store.host_id = random_hex(8);
         }
-        if store.host_name.trim().is_empty() {
+        // A phone goes by the name it has in Android's settings, today's.
+        if store.host_name.trim().is_empty() || cfg!(target_os = "android") {
             store.host_name = default_device_name();
         }
         if store.pin.len() != 6 || !store.pin.chars().all(|c| c.is_ascii_digit()) {
@@ -178,6 +183,10 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
 }
 
 pub fn default_device_name() -> String {
+    #[cfg(target_os = "android")]
+    if let Some(name) = crate::android::device_name().map(|n| sanitize_str(&n, 48)).filter(|n| !n.is_empty()) {
+        return name;
+    }
     if cfg!(target_os = "android") {
         return "Koda Android".into();
     }
@@ -551,6 +560,7 @@ pub struct DiscoveredHost {
     pub host_id: String,
     pub host_name: String,
     pub addr: String,
+    pub phone: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -563,7 +573,12 @@ struct DiscoveryBeacon {
     /// still falls back to USB whenever the network can't reach it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lan: Option<String>,
+    #[serde(default)]
+    phone: bool,
 }
+
+/// What this Koda is, for those who find it.
+const PHONE: bool = cfg!(target_os = "android");
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "lowercase")]
@@ -603,6 +618,8 @@ struct WrappedCredentials {
     device_key_b64: String,
     host_id: String,
     host_name: String,
+    #[serde(default)]
+    phone: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -812,6 +829,12 @@ struct ServerSecurity {
 }
 
 pub type AppRpcHandler = Arc<dyn Fn(RpcRequest) -> RpcResponse + Send + Sync + 'static>;
+/// Whether a new device may pair right now. A phone goes to other people's networks: only while its
+/// PIN is on screen.
+pub type PairGate = Arc<dyn Fn() -> bool + Send + Sync + 'static>;
+
+/// This Koda is being controlled: its own loopback port is its server, not a cable to a PC.
+static HOSTING: AtomicBool = AtomicBool::new(false);
 
 pub struct ServerHandle {
     stop: Arc<AtomicBool>,
@@ -821,6 +844,7 @@ pub struct ServerHandle {
 
 impl ServerHandle {
     pub fn stop(&self) {
+        HOSTING.store(false, Ordering::SeqCst);
         self.stop.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect_timeout(
             &SocketAddr::from(([127, 0, 0, 1], self.port)),
@@ -863,7 +887,7 @@ impl Drop for ServerHandle {
     }
 }
 
-pub fn start_server(store: ConnectStore, port: u16, handler: AppRpcHandler) -> Result<ServerHandle, String> {
+pub fn start_server(store: ConnectStore, port: u16, handler: AppRpcHandler, may_pair: PairGate) -> Result<ServerHandle, String> {
     let listener = TcpListener::bind(("0.0.0.0", port))
         .map_err(|e| format!("No se pudo abrir el puerto {port}: {e}"))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -878,7 +902,7 @@ pub fn start_server(store: ConnectStore, port: u16, handler: AppRpcHandler) -> R
         replay: HashMap::new(),
     }));
 
-    // UDP discovery responder (replies only to explicit LAN probes, max ~10 replies/sec).
+    // UDP discovery responder (replies only to explicit LAN probes, max ~65 replies/sec).
     let udp_stop = stop.clone();
     let udp_sec = sec.clone();
     std::thread::Builder::new()
@@ -886,6 +910,7 @@ pub fn start_server(store: ConnectStore, port: u16, handler: AppRpcHandler) -> R
         .spawn(move || run_discovery_responder(udp_stop, udp_sec, bound_port))
         .ok();
 
+    HOSTING.store(true, Ordering::SeqCst);
     let tcp_stop = stop.clone();
     let tcp_sec = sec.clone();
     let active_conns = Arc::new(AtomicUsize::new(0));
@@ -908,8 +933,9 @@ pub fn start_server(store: ConnectStore, port: u16, handler: AppRpcHandler) -> R
                         guard_count.fetch_add(1, Ordering::Relaxed);
                         let conn_sec = tcp_sec.clone();
                         let conn_handler = handler.clone();
+                        let conn_gate = may_pair.clone();
                         std::thread::spawn(move || {
-                            let _ = handle_tcp_connection(stream, conn_sec, conn_handler);
+                            let _ = handle_tcp_connection(stream, conn_sec, conn_handler, conn_gate);
                             guard_count.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
@@ -939,7 +965,8 @@ fn run_discovery_responder(stop: Arc<AtomicBool>, sec: Arc<Mutex<ServerSecurity>
         if &buf[..n] != DISCOVER_MAGIC {
             continue;
         }
-        if last_reply.elapsed() < Duration::from_millis(100) {
+        // Short: two devices searching at the same moment must both get an answer.
+        if last_reply.elapsed() < Duration::from_millis(15) {
             continue;
         }
         last_reply = Instant::now();
@@ -947,7 +974,7 @@ fn run_discovery_responder(stop: Arc<AtomicBool>, sec: Arc<Mutex<ServerSecurity>
             Ok(g) => (g.store.host_id.clone(), g.store.host_name.clone()),
             Err(_) => continue,
         };
-        let beacon = DiscoveryBeacon { koda: 1, id, name, port: tcp_port, lan: None };
+        let beacon = DiscoveryBeacon { koda: 1, id, name, port: tcp_port, lan: None, phone: PHONE };
         if let Ok(payload) = serde_json::to_vec(&beacon) {
             let _ = sock.send_to(&payload, src);
         }
@@ -958,6 +985,7 @@ fn handle_tcp_connection(
     mut stream: TcpStream,
     sec: Arc<Mutex<ServerSecurity>>,
     handler: AppRpcHandler,
+    may_pair: PairGate,
 ) -> Result<(), String> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
@@ -969,7 +997,11 @@ fn handle_tcp_connection(
             if body.len() > MAX_PAIR_BODY {
                 return write_http_json(&mut stream, 413, &PairResponse::Error { message: "Solicitud demasiado grande".into() });
             }
-            let resp = process_pair_request(&sec, &body);
+            let resp = if may_pair() {
+                process_pair_request(&sec, &body)
+            } else {
+                PairResponse::Error { message: "Abre en ese teléfono Ajustes › Control remoto, donde se ve el PIN, y vuelve a intentarlo".into() }
+            };
             write_http_json(&mut stream, 200, &resp)
         }
         // Who is here (what the UDP beacon says), for phones that reach us over USB, where UDP
@@ -981,7 +1013,7 @@ fn handle_tcp_connection(
             };
             let port = stream.local_addr().map(|a| a.port()).unwrap_or(DEFAULT_TCP_PORT);
             let lan = local_lan_ip().map(|ip| SocketAddr::new(IpAddr::V4(ip), port).to_string());
-            write_http_json(&mut stream, 200, &DiscoveryBeacon { koda: 1, id, name, port, lan })
+            write_http_json(&mut stream, 200, &DiscoveryBeacon { koda: 1, id, name, port, lan, phone: PHONE })
         }
         "/v1/rpc" => {
             let reply = process_rpc_request(&sec, &handler, &body);
@@ -1013,7 +1045,7 @@ fn process_pair_request(sec: &Arc<Mutex<ServerSecurity>>, body: &[u8]) -> PairRe
                 if Instant::now() < until {
                     let secs = until.saturating_duration_since(Instant::now()).as_secs().max(1);
                     return PairResponse::Error {
-                        message: format!("Demasiados intentos fallidos. Espera {secs} s e usa el nuevo PIN en tu PC."),
+                        message: format!("Demasiados intentos fallidos. Espera {secs} s y usa el PIN nuevo que verás allí."),
                     };
                 }
                 guard.locked_until = None;
@@ -1116,7 +1148,7 @@ fn process_pair_request(sec: &Arc<Mutex<ServerSecurity>>, body: &[u8]) -> PairRe
                     guard.challenges.clear();
                     guard.store.rotate_pin();
                     return PairResponse::Error {
-                        message: "5 intentos fallidos: vinculación bloqueada 5 min y se generó un nuevo PIN en tu PC.".into(),
+                        message: "5 intentos fallidos: vinculación bloqueada 5 min y allí verás un PIN nuevo.".into(),
                     };
                 }
                 return PairResponse::Error { message: "PIN incorrecto".into() };
@@ -1137,6 +1169,7 @@ fn process_pair_request(sec: &Arc<Mutex<ServerSecurity>>, body: &[u8]) -> PairRe
                 device_key_b64: key_b64.clone(),
                 host_id: guard.store.host_id.clone(),
                 host_name: guard.store.host_name.clone(),
+                phone: PHONE,
             };
             let Ok(creds_bytes) = serde_json::to_vec(&creds) else {
                 return PairResponse::Error { message: "Error serializando credenciales".into() };
@@ -1316,7 +1349,7 @@ fn next_client_seq() -> (u64, u64) {
 pub fn normalize_addr(raw: &str) -> Result<SocketAddr, String> {
     let trimmed = raw.trim().trim_start_matches("http://").trim_end_matches('/');
     if trimmed.is_empty() {
-        return Err("Escribe la dirección IP de tu PC (ej. 192.168.1.50)".into());
+        return Err("Escribe la dirección IP del otro equipo (ej. 192.168.1.50)".into());
     }
     let with_port = if trimmed.contains(':') {
         trimmed.to_string()
@@ -1333,7 +1366,8 @@ pub fn normalize_addr(raw: &str) -> Result<SocketAddr, String> {
 }
 
 /// Discovers Koda Windows hosts on the local Wi-Fi via UDP probe + unicast reply (`~650 ms`).
-pub fn discover_hosts() -> Vec<DiscoveredHost> {
+/// Everyone on this network willing to be controlled, but not this Koda itself (`own_id`).
+pub fn discover_hosts(own_id: &str) -> Vec<DiscoveredHost> {
     // Bound to the wifi's own address when there is one: with a VPN on, a socket on "any address"
     // would send the question into the VPN.
     let lan = local_lan_ip();
@@ -1361,11 +1395,12 @@ pub fn discover_hosts() -> Vec<DiscoveredHost> {
                     continue;
                 }
                 if let Ok(beacon) = serde_json::from_slice::<DiscoveryBeacon>(&buf[..n]) {
-                    if beacon.koda == 1 && !found.iter().any(|h| h.host_id == beacon.id) {
+                    if beacon.koda == 1 && beacon.id != own_id && !found.iter().any(|h| h.host_id == beacon.id) {
                         found.push(DiscoveredHost {
                             host_id: sanitize_str(&beacon.id, 32),
                             host_name: sanitize_str(&beacon.name, 48),
                             addr: SocketAddr::new(src.ip(), beacon.port).to_string(),
+                            phone: beacon.phone,
                         });
                     }
                 }
@@ -1381,7 +1416,7 @@ pub fn discover_hosts() -> Vec<DiscoveredHost> {
             }
         }
     }
-    if let Some(usb) = discover_usb_host() {
+    if let Some(usb) = (!HOSTING.load(Ordering::SeqCst)).then(discover_usb_host).flatten() {
         if !found.iter().any(|h| h.host_id == usb.host_id) {
             found.push(usb);
         }
@@ -1410,7 +1445,7 @@ pub fn pair_with_host(addr_raw: &str, pin: &str, device_name: &str) -> Result<Sa
         client_nonce: B64.encode(client_nonce),
         device_name: sanitize_str(device_name, 48),
     };
-    let init_resp: PairResponse = http_post_json(addr, "/v1/pair", &init_req, Duration::from_secs(6))?;
+    let init_resp: PairResponse = http_post_json(addr, true, "/v1/pair", &init_req, Duration::from_secs(6))?;
     let (challenge_id, server_pk_b64, server_salt_b64) = match init_resp {
         PairResponse::Challenge { challenge_id, server_pk, server_salt } => (challenge_id, server_pk, server_salt),
         PairResponse::Error { message } => return Err(message),
@@ -1444,7 +1479,7 @@ pub fn pair_with_host(addr_raw: &str, pin: &str, device_name: &str) -> Result<Sa
         challenge_id: challenge_id.clone(),
         client_proof: B64.encode(client_proof),
     };
-    let confirm_resp: PairResponse = http_post_json(addr, "/v1/pair", &confirm_req, Duration::from_secs(8))?;
+    let confirm_resp: PairResponse = http_post_json(addr, true, "/v1/pair", &confirm_req, Duration::from_secs(8))?;
     match confirm_resp {
         PairResponse::Paired { server_proof, nonce, wrapped } => {
             let srv_proof = B64.decode(server_proof.trim()).map_err(|_| "Prueba del servidor inválida")?;
@@ -1462,6 +1497,7 @@ pub fn pair_with_host(addr_raw: &str, pin: &str, device_name: &str) -> Result<Sa
                 addr: addr.to_string(),
                 device_id: creds.device_id,
                 key_b64: creds.device_key_b64,
+                phone: creds.phone,
             })
         }
         PairResponse::Error { message } => Err(message),
@@ -1488,9 +1524,9 @@ pub fn send_rpc(target: &SavedTarget, op: RpcRequest, timeout: Duration) -> Resu
         nonce: nonce.clone(),
         ciphertext,
     };
-    let reply: EncryptedReply = http_post_json(addr, "/v1/rpc", &env, timeout)?;
+    let reply: EncryptedReply = http_post_json(addr, !target.phone, "/v1/rpc", &env, timeout)?;
     if !reply.ok {
-        return Err(if reply.error.is_empty() { "Solicitud rechazada por la PC".into() } else { reply.error });
+        return Err(if reply.error.is_empty() { "El otro equipo rechazó la solicitud".into() } else { reply.error });
     }
     let resp_aad = format!("KODA-RPC-RESP-V1:{nonce}");
     let resp_plain = aead_open(&key, &reply.nonce, &resp_aad, &reply.ciphertext)?;
@@ -1625,8 +1661,9 @@ fn usb_route(port: u16) -> SocketAddr {
 static PREFER_USB: AtomicBool = AtomicBool::new(false);
 
 /// Connects to the PC at `addr`, or through the USB tunnel when the network can't reach it.
-fn connect_routed(addr: SocketAddr) -> Result<TcpStream, String> {
-    let usb = (!addr.ip().is_loopback()).then(|| usb_route(addr.port()));
+/// `cable`: whether a USB cable could lead there too.
+fn connect_routed(addr: SocketAddr, cable: bool) -> Result<TcpStream, String> {
+    let usb = (cable && !addr.ip().is_loopback() && !HOSTING.load(Ordering::SeqCst)).then(|| usb_route(addr.port()));
     let routes: Vec<SocketAddr> = match usb {
         Some(u) if PREFER_USB.load(Ordering::Relaxed) => vec![u, addr],
         Some(u) => vec![addr, u],
@@ -1643,14 +1680,14 @@ fn connect_routed(addr: SocketAddr) -> Result<TcpStream, String> {
         }
     }
     Err(format!(
-        "No se pudo conectar con {addr} (verifica que Koda esté abierto en Windows con Control remoto activo, o conecta el teléfono por USB)"
+        "No se pudo conectar con {addr}. Comprueba que Koda esté abierto allí con el control remoto activado, y en la misma red Wi-Fi"
     ))
 }
 
 /// A Koda PC reachable over USB right now (see `usb_route`), if any.
 fn discover_usb_host() -> Option<DiscoveredHost> {
     let beacon: DiscoveryBeacon =
-        http_post_json(usb_route(DEFAULT_TCP_PORT), "/v1/hello", &serde_json::json!({}), Duration::from_secs(2)).ok()?;
+        http_post_json(usb_route(DEFAULT_TCP_PORT), true, "/v1/hello", &serde_json::json!({}), Duration::from_secs(2)).ok()?;
     (beacon.koda == 1).then(|| DiscoveredHost {
         host_id: sanitize_str(&beacon.id, 32),
         host_name: format!("{} (USB)", sanitize_str(&beacon.name, 48)),
@@ -1660,17 +1697,19 @@ fn discover_usb_host() -> Option<DiscoveredHost> {
             .and_then(|a| normalize_addr(&a).ok())
             .map(|a| a.to_string())
             .unwrap_or_else(|| usb_route(DEFAULT_TCP_PORT).to_string()),
+        phone: false,
     })
 }
 
 fn http_post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     addr: SocketAddr,
+    cable: bool,
     path: &str,
     payload: &Req,
     timeout: Duration,
 ) -> Result<Resp, String> {
     let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
-    let mut stream = connect_routed(addr)?;
+    let mut stream = connect_routed(addr, cable)?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(timeout));
     let _ = stream.set_read_timeout(Some(timeout));
@@ -1679,7 +1718,7 @@ fn http_post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
         "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-Koda-Connect: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(header.as_bytes()).and_then(|_| stream.write_all(&body)).map_err(|e| format!("Error enviando a PC: {e}"))?;
+    stream.write_all(header.as_bytes()).and_then(|_| stream.write_all(&body)).map_err(|e| format!("Error de envío: {e}"))?;
 
     let resp_body = read_http_response(&mut stream)?;
     serde_json::from_slice(&resp_body).map_err(|_| "Respuesta inválida del servidor Koda".into())
@@ -1897,6 +1936,7 @@ mod tests {
                 RpcRequest::GetCover => RpcResponse::Cover { key: "k".into(), jpeg_b64: "A".repeat(140_000) },
                 RpcRequest::GetQueueCover(key) => RpcResponse::Cover { key, jpeg_b64: "B".repeat(40_000) },
             }),
+            Arc::new(|| true),
         )
         .expect("bind ephemeral port");
 
@@ -2039,6 +2079,7 @@ mod tests {
                     RpcRequest::GetCover | RpcRequest::GetQueueCover(_) => RpcResponse::Error("sin carátula".into()),
                 }
             }),
+            Arc::new(|| true),
         )
         .expect("bind ephemeral port");
 
@@ -2165,5 +2206,118 @@ mod tests {
         assert!((st_vol.volume - 150.0).abs() < 1e-3, "final coalesced volume must reach 150%");
 
         let _ = std::fs::remove_file(store_path());
+    }
+
+    #[test]
+    fn a_closed_pin_screen_pairs_nobody() {
+        let store = ConnectStore { pin: "654321".into(), ..Default::default() };
+        let open = Arc::new(AtomicBool::new(false));
+        let gate = open.clone();
+        let server = start_server(
+            store,
+            0,
+            Arc::new(|_| RpcResponse::State(RemoteState::default())),
+            Arc::new(move || gate.load(Ordering::SeqCst)),
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{}", server.port());
+        assert!(pair_with_host(&addr, "654321", "Otro teléfono").unwrap_err().contains("Control remoto"));
+        open.store(true, Ordering::SeqCst);
+        let target = pair_with_host(&addr, "654321", "Otro teléfono").unwrap();
+        // Those already paired go on with the screen closed.
+        open.store(false, Ordering::SeqCst);
+        assert!(send_rpc(&target, RpcRequest::GetState, Duration::from_secs(3)).is_ok());
+    }
+
+    /// A real phone that lets itself be controlled, on this network. Its PIN screen must be open:
+    /// `KODA_PIN=… cargo test --lib drives_a_phone -- --ignored --nocapture`. `KODA_WATCH` = how many
+    /// seconds to go on asking afterwards (turn its screen off meanwhile).
+    #[test]
+    #[ignore]
+    fn drives_a_phone() {
+        let found = discover_hosts("");
+        for host in &found {
+            println!("found: phone={} {}", host.phone, host.addr);
+        }
+        let addr = std::env::var("KODA_ADDR").ok().or_else(|| found.iter().find(|h| h.phone).map(|h| h.addr.clone())).expect("no phone found");
+        let target = pair_with_host(&addr, &std::env::var("KODA_PIN").unwrap(), "Prueba").unwrap();
+        assert!(target.phone);
+        let ask = |request| {
+            let started = Instant::now();
+            let reply = send_rpc(&target, request, Duration::from_secs(5));
+            (reply, started.elapsed().as_millis())
+        };
+        let state = |reply| match reply {
+            Ok(RpcResponse::State(s) | RpcResponse::Ack(s)) => s,
+            other => panic!("{other:?}"),
+        };
+        let before = state(ask(RpcRequest::GetState).0);
+        println!("playing={} volume={}", before.playing, before.volume);
+        for cmd in [RemoteCmd::Volume(20.0), RemoteCmd::Play, RemoteCmd::Pause, RemoteCmd::Next, RemoteCmd::Pause] {
+            let name = format!("{cmd:?}");
+            let (reply, ms) = ask(RpcRequest::Command(cmd));
+            state(reply);
+            std::thread::sleep(Duration::from_millis(1500));
+            let now = state(ask(RpcRequest::GetState).0);
+            println!("{name} ({ms} ms): playing={} position={:.1} volume={} song={}", now.playing, now.position, now.volume, !now.title.is_empty());
+        }
+        let watch = std::env::var("KODA_WATCH").ok().and_then(|s| s.parse().ok()).unwrap_or(0u64);
+        let started = Instant::now();
+        let (mut slowest, mut lost) = (0, 0);
+        while started.elapsed().as_secs() < watch {
+            let (reply, ms) = ask(RpcRequest::GetState);
+            lost += u32::from(reply.is_err());
+            slowest = slowest.max(ms);
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        println!("watched {watch} s: slowest {slowest} ms, lost {lost}");
+        let _ = ask(RpcRequest::Command(RemoteCmd::Volume(before.volume)));
+    }
+
+    /// Pairs four devices with `addr` and has them all ask and give orders at once, as four phones
+    /// controlling the same one would. Returns the slowest answer (ms).
+    fn four_at_once(addr: &str, pin: &str) -> u128 {
+        let targets: Vec<SavedTarget> = (1..=4).map(|n| pair_with_host(addr, pin, &format!("Prueba {n}")).unwrap()).collect();
+        let threads: Vec<_> = targets
+            .into_iter()
+            .map(|target| {
+                std::thread::spawn(move || {
+                    let mut slowest = 0;
+                    for turn in 0..12 {
+                        let request = if turn % 4 == 3 { RpcRequest::Command(RemoteCmd::Pause) } else { RpcRequest::GetState };
+                        let started = Instant::now();
+                        send_rpc(&target, request, Duration::from_secs(5)).unwrap();
+                        slowest = slowest.max(started.elapsed().as_millis());
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    slowest
+                })
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).max().unwrap()
+    }
+
+    #[test]
+    fn several_devices_control_the_same_host() {
+        let store = ConnectStore { pin: "654321".into(), ..Default::default() };
+        let server = start_server(
+            store,
+            0,
+            Arc::new(|op| match op {
+                RpcRequest::Command(_) => RpcResponse::Ack(RemoteState::default()),
+                _ => RpcResponse::State(RemoteState::default()),
+            }),
+            Arc::new(|| true),
+        )
+        .unwrap();
+        four_at_once(&format!("127.0.0.1:{}", server.port()), "654321");
+        assert_eq!(server.snapshot_store().peers.len(), 4);
+    }
+
+    /// The same against a real phone (see `drives_a_phone`).
+    #[test]
+    #[ignore]
+    fn several_drive_a_phone() {
+        println!("slowest {} ms", four_at_once(&std::env::var("KODA_ADDR").unwrap(), &std::env::var("KODA_PIN").unwrap()));
     }
 }

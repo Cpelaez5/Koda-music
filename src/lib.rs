@@ -9,6 +9,7 @@ mod connect;
 mod dsp;
 mod engine;
 mod follow;
+mod host;
 mod index;
 mod intent;
 #[cfg(feature = "desktop")]
@@ -1166,6 +1167,14 @@ struct App {
     connect_busy: bool,
     connect_poll_busy: bool,
     connect_poll_failures: u32,
+    /// Koda is on screen (a phone only pairs then).
+    in_front: bool,
+    /// The last time this device was used from another one, and whether it is kept awake for it.
+    host_used_at: Instant,
+    #[cfg(target_os = "android")]
+    host_awake: bool,
+    #[cfg(target_os = "android")]
+    host_timer: Timer,
     connect_poll_timer: Timer,
     /// PC side: `adb reverse` tunnels for phones plugged in by USB, while the server runs.
     #[cfg(feature = "desktop")]
@@ -1801,7 +1810,7 @@ impl App {
         let label = if !active_chain {
             "Limitador True-Peak en espera (bypass 0 % CPU)".to_string()
         } else if self.connect_remote_active {
-            "Limitador True-Peak activo en tu PC (techo -0.8 dBTP)".to_string()
+            "Limitador True-Peak activo en el otro equipo (techo -0.8 dBTP)".to_string()
         } else {
             let gr = dsp::latest_limiter_gr_db();
             if gr < -0.1 {
@@ -2379,10 +2388,7 @@ impl App {
             }
             "auto-save" => self.settings.auto_save_youtube = value,
             "update-auto" => self.settings.update_auto = value,
-            "connect-enabled" => {
-                self.settings.connect_enabled = value;
-                self.sync_connect_server();
-            }
+            "connect-enabled" => self.connect_host(value),
             "connect-usb" => {
                 self.settings.connect_usb = value;
                 self.sync_connect_server();
@@ -3104,6 +3110,7 @@ impl App {
         if level < 20 {
             return;
         }
+        self.in_front = false;
         let keep_local = self
             .index
             .and_then(|i| self.queue.get(i))
@@ -3139,6 +3146,8 @@ impl App {
 
     #[allow(dead_code)]
     fn on_foreground(&mut self) {
+        self.in_front = true;
+        self.host_used();
         self.update_spectrum();
         if self.big_picture && self.large_art_for.is_none() {
             self.load_large_art();
@@ -6569,7 +6578,7 @@ impl App {
             match action {
                 "play-next" => {
                     self.send_remote_cmd(connect::RemoteCmd::QueuePlayNext(row));
-                    self.notify("Movida a continuación en tu PC".into());
+                    self.notify(format!("Movida a continuación en {}", self.there()));
                 }
                 "remove-queue" => {
                     self.send_remote_cmd(connect::RemoteCmd::QueueRemove(row));
@@ -6592,7 +6601,7 @@ impl App {
                             let _ = label;
                         }
                     } else {
-                        self.notify("Sincroniza o descarga esta pista local de tu PC para usar esta opción en el móvil".into());
+                        self.notify(format!("Esta canción solo está en {}. Sincroniza o descárgala para usar esta opción aquí", self.there()));
                     }
                 }
             }
@@ -6657,7 +6666,7 @@ impl App {
     fn queue_clear(&mut self) {
         if self.connect_remote_active {
             self.send_remote_cmd(connect::RemoteCmd::QueueClear);
-            self.notify("Cola vaciada en tu PC".into());
+            self.notify(format!("Cola vaciada en {}", self.there()));
             return;
         }
         if let Some(current) = self.index {
@@ -6683,7 +6692,7 @@ impl App {
             if let Some(track) = self.remote_queue_track(row) {
                 self.add_to_playlist(vec![track], playlist);
             } else {
-                self.notify("Usa «Sincronizar ahora» para traer listas locales de tu PC".into());
+                self.notify(format!("Usa «Sincronizar ahora» para traer las listas de {}", self.there()));
             }
             return;
         }
@@ -6761,7 +6770,7 @@ impl App {
         let Some(st) = self.last_remote_state.clone().filter(|st| st.duration > 0.0) else {
             if let Some(ui) = self.ui() {
                 ui.set_lyrics_lines(ModelRc::default());
-                ui.set_lyrics_status("Reproduce algo en tu PC para ver su letra.".into());
+                ui.set_lyrics_status(format!("Reproduce algo en {} para ver su letra.", self.there()).into());
                 ui.set_lyrics_source(SharedString::new());
                 ui.set_lyrics_synced(false);
             }
@@ -7759,7 +7768,7 @@ impl App {
                 .map(|t| self.track_to_remote_spec(t))
                 .collect();
             let chosen_title = tracks[bounded_start].title.clone();
-            self.notify(format!("Reproduciendo en PC: «{chosen_title}»"));
+            self.notify(format!("Suena en {}: «{chosen_title}»", self.there()));
             self.send_remote_cmd(connect::RemoteCmd::PlayTracks {
                 tracks: specs,
                 start: rel_start,
@@ -7797,7 +7806,7 @@ impl App {
                 mode: connect::EnqueueMode::PlayNext,
                 tracks: specs,
             });
-            self.notify(format!("{} a continuación en tu PC", count(n, "canción", "canciones")));
+            self.notify(format!("{} a continuación en {}", count(n, "canción", "canciones"), self.there()));
             return;
         }
         let Some(current) = self.index else {
@@ -7841,7 +7850,7 @@ impl App {
                 mode: connect::EnqueueMode::AddToQueue,
                 tracks: specs,
             });
-            self.notify(format!("{} en la cola de tu PC", count(n, "canción añadida", "canciones añadidas")));
+            self.notify(format!("{} a la cola de {}", count(n, "canción añadida", "canciones añadidas"), self.there()));
             return;
         }
         if self.index.is_none() {
@@ -8096,6 +8105,9 @@ impl App {
             }
             Event::Playing(playing) => {
                 self.playing = playing;
+                if self.connect_server.is_some() {
+                    self.host_used();
+                }
                 ui.set_playing(playing);
                 #[cfg(feature = "desktop")]
                 {
@@ -8293,13 +8305,20 @@ impl App {
         let peers_text = match store.peers.len() {
             0 => "Ningún dispositivo vinculado todavía".to_string(),
             1 => format!("1 dispositivo vinculado ({})", store.peers[0].device_name),
-            n => format!("{n} dispositivos vinculados"),
+            n => {
+                let mut names: Vec<&str> = store.peers.iter().rev().map(|p| p.device_name.as_str()).collect();
+                names.dedup();
+                let more = if names.len() > 3 { "…" } else { "" };
+                names.truncate(3);
+                format!("{n} dispositivos vinculados ({}{more})", names.join(", "))
+            }
         };
         ui.set_connect_peers_text(peers_text.into());
 
         if let Some(target) = &store.target {
             ui.set_connect_paired_name(target.host_name.clone().into());
             ui.set_connect_paired_addr(target.addr.clone().into());
+            ui.set_connect_paired_phone(target.phone);
         } else {
             ui.set_connect_paired_name(SharedString::new());
             ui.set_connect_paired_addr(SharedString::new());
@@ -8311,6 +8330,7 @@ impl App {
     fn sync_connect_server(&mut self) {
         if !self.settings.connect_enabled {
             self.connect_server = None;
+            self.host_keep();
             #[cfg(feature = "desktop")]
             {
                 self.usb_bridge = None;
@@ -8337,11 +8357,24 @@ impl App {
                 return connect::RpcResponse::Error("Bucle de eventos no disponible".into());
             }
             rx.recv_timeout(Duration::from_secs(8))
-                .unwrap_or_else(|_| connect::RpcResponse::Error("Tiempo de espera agotado en la PC".into()))
+                .unwrap_or_else(|_| connect::RpcResponse::Error("El otro equipo tarda demasiado en responder".into()))
         });
-        match connect::start_server(store, connect::DEFAULT_TCP_PORT, handler) {
+        let may_pair: connect::PairGate = std::sync::Arc::new(|| {
+            if cfg!(not(target_os = "android")) {
+                return true;
+            }
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    let _ = tx.send(app.pin_on_screen());
+                })
+            });
+            rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
+        });
+        match connect::start_server(store, connect::DEFAULT_TCP_PORT, handler, may_pair) {
             Ok(srv) => {
                 self.connect_server = Some(srv);
+                self.host_used();
                 self.sync_usb_bridge();
                 self.push_connect();
             }
@@ -8424,6 +8457,9 @@ impl App {
             playing: self.playing,
             position: self.position.max(0.0),
             duration: self.duration.max(0.0),
+            #[cfg(target_os = "android")]
+            volume: android::music_volume(),
+            #[cfg(not(target_os = "android"))]
             volume: self.settings.volume,
             shuffle: self.settings.shuffle,
             repeat_mode: self.settings.repeat,
@@ -8481,6 +8517,10 @@ impl App {
                 }
             }
             connect::RpcRequest::Command(cmd) => {
+                if self.connect_remote_active {
+                    return connect::RpcResponse::Error("Ese equipo está controlando otro".into());
+                }
+                self.host_used();
                 match cmd {
                     connect::RemoteCmd::TogglePlay => self.toggle_play(),
                     connect::RemoteCmd::Play => {
@@ -8496,6 +8536,10 @@ impl App {
                     connect::RemoteCmd::Next => self.next(),
                     connect::RemoteCmd::Previous => self.previous(),
                     connect::RemoteCmd::Seek(s) => self.engine.send(Command::Seek(s)),
+                    // The volume of a phone is the phone's, the one its buttons move.
+                    #[cfg(target_os = "android")]
+                    connect::RemoteCmd::Volume(v) => android::set_music_volume(v),
+                    #[cfg(not(target_os = "android"))]
                     connect::RemoteCmd::Volume(v) => {
                         let v = v.clamp(0.0, 200.0).round();
                         self.settings.volume = v;
@@ -8792,8 +8836,9 @@ impl App {
         }
         self.connect_busy = true;
         self.push_connect();
-        std::thread::spawn(|| {
-            let found = connect::discover_hosts();
+        let own = self.connect_store.host_id.clone();
+        std::thread::spawn(move || {
+            let found = connect::discover_hosts(&own);
             let _ = slint::invoke_from_event_loop(move || {
                 with_app(|app| {
                     app.connect_busy = false;
@@ -8802,6 +8847,7 @@ impl App {
                         .map(|h| ConnectHost {
                             name: h.host_name.clone().into(),
                             addr: h.addr.clone().into(),
+                            phone: h.phone,
                         })
                         .collect();
                     if let Some(first) = found.first() {
@@ -8815,9 +8861,9 @@ impl App {
                     app.connect_hosts.set_vec(rows);
                     app.push_connect();
                     if n == 0 {
-                        app.notify("No se detectaron PCs automáticamente; verifica el Wi-Fi o escribe la IP".into());
+                        app.notify("No encontré ningún equipo. Comprueba que Koda esté abierto allí con el control remoto activado, y en la misma red".into());
                     } else {
-                        app.notify(format!("Se encontró {n} equipo(s) en tu Wi-Fi"));
+                        app.notify(count(n, "equipo encontrado", "equipos encontrados"));
                     }
                 });
             });
@@ -8862,14 +8908,18 @@ impl App {
         self.connect_store.target = None;
         self.connect_store.save();
         self.push_connect();
-        self.notify("Desvinculado de la PC".into());
+        self.notify("Equipo desvinculado".into());
     }
 
     fn connect_set_remote(&mut self, active: bool) {
         if active && self.connect_store.target.is_none() {
-            self.notify("Primero vincula tu PC con el PIN de 6 dígitos".into());
+            self.notify("Primero vincula el otro equipo con su PIN".into());
             self.push_connect();
             return;
+        }
+        // One role at a time (see host.rs).
+        if active && self.settings.connect_enabled {
+            self.connect_host(false);
         }
         self.connect_remote_active = active;
         self.connect_poll_failures = 0;
@@ -8969,7 +9019,7 @@ impl App {
         }
         #[cfg(target_os = "android")]
         android::set_remote_volume_state(true, v as i32);
-        self.notify(format!("Volumen PC: {v:.0} %"));
+        self.notify(format!("Volumen de {}: {v:.0} %", self.there()));
         self.send_remote_cmd(connect::RemoteCmd::Volume(v));
     }
 
@@ -9034,9 +9084,12 @@ impl App {
                             Ok(_) => {}
                             Err(_) => {
                                 app.connect_poll_failures += 1;
-                                if app.connect_poll_failures >= 5 {
+                                if app.connect_poll_failures == 3 {
+                                    app.find_host_again();
+                                }
+                                if app.connect_poll_failures >= 8 {
                                     app.connect_set_remote(false);
-                                    app.notify("Se perdió la conexión con Koda en tu PC".into());
+                                    app.notify(format!("Se perdió la conexión con {}", app.there()));
                                 }
                             }
                         }
@@ -9216,7 +9269,7 @@ impl App {
             if sig != self.remote_media_sig {
                 self.remote_media_sig = sig;
                 android::update_media_session(
-                    if st.title.is_empty() { "Koda · En tu PC" } else { &st.title },
+                    if st.title.is_empty() { "Koda · Control remoto" } else { &st.title },
                     &st.artist,
                     &st.album,
                     (st.duration.max(0.0) * 1000.0) as i64,
@@ -9735,7 +9788,7 @@ impl App {
             return;
         }
         let Some(target) = self.connect_store.target.clone() else {
-            self.notify("Primero vincula tu PC para sincronizar".into());
+            self.notify("Primero vincula el otro equipo para sincronizar".into());
             return;
         };
         self.connect_busy = true;
@@ -10310,6 +10363,12 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             connect_busy: false,
             connect_poll_busy: false,
             connect_poll_failures: 0,
+            in_front: true,
+            host_used_at: Instant::now(),
+            #[cfg(target_os = "android")]
+            host_awake: false,
+            #[cfg(target_os = "android")]
+            host_timer: Timer::default(),
             connect_poll_timer: Timer::default(),
             #[cfg(feature = "desktop")]
             usb_bridge: None,

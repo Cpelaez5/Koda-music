@@ -268,6 +268,47 @@ object KodaBridge {
         }
     }
 
+    @Volatile
+    private var hosting: Boolean = false
+
+    /** Another Koda may control this phone, so it has to stay awake and reachable. */
+    @JvmStatic
+    fun isHosting(): Boolean = hosting
+
+    @JvmStatic
+    fun setHosting(active: Boolean) {
+        hosting = active
+        val ctx = appContext ?: return
+        KodaPlaybackService.updateHosting(ctx, active)
+    }
+
+    /** The phone's own music volume, 0 to 100. */
+    @JvmStatic
+    fun musicVolume(): Int {
+        val audio = appContext?.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return 100
+        val max = audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        return Math.round(audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) * 100f / max)
+    }
+
+    @JvmStatic
+    fun setMusicVolume(percent: Int) {
+        val audio = appContext?.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return
+        val max = audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)
+        // In "do not disturb" Android may refuse.
+        runCatching {
+            audio.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, Math.round(percent.coerceIn(0, 100) * max / 100f), 0)
+        }
+    }
+
+    /** The name the user gave the phone in Android's settings, or its model. */
+    @JvmStatic
+    fun deviceName(): String {
+        val given = appContext?.let {
+            runCatching { android.provider.Settings.Global.getString(it.contentResolver, android.provider.Settings.Global.DEVICE_NAME) }.getOrNull()
+        }
+        return given?.takeIf { it.isNotBlank() } ?: Build.MODEL.orEmpty()
+    }
+
     @JvmStatic
     fun setRemoteVolumeState(active: Boolean, volumePct: Int) {
         remoteControlActive = active

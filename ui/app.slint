@@ -104,6 +104,7 @@ export struct YtmList {
 export struct ConnectHost {
     name: string,
     addr: string,
+    phone: bool,
 }
 
 global GestureLock {
@@ -3427,11 +3428,14 @@ component SettingsView inherits PageScroll {
     in property <string> connect-peers-text;
     in property <string> connect-paired-name;
     in property <string> connect-paired-addr;
+    in property <bool> connect-paired-phone;
     in property <bool> connect-remote-active;
     in property <bool> connect-busy;
     in property <[ConnectHost]> connect-hosts;
     in-out property <string> connect-addr-input;
     in-out property <string> connect-pin-input;
+    // On a phone: which of the two sides of the remote control the page shows.
+    property <bool> host-side: root.connect-enabled;
     in property <float> volume: 100;
     callback connect-rotate-pin();
     callback connect-revoke();
@@ -3476,9 +3480,24 @@ component SettingsView inherits PageScroll {
         }
         if root.tab == 8: VerticalLayout {
             spacing: 20px;
-            if root.desktop: SettingRow {
-                title: "Permitir control remoto en red local";
-                hint: "Deja que Koda en tu teléfono controle este equipo y sincronice listas, favoritos y estadísticas por Wi-Fi.";
+            if !root.desktop: Flickable {
+                height: 34px;
+                content-width: max(self.width, sides.preferred-width);
+                interactive: self.content-width > self.width;
+                flicked => { GestureLock.lock(); }
+                sides := HorizontalLayout {
+                    x: 0;
+                    height: parent.height;
+                    spacing: Space.sm;
+                    alignment: start;
+                    Pill { y: (parent.height - self.height) / 2; label: "Controlar otro equipo"; selected: !root.host-side; clicked => { root.host-side = false; } }
+                    Pill { y: (parent.height - self.height) / 2; label: "Controlar este equipo"; selected: root.host-side; clicked => { root.host-side = true; } }
+                }
+            }
+            if root.desktop || root.host-side: SettingRow {
+                title: root.desktop ? "Permitir control remoto en red local" : "Permitir que lo controlen";
+                hint: root.desktop ? "Deja que Koda en tu teléfono controle este equipo y sincronice listas, favoritos y estadísticas por Wi-Fi."
+                    : "La música suena aquí y la manejas desde otros teléfonos con Koda en la misma Wi-Fi, uno o varios a la vez. Si pasa 15 minutos en pausa y sin uso, el teléfono vuelve a dormir para ahorrar batería.";
                 Switch { checked: root.connect-enabled; toggled(on) => { root.setting-bool("connect-enabled", on); } }
             }
             if root.desktop && root.connect-enabled: SettingRow {
@@ -3486,7 +3505,7 @@ component SettingsView inherits PageScroll {
                 hint: "Llega al teléfono por USB aunque una VPN o la Wi-Fi lo impidan. Requiere la depuración USB activada en el teléfono y adb (Android platform-tools) en este PC.";
                 Switch { checked: root.connect-usb; toggled(on) => { root.setting-bool("connect-usb", on); } }
             }
-            if root.desktop: Rectangle {
+            if root.desktop || (root.host-side && root.connect-enabled): Rectangle {
                 border-radius: Radius.lg;
                 background: Theme.raised;
                 opacity: root.connect-enabled ? 1 : 0.55;
@@ -3494,7 +3513,9 @@ component SettingsView inherits PageScroll {
                     padding: Space.lg;
                     spacing: Space.md;
                     Text {
-                        text: root.connect-enabled ? "Servidor activo en " + root.connect-local-addr : "Servidor detenido (actívalo arriba para conectar tu móvil)";
+                        text: !root.connect-enabled ? "Servidor detenido (actívalo arriba para conectar tu móvil)"
+                            : root.desktop ? "Servidor activo en " + root.connect-local-addr
+                            : "En el otro teléfono: Ajustes › Control remoto › Buscar equipos, y escribe este PIN.";
                         color: root.connect-enabled ? Theme.accent : Theme.muted;
                         font-weight: 600;
                         wrap: word-wrap;
@@ -3524,15 +3545,21 @@ component SettingsView inherits PageScroll {
                         Text { text: root.connect-peers-text; color: Theme.muted; font-size: Font.small; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
                         Button { label: "Revocar dispositivos"; clicked => { root.connect-revoke(); } }
                     }
+                    if !root.desktop: Text {
+                        text: "Dirección: " + root.connect-local-addr + ". Solo se vinculan equipos nuevos mientras esta pantalla está abierta.";
+                        color: Theme.muted;
+                        font-size: Font.small;
+                        wrap: word-wrap;
+                    }
                     Text {
-                        text: "Seguridad: cifrado extremo a extremo ChaCha20-Poly1305 + X25519 · bloqueo tras 5 PIN incorrectos · solo red local o cable USB.";
+                        text: "Seguridad: cifrado extremo a extremo ChaCha20-Poly1305 + X25519 · bloqueo tras 5 PIN incorrectos · solo red local" + (root.desktop ? " o cable USB." : ".");
                         color: Theme.faint;
                         font-size: Font.caption;
                         wrap: word-wrap;
                     }
                 }
             }
-            if !root.desktop && root.connect-paired-name != "": Rectangle {
+            if !root.desktop && !root.host-side && root.connect-paired-name != "": Rectangle {
                 border-radius: Radius.lg;
                 background: Theme.raised;
                 VerticalLayout {
@@ -3542,16 +3569,16 @@ component SettingsView inherits PageScroll {
                     Text { text: root.connect-paired-addr; color: Theme.muted; font-family: Font.mono; font-size: Font.small; }
                     SettingRow {
                         title: "Modo Control Remoto";
-                        hint: root.connect-remote-active ? "Tus toques y controles suenan directamente en tu PC." : "Apagado: la música suena en este teléfono.";
+                        hint: root.connect-remote-active ? "Tus toques y controles suenan en " + root.connect-paired-name + "." : "Apagado: la música suena en este teléfono.";
                         Switch { checked: root.connect-remote-active; toggled(on) => { root.connect-set-remote(on); } }
                     }
                     if root.connect-remote-active: SettingRow {
-                        title: "Volumen de la PC";
+                        title: "Volumen de " + root.connect-paired-name;
                         hint: round(pc-vol.value) + " %";
                         pc-vol := WheelSlider {
                             width: min(160px, root.width * 0.44);
                             minimum: 0;
-                            maximum: 200;
+                            maximum: root.connect-paired-phone ? 100 : 200;
                             step: 5;
                             value: root.volume;
                             changed(v) => { root.volume-changed(v); }
@@ -3582,20 +3609,20 @@ component SettingsView inherits PageScroll {
                     }
                 }
             }
-            if !root.desktop: Rectangle {
+            if !root.desktop && !root.host-side: Rectangle {
                 border-radius: Radius.lg;
                 background: Theme.raised;
                 VerticalLayout {
                     padding: Space.lg;
                     spacing: Space.md;
                     Text {
-                        text: root.connect-paired-name == "" ? "Conectar con Koda para Windows" : "Cambiar de PC";
+                        text: root.connect-paired-name == "" ? "Conectar con otro Koda" : "Cambiar de equipo";
                         color: Theme.text;
                         font-size: Font.callout;
                         font-weight: 700;
                     }
                         Text {
-                            text: "En tu PC abre Koda › Ajustes › Control remoto, actívalo y escribe aquí el PIN de 6 dígitos. Con el modo activo puedes controlar volumen con los botones físicos del teléfono, ecualizador y cola. Para desarrolladores: con «Conexión por cable USB» activada en el PC, también funciona por cable.";
+                            text: "En el otro equipo (un PC o un teléfono) abre Koda › Ajustes › Control remoto, actívalo y escribe aquí su PIN de 6 dígitos. Con el modo activo puedes controlar volumen con los botones físicos del teléfono, ecualizador y cola. Para desarrolladores: con «Conexión por cable USB» activada en el PC, también funciona por cable.";
                             color: Theme.muted;
                             font-size: Font.small;
                             wrap: word-wrap;
@@ -3603,7 +3630,7 @@ component SettingsView inherits PageScroll {
                     HorizontalLayout {
                         alignment: start;
                         Button {
-                            label: root.connect-busy ? "Buscando…" : "Buscar PCs en Wi-Fi";
+                            label: root.connect-busy ? "Buscando…" : "Buscar equipos";
                             enabled: !root.connect-busy;
                             clicked => { root.connect-discover(); }
                         }
@@ -3621,11 +3648,12 @@ component SettingsView inherits PageScroll {
                             padding-right: Space.md;
                             spacing: Space.sm;
                             Text { text: host.name; color: Theme.text; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                            Text { text: host.phone ? "Teléfono" : "PC"; color: Theme.muted; font-size: Font.small; vertical-alignment: center; }
                             Text { text: host.addr; color: Theme.accent; font-family: Font.mono; font-size: Font.small; vertical-alignment: center; }
                         }
                     }
                     Field {
-                        placeholder-text: "IP de tu PC (ej. 192.168.1.50)";
+                        placeholder-text: "IP del otro equipo (ej. 192.168.1.50)";
                         text <=> root.connect-addr-input;
                     }
                     Field {
@@ -3641,7 +3669,7 @@ component SettingsView inherits PageScroll {
                     HorizontalLayout {
                         alignment: start;
                         Button {
-                            label: root.connect-busy ? "Vinculando…" : "Vincular con PC";
+                            label: root.connect-busy ? "Vinculando…" : "Vincular";
                             primary: true;
                             enabled: !root.connect-busy && root.connect-addr-input != "" && root.connect-pin-input != "";
                             clicked => { root.connect-pair(root.connect-addr-input, root.connect-pin-input); }
@@ -5240,6 +5268,7 @@ export component AppWindow inherits Window {
     in property <string> connect-peers-text;
     in property <string> connect-paired-name;
     in property <string> connect-paired-addr;
+    in property <bool> connect-paired-phone;
     in property <bool> connect-remote-active;
     in property <bool> connect-busy;
     in property <[ConnectHost]> connect-hosts;
@@ -5869,6 +5898,7 @@ export component AppWindow inherits Window {
                         connect-peers-text: root.connect-peers-text;
                         connect-paired-name: root.connect-paired-name;
                         connect-paired-addr: root.connect-paired-addr;
+                        connect-paired-phone: root.connect-paired-phone;
                         connect-remote-active: root.connect-remote-active;
                         connect-busy: root.connect-busy;
                         connect-hosts: root.connect-hosts;
@@ -6130,7 +6160,7 @@ export component AppWindow inherits Window {
                         alignment: qpanel.rail ? center : stretch;
                         spacing: Space.xs;
                         if !qpanel.rail: Text {
-                            text: root.connect-remote-active ? "Cola · En tu PC" : "Cola";
+                            text: root.connect-remote-active ? "Cola · " + root.connect-paired-name : "Cola";
                             color: Theme.text;
                             font-size: Font.headline;
                             font-weight: 700;
@@ -6339,7 +6369,7 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         spacing: Space.sm;
                         Text {
-                            text: root.connect-remote-active ? "Efectos · En tu PC" : "Efectos";
+                            text: root.connect-remote-active ? "Efectos · " + root.connect-paired-name : "Efectos";
                             color: Theme.text;
                             font-size: Font.headline;
                             font-weight: 700;
@@ -6632,7 +6662,7 @@ export component AppWindow inherits Window {
                     Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.accent; }
                 }
                 Text {
-                    text: "PC: " + root.connect-paired-name;
+                    text: "Suena en " + root.connect-paired-name;
                     color: Theme.accent;
                     font-size: Font.small;
                     font-weight: 600;

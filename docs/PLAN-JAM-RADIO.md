@@ -156,18 +156,43 @@ servidor en Ajustes: el código del relé será abierto.
 
 | Fase | Qué se puede hacer al terminar | Necesita | Tamaño |
 |---|---|---|---|
-| 1. Misma red | Jam entre PC y teléfonos de una casa, sobre Koda Connect | Nada | M |
-| 2. Por internet | Jam con enlace, cifrado, relevo de anfitrión | Relé | L |
-| 3. Listas compartidas | Editar una lista entre varios, en momentos distintos | Relé | M |
-| 4. Radio automática | Emisora desde tus listas, con cuñas y fundidos | Fase 2 | L |
+| 1. Por internet | Jam con enlace entre personas de distintos países, cifrado, relevo de anfitrión | Relé | L |
+| 2. Amigos | Agregar por enlace o QR, invitar desde Koda, quién está conectado (propuesta, por confirmar) | Relé | M |
+| 3. Listas compartidas | Editar una lista entre varios, en momentos distintos | Fase 2 | M |
+| 4. Radio automática | Emisora desde tus listas, con cuñas y fundidos | Fase 1 | L |
 | 5. Radio por franjas | Parrilla semanal, peticiones, directo | Fase 4 | L |
 | 6. Extras | Locución, notas de voz, estadísticas de la emisora | Fase 5 | M |
 
-La fase 1 va primero porque no depende de nadie y resuelve lo más arriesgado, la sincronía, donde se
-puede medir con dos aparatos sobre la mesa.
+El Jam va directo por internet: el uso real es con familia y amigos en otros países. La red de casa
+queda solo como banco de pruebas de la sincronía. La distancia no la estropea, porque cada equipo
+arranca a una hora acordada; lo que varía con el país es qué canciones están disponibles.
 
 **Cada fase se da por buena si** dos equipos pasan 30 minutos a menos de 100 ms, uno pierde la red
 20 segundos y se reincorpora solo, y nadie necesita instrucciones para entrar.
+
+### Compartir fuera del Jam (pedido el 23 de diciembre de 2026)
+
+- **Canción o lista a un amigo**: «Compartir» en el menú de siempre. A un amigo le llega dentro de
+  Koda; a cualquiera, un enlace a la web de Koda que abre la app, o muestra el título y la descarga.
+- **Estados y redes**: Koda crea una imagen vertical con la carátula, sus colores y el enlace, y abre
+  el menú de compartir del teléfono (WhatsApp, Instagram…). La persona decide y publica; Koda nunca
+  publica solo. En Windows: copiar o guardar la imagen.
+- **Discord** (solo Windows, apagado de serie): canción, artista y tiempo en el perfil. Va por la
+  conexión local de Discord, sin contraseña. Necesita el identificador de una aplicación gratuita
+  creada en el portal de Discord. Se oculta en pausa y tiene modo privado. Discord para Android no
+  ofrece esa conexión local.
+- **Qué escucho ahora** para los amigos: el mismo interruptor de privacidad, apagado de serie.
+
+### Listas de la comunidad (pedido y aprobado el 23 de diciembre de 2026)
+
+- Una lista pública que cualquiera con Koda puede abrir, seguir y alimentar. Sin tope de personas.
+- **No va cifrada**: es pública. Solo guarda identificadores y títulos de canciones de YouTube Music
+  y el nombre de quien añadió; nunca archivos locales, imágenes ni textos libres largos.
+- Contra el abuso: sin duplicados, ritmo máximo por identidad y por conexión, votos que ordenan y
+  esconden lo rechazado, historial para deshacer lo que hizo una persona, moderadores y denuncias.
+- Quien la crea elige: añade cualquiera, o con aprobación.
+- Primero por enlace. El directorio para descubrirlas, después: exige a alguien que atienda denuncias.
+- Se reparte por páginas y se guarda en cada equipo, para no gastar el límite diario gratuito.
 
 ## 9. Riesgos
 

@@ -24,6 +24,9 @@ import androidx.core.content.ContextCompat
 import androidx.media.VolumeProviderCompat
 import androidx.media.app.NotificationCompat.MediaStyle
 import androidx.media.session.MediaButtonReceiver
+import android.annotation.SuppressLint
+import android.net.wifi.WifiManager
+import android.os.PowerManager
 import java.io.File
 import java.net.URL
 import java.util.concurrent.Executors
@@ -45,6 +48,11 @@ class KodaPlaybackService : Service() {
         private const val ACTION_TOGGLE = "com.koda.player.ACTION_TOGGLE"
         private const val ACTION_NEXT = "com.koda.player.ACTION_NEXT"
         private const val ACTION_REMOTE_VOL = "com.koda.player.ACTION_REMOTE_VOL"
+        /// Started with startForegroundService: Android closes the app if no notification follows.
+        private const val EXTRA_PROMISED = "promised"
+        private const val ACTION_HOST = "com.koda.player.ACTION_HOST"
+        /// «Dejar de compartir», in the notification.
+        private const val ACTION_HOST_STOP = "com.koda.player.ACTION_HOST_STOP"
         /// The paused notification was swiped away.
         private const val ACTION_DISMISS = "com.koda.player.ACTION_DISMISS"
 
@@ -85,6 +93,13 @@ class KodaPlaybackService : Service() {
             }
         }
 
+        /// Starts or ends being controllable by another Koda (see `KodaBridge.isHosting`).
+        fun updateHosting(ctx: Context, active: Boolean) {
+            val intent = Intent(ctx, KodaPlaybackService::class.java).setAction(ACTION_HOST).putExtra(EXTRA_PROMISED, active)
+            // From the background Android may refuse: then it starts the next time Koda is opened.
+            runCatching { if (active) ContextCompat.startForegroundService(ctx, intent) else ctx.startService(intent) }
+        }
+
         fun updateRemoteVolume(ctx: Context, active: Boolean, volumePct: Int) {
             val clamped = volumePct.coerceIn(0, 200)
             val intent = Intent(ctx, KodaPlaybackService::class.java).apply {
@@ -101,6 +116,34 @@ class KodaPlaybackService : Service() {
     }
 
     private var remoteVolumeProvider: VolumeProviderCompat? = null
+
+    private var promised = false
+
+    /// Only while hosting: with the screen off the phone would sleep and stop answering.
+    private var cpuLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    /// Many phones ignore the "who is there?" messages of a wifi without it.
+    private var foundLock: WifiManager.MulticastLock? = null
+
+    @SuppressLint("WakelockTimeout") // Koda lets go after a while without use (see host_keep in Rust).
+    private fun holdAwake(on: Boolean) {
+        if (on == (cpuLock != null)) return
+        if (on) {
+            val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            cpuLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "koda:host").apply { setReferenceCounted(false); acquire() }
+            @Suppress("DEPRECATION")
+            wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "koda:host").apply { setReferenceCounted(false); runCatching { acquire() } }
+            foundLock = wifi.createMulticastLock("koda:host").apply { setReferenceCounted(false); runCatching { acquire() } }
+        } else {
+            cpuLock?.let { runCatching { it.release() } }
+            wifiLock?.let { runCatching { it.release() } }
+            foundLock?.let { runCatching { it.release() } }
+            cpuLock = null
+            wifiLock = null
+            foundLock = null
+        }
+    }
 
     private lateinit var session: MediaSessionCompat
     private lateinit var audioManager: AudioManager
@@ -180,6 +223,23 @@ class KodaPlaybackService : Service() {
             ACTION_PREV -> KodaBridge.safeMediaAction(4)
             ACTION_TOGGLE -> KodaBridge.safeMediaAction(0)
             ACTION_NEXT -> KodaBridge.safeMediaAction(3)
+            ACTION_HOST -> {
+                holdAwake(KodaBridge.isHosting())
+                if (!KodaBridge.isHosting() && intent.getBooleanExtra(EXTRA_PROMISED, false)) {
+                    // Turned on and off at once: keep the promise, then put it away below.
+                    promised = true
+                    updateSessionAndNotification()
+                    promised = false
+                }
+                if (!KodaBridge.isHosting() && !currentPlaying && !KodaBridge.isRemoteControlActive() && currentArtist.isBlank()) {
+                    // Nothing ever played: there is no notification to leave behind.
+                    clearNotification()
+                    stopSelf()
+                } else {
+                    updateSessionAndNotification()
+                }
+            }
+            ACTION_HOST_STOP -> KodaBridge.safeMediaAction(6)
             ACTION_DISMISS -> {
                 dismissed = true
                 stopForegroundCompat(remove = true)
@@ -245,6 +305,7 @@ class KodaPlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        holdAwake(false)
         clearNotification()
         runCatching { unregisterReceiver(noisyReceiver) }
         abandonAudioFocus()
@@ -359,7 +420,19 @@ class KodaPlaybackService : Service() {
         val togglePi = actionPendingIntent(ACTION_TOGGLE, 2)
         val nextPi = actionPendingIntent(ACTION_NEXT, 3)
 
-        val notif = NotificationCompat.Builder(this, CHANNEL_ID)
+        // Waiting to be controlled, with nothing playing: say so, with the way out.
+        val waiting = (KodaBridge.isHosting() || promised) && !currentPlaying && !KodaBridge.isRemoteControlActive()
+        val notif = if (waiting) NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("Otro equipo puede controlar Koda")
+            .setContentText(if (currentArtist.isBlank()) "Nada en reproducción" else "En pausa: $currentTitle")
+            .setContentIntent(openIntent)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
+            .addAction(android.R.drawable.ic_media_play, "Reproducir", togglePi)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Dejar de compartir", actionPendingIntent(ACTION_HOST_STOP, 5))
+            .build()
+        else NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(currentTitle)
             .setContentText(currentArtist.ifBlank { "Koda" })
@@ -387,7 +460,7 @@ class KodaPlaybackService : Service() {
         // Playing (or remote control on): a foreground service, so Android does not stop the music,
         // and its notification cannot be dismissed. Paused: no longer foreground, and the
         // notification can be swiped away like any other (that stops the service).
-        if (currentPlaying || KodaBridge.isRemoteControlActive()) {
+        if (currentPlaying || waiting || KodaBridge.isRemoteControlActive()) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
             } else {
