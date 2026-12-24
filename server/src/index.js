@@ -1,6 +1,8 @@
 // Koda's relay: passes messages between the people of a room and keeps the last state of the room
 // for whoever arrives late. Everything inside a message is encrypted by the apps with a key that
-// is only in the invitation link, so this server cannot read it. The protocol is in README.md.
+// is only in the invitation link, so this server cannot read it. It also keeps a mailbox for each
+// person who has friends: sealed messages wait there until they are fetched. The protocol is in
+// README.md.
 
 import { DurableObject } from "cloudflare:workers";
 
@@ -13,9 +15,24 @@ const PER_SECOND = 5;
 /** An empty room is forgotten after this long: time enough to come back from a power cut. */
 const EMPTY_FOR = 6 * 60 * 60 * 1000;
 
+const DAY = 24 * 60 * 60 * 1000;
+/** Mail nobody fetched is erased after this long, and a device not seen for as long no longer counts. */
+const MAIL_FOR = 30 * DAY;
+/** A mailbox nobody opens is forgotten. The app builds it again when it comes back. */
+const BOX_FOR = 180 * DAY;
+const MAX_KEYS = 500;
+const MAX_DEVICES = 8;
+/** Waiting in a mailbox: in all, and from one friend. And what one friend may send in a day. */
+const MAX_WAITING = 400;
+const MAX_FROM_ONE = 60;
+const MAX_A_DAY = 100;
+
 export default {
 	async fetch(request, env) {
-		const room = new URL(request.url).pathname.match(/^\/room\/([0-9a-f]{64})$/)?.[1];
+		const path = new URL(request.url).pathname;
+		const box = path.match(/^\/box\/([0-9a-f]{32})$/)?.[1];
+		if (box) return toBox(request, env, box);
+		const room = path.match(/^\/room\/([0-9a-f]{64})$/)?.[1];
 		if (!room) return new Response("Koda", { status: 404 });
 		if (request.headers.get("Upgrade") !== "websocket") return new Response("WebSocket", { status: 426 });
 		// The apps send no Origin; a web page always does. No page may use its visitors to get in.
@@ -24,6 +41,183 @@ export default {
 		return env.ROOMS.getByName(room).fetch(request);
 	},
 };
+
+/** What is wrong is refused here, without waking (or creating) the mailbox. */
+async function toBox(request, env, box) {
+	if (request.headers.has("Origin")) return new Response("No", { status: 403 });
+	if (request.method === "POST") {
+		if (!HEX64.test(request.headers.get("X-Koda-Key") ?? "")) return new Response("Key?", { status: 400 });
+		if (Number(request.headers.get("Content-Length") ?? 0) > MAX_MESSAGE) return new Response("Too big", { status: 413 });
+		const text = await request.text();
+		if (!text || text.length > MAX_MESSAGE || !BASE64.test(text)) return new Response("What?", { status: 400 });
+		return env.BOXES.getByName(box).fetch(new Request(request.url, { method: "POST", headers: { "X-Koda-Key": request.headers.get("X-Koda-Key") }, body: text }));
+	}
+	if (request.headers.get("Upgrade") !== "websocket") return new Response("WebSocket", { status: 426 });
+	const secret = request.headers.get("X-Koda-Box") ?? "";
+	if (!HEX64.test(secret) || !/^[0-9a-f]{16}$/.test(request.headers.get("X-Koda-Device") ?? "")) return new Response("Me?", { status: 400 });
+	// The address is the fingerprint of the secret: only its owner can open it.
+	if ((await sha256(secret)).slice(0, 32) !== box) return new Response("No", { status: 403 });
+	return env.BOXES.getByName(box).fetch(request);
+}
+
+const HEX64 = /^[0-9a-f]{64}$/;
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+
+/**
+ * A person's mailbox. Each friend writes with a key of their own that the owner allowed, so taking
+ * someone's key away is enough to stop them. Every device of the owner fetches the whole mail.
+ */
+export class Box extends DurableObject {
+	allowance = new Map();
+
+	constructor(ctx, env) {
+		super(ctx, env);
+		this.sql = ctx.storage.sql;
+		ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+	}
+
+	/** Writing to an address nobody opened must not leave anything stored. */
+	exists() {
+		return this.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'mail'").toArray().length > 0;
+	}
+
+	async fetch(request) {
+		return request.method === "POST" ? this.post(request) : this.open(request);
+	}
+
+	async open(request) {
+		if (!this.exists()) {
+			this.sql.exec(`CREATE TABLE mail (n INTEGER PRIMARY KEY AUTOINCREMENT, k TEXT NOT NULL, at INTEGER NOT NULL, d TEXT NOT NULL);
+				CREATE TABLE keys (k TEXT PRIMARY KEY, once INTEGER NOT NULL, gone INTEGER NOT NULL, day INTEGER NOT NULL, sent INTEGER NOT NULL);
+				CREATE TABLE devices (id TEXT PRIMARY KEY, got INTEGER NOT NULL, seen INTEGER NOT NULL);`);
+		}
+		const id = request.headers.get("X-Koda-Device");
+		const now = Date.now();
+		this.sql.exec("INSERT INTO devices VALUES (?, 0, ?) ON CONFLICT (id) DO UPDATE SET seen = excluded.seen", id, now);
+		this.sql.exec("DELETE FROM devices WHERE id NOT IN (SELECT id FROM devices ORDER BY seen DESC LIMIT ?)", MAX_DEVICES);
+		await this.ctx.storage.setAlarm(now + DAY);
+
+		const [client, server] = Object.values(new WebSocketPair());
+		for (const ws of this.ctx.getWebSockets(id)) this.drop(ws, 4000, "again");
+		this.ctx.acceptWebSocket(server, [id]);
+		server.serializeAttachment({ id });
+		send(server, { t: "hi", now });
+		const { got } = this.sql.exec("SELECT got FROM devices WHERE id = ?", id).one();
+		for (const m of this.sql.exec("SELECT n, k, at, d FROM mail WHERE n > ? ORDER BY n", got)) send(server, { t: "mail", ...m });
+		return new Response(null, { status: 101, webSocket: client });
+	}
+
+	async post(request) {
+		const no = new Response("No", { status: 403 });
+		if (!this.exists()) return no;
+		const k = await sha256(request.headers.get("X-Koda-Key"));
+		const key = this.sql.exec("SELECT * FROM keys WHERE k = ? AND gone = 0", k).toArray()[0];
+		const now = Date.now();
+		// An invitation: for one person and until a date.
+		if (!key || (key.once && key.once < now)) return no;
+		const day = Math.floor(now / DAY);
+		const sent = key.day === day ? key.sent : 0;
+		const waiting = this.sql.exec("SELECT COUNT(*) AS all_, COALESCE(SUM(k = ?), 0) AS one FROM mail", k).one();
+		if (sent >= MAX_A_DAY || waiting.all_ >= MAX_WAITING || waiting.one >= MAX_FROM_ONE) return new Response("Later", { status: 429 });
+		this.sql.exec("UPDATE keys SET day = ?, sent = ?, gone = ? WHERE k = ?", day, sent + 1, key.once ? 1 : 0, k);
+		this.add(k, await request.text(), now);
+		return new Response(null, { status: 204 });
+	}
+
+	add(k, d, at) {
+		const { n } = this.sql.exec("INSERT INTO mail (k, at, d) VALUES (?, ?, ?) RETURNING n", k, at, d).one();
+		const text = JSON.stringify({ t: "mail", n, k, at, d });
+		for (const ws of this.ctx.getWebSockets()) if (ws.deserializeAttachment()?.id) send(ws, text);
+	}
+
+	async webSocketMessage(ws, text) {
+		const id = ws.deserializeAttachment()?.id;
+		if (!id || ws.readyState !== WebSocket.OPEN) return;
+		if (typeof text !== "string" || !may(this.allowance, ws)) return this.drop(ws, 4008, "too much");
+		let m;
+		try {
+			m = JSON.parse(text);
+		} catch {
+			return;
+		}
+		switch (m?.t) {
+			// Lets keys write: pairs of the key's fingerprint and 0, or until when an invitation is
+			// good. A key taken away never comes back, however late another device asks for it.
+			case "allow":
+				if (Array.isArray(m.k) && m.k.length <= MAX_KEYS) {
+					let left = MAX_KEYS - this.sql.exec("SELECT COUNT(*) AS c FROM keys WHERE gone = 0").one().c;
+					for (const [k, once] of m.k.filter(Array.isArray)) {
+						if (!HEX64.test(k) || !Number.isSafeInteger(once) || once < 0) continue;
+						if (left <= 0) break;
+						left -= this.sql.exec("INSERT INTO keys VALUES (?, ?, 0, 0, 0) ON CONFLICT (k) DO NOTHING", k, once).rowsWritten ? 1 : 0;
+					}
+					send(ws, { t: "allowed" });
+				}
+				return;
+			case "deny":
+				if (HEX64.test(m.k)) {
+					this.sql.exec("INSERT INTO keys VALUES (?, 0, 1, 0, 0) ON CONFLICT (k) DO UPDATE SET gone = 1", m.k);
+					this.sql.exec("DELETE FROM mail WHERE k = ?", m.k);
+				}
+				return;
+			// For the owner's other devices.
+			case "note":
+				if (typeof m.d === "string" && m.d.length <= MAX_MESSAGE && BASE64.test(m.d)) {
+					if (this.sql.exec("SELECT COUNT(*) AS c FROM mail WHERE k = 'me'").one().c >= MAX_WAITING) {
+						this.sql.exec("DELETE FROM mail WHERE n = (SELECT MIN(n) FROM mail WHERE k = 'me')");
+					}
+					this.add("me", m.d, Date.now());
+				}
+				return;
+			case "got":
+				if (Number.isSafeInteger(m.n) && m.n > 0) {
+					this.sql.exec("UPDATE devices SET got = MAX(got, ?), seen = ? WHERE id = ?", m.n, Date.now(), id);
+					this.tidy(Date.now());
+				}
+		}
+	}
+
+	/** What every device has is not needed any more; nor is what is too old. */
+	tidy(now) {
+		const { got } = this.sql.exec("SELECT COALESCE(MIN(got), 0) AS got FROM devices WHERE seen > ?", now - MAIL_FOR).one();
+		this.sql.exec("DELETE FROM mail WHERE n <= ? OR at < ?", got, now - MAIL_FOR);
+	}
+
+	async alarm() {
+		if (!this.exists()) return;
+		const now = Date.now();
+		// A device that stays connected for days is still there.
+		for (const ws of this.ctx.getWebSockets()) {
+			const id = ws.deserializeAttachment()?.id;
+			if (id) this.sql.exec("UPDATE devices SET seen = ? WHERE id = ?", now, id);
+		}
+		const { seen } = this.sql.exec("SELECT COALESCE(MAX(seen), 0) AS seen FROM devices").one();
+		if (seen < now - BOX_FOR) return this.ctx.storage.deleteAll();
+		this.tidy(now);
+		this.sql.exec("DELETE FROM keys WHERE once > 0 AND once < ?", now - MAIL_FOR);
+		// Every day while there is something to erase; now and then otherwise.
+		const waiting = this.sql.exec("SELECT COUNT(*) AS c FROM mail").one().c;
+		await this.ctx.storage.setAlarm(now + (waiting ? DAY : MAIL_FOR));
+	}
+
+	async webSocketClose(ws) {
+		this.drop(ws, 1000, "bye");
+	}
+
+	async webSocketError(ws) {
+		this.drop(ws, 1011, "error");
+	}
+
+	drop(ws, code, reason) {
+		ws.serializeAttachment(null);
+		this.allowance.delete(ws);
+		try {
+			ws.close(code, reason);
+		} catch {
+			// Already closed.
+		}
+	}
+}
 
 export class Room extends DurableObject {
 	/** How much each connection may still send. Lost when the room sleeps, which is fine. */
@@ -67,7 +261,7 @@ export class Room extends DurableObject {
 	async webSocketMessage(ws, text) {
 		const from = ws.deserializeAttachment()?.id;
 		if (!from || ws.readyState !== WebSocket.OPEN) return;
-		if (typeof text !== "string" || !this.may(ws)) return this.drop(ws, 4008, "too much");
+		if (typeof text !== "string" || !may(this.allowance, ws)) return this.drop(ws, 4008, "too much");
 		let m;
 		try {
 			m = JSON.parse(text);
@@ -170,13 +364,14 @@ export class Room extends DurableObject {
 		for (const { ws } of this.people()) if (ws !== except) send(ws, text);
 	}
 
-	may(ws) {
-		const now = Date.now();
-		const { left, at } = this.allowance.get(ws) ?? { left: BURST, at: now };
-		const have = Math.min(BURST, left + ((now - at) / 1000) * PER_SECOND);
-		this.allowance.set(ws, { left: have - 1, at: now });
-		return have >= 1;
-	}
+}
+
+function may(allowance, ws) {
+	const now = Date.now();
+	const { left, at } = allowance.get(ws) ?? { left: BURST, at: now };
+	const have = Math.min(BURST, left + ((now - at) / 1000) * PER_SECOND);
+	allowance.set(ws, { left: have - 1, at: now });
+	return have >= 1;
 }
 
 function send(ws, message) {

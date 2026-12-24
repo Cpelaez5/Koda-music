@@ -266,6 +266,35 @@ Un buzón dentro de Koda y avisos del sistema en Windows y Android. Ejemplo: «L
 
 Orden: buzón local con avisos del sistema → amigos → recomendaciones e invitaciones → entrega al momento en Android.
 
+### Amigos (0.4.5)
+
+Hecho: agregar por enlace o QR, comprobar la identidad, recomendar canciones, discos, artistas y listas,
+invitar a salas, silenciar, quitar, los mismos amigos en los dispositivos vinculados y copia con
+contraseña. Código en `src/friends.rs` (claves y mensajes, sin red ni ventana), `src/post.rs` (el buzón
+del relé) y `src/friends_ui.rs`; el protocolo del relé, en `server/README.md`.
+
+- **Identidad:** una clave X25519 que se crea la primera vez y se guarda cifrada por el sistema. No hay
+  cuentas: la dirección del buzón es la huella de un secreto de su dueño.
+- **Agregar:** el enlace lleva un secreto de un solo uso, la dirección y la clave pública de quien invita,
+  detrás del `#`. Quien responde manda su nombre, foto y clave cifrados; quien invitó acepta. Si alguien
+  se hiciera con el enlace, saldría como una solicitud que nadie esperaba.
+- **Los números de comprobación** salen de las dos claves: iguales en los dos lados solo si no hay nadie en medio.
+- **Mensajes:** ChaCha20-Poly1305 con una clave por pareja; cada uno dice de quién y para quién es. Los
+  repetidos y los de hace más de un mes se descartan.
+- **Responder** (pedido el 24 de diciembre de 2026): lo recomendado se contesta desde la campana con una de
+  las seis reacciones o con hasta 140 letras; la respuesta también se puede responder.
+- **Mensajes en la sala** (pedido el mismo día): el botón de la carita también deja escribir. El mensaje sale
+  sobre el reproductor con la foto de quien lo manda, tres a la vez como mucho y el tiempo justo de leerlo;
+  no queda guardado. Cuatro seguidos y luego uno cada dos segundos por persona. El mismo interruptor oculta
+  reacciones y mensajes. La Radio usará lo mismo, con moderación de quien emite.
+- **Quitar a alguien** anula su llave en el relé, que rechaza lo que mande; no se le avisa.
+- **Los mismos amigos en otro dispositivo** se piden desde el que controla y se aceptan en el otro: estar
+  vinculado para manejar la música no basta, porque la clave permite escribir en nombre de la persona.
+- **Sin conexión** lo que se manda espera en el dispositivo hasta 7 días.
+
+Falta: aviso al momento en Android con Koda cerrada (Firebase), «Qué estoy
+escuchando» y cambiar la clave de una pareja cada cierto tiempo.
+
 ### Invitaciones: abrir, escanear y responder (pedido el 23 de diciembre de 2026)
 
 **En la 0.4.3**

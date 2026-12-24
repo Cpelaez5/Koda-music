@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 
 const BASE = process.argv[2] ?? "ws://127.0.0.1:8787";
+// Many networks drop part of a burst of new connections: far away they open one after another.
+const FAR = !/127\.0\.0\.1|localhost/.test(BASE);
 const secret = () => randomBytes(32).toString("hex");
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -17,7 +19,7 @@ function join(room, me = secret(), headers = {}) {
 	ws.onerror = () => {};
 	person.next = (t) =>
 		new Promise((ok, no) => {
-			const late = setTimeout(() => no(new Error(`no "${t}"; got ${JSON.stringify(got)}`)), 4000);
+			const late = setTimeout(() => no(new Error(`no "${t}"; got ${JSON.stringify(got)}`)), Number(process.env.KODA_WAIT ?? 4000));
 			const look = () => {
 				const i = got.findIndex((m) => m.t === t);
 				if (i < 0 && !(t === "closed" && person.closed)) return;
@@ -117,7 +119,11 @@ const tests = {
 	},
 	async "no more than 32"() {
 		const room = secret();
-		const all = Array.from({ length: 32 }, () => join(room));
+		const all = [];
+		for (let i = 0; i < 32; i++) {
+			all.push(join(room));
+			if (FAR) await wait(80);
+		}
 		await Promise.all(all.map((p) => p.next("hi")));
 		assert.ok(await join(room).next("closed"));
 		all.forEach((p) => p.ws.close());
@@ -125,12 +131,13 @@ const tests = {
 };
 
 let failed = 0;
+let turn = Promise.resolve();
 await Promise.all(
 	Object.entries(tests).map(([name, run]) =>
-		run().then(
+		(turn = (FAR ? turn : Promise.resolve()).then(run).then(
 			() => console.log("ok  ", name),
 			(e) => (failed++, console.log("FAIL", name, "\n    ", e.message)),
-		),
+		)),
 	),
 );
 process.exit(failed ? 1 : 0);

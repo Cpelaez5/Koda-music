@@ -2,6 +2,7 @@
 //! and then while Koda is open.
 
 use super::*;
+use friends::Word;
 use mail::{Kind, Notice};
 
 const HOUR: u64 = 3600;
@@ -52,6 +53,8 @@ impl App {
                             text: format!("{} · {}", card.title, card.subtitle.split(" · ").next().unwrap_or_default()),
                             image: card.thumbnail.clone(),
                             target: Some(card.target.clone()),
+                            from: None,
+                            word: None,
                             at: now,
                             read: false,
                         });
@@ -73,12 +76,14 @@ impl App {
             text: mail::highlights(notes),
             image: None,
             target: None,
+            from: None,
+            word: None,
             at: stats::now(),
             read: false,
         });
     }
 
-    fn mail_add(&mut self, notice: Notice) {
+    pub(crate) fn mail_add(&mut self, notice: Notice) {
         if !self.mail.add(notice.clone()) {
             return;
         }
@@ -89,25 +94,33 @@ impl App {
             && match notice.kind {
                 Kind::Update => s.notices_updates,
                 Kind::Album => s.notices_albums,
+                Kind::Friend | Kind::Gift => s.notices_friends,
+                Kind::Room => s.notices_rooms,
             };
         let hour = ((stats::now() as i64 + self.utc_offset).rem_euclid(86_400) / 3600) as i32;
         let quiet = s.notices_quiet && mail::quiet(hour, s.notices_from, s.notices_to);
-        // With Koda in front the bell is enough.
-        if !wanted || quiet || self.in_view() {
+        if !wanted || quiet || self.pals_muted(notice.from.as_deref()) {
             return;
         }
+        // With Koda in front the bell is enough, and a word when it comes from someone.
+        if self.in_view() {
+            if notice.from.is_some() {
+                self.notify(notice.title);
+            }
+            return;
+        }
+        let text = if notice.kind == Kind::Update { mail::brief(&notice.text) } else { notice.text.clone() };
         #[cfg(windows)]
-        platform::toast(&notice.id, &notice.title, &notice.text, notice.kind == Kind::Update, s.notices_sound, |id, action| {
+        platform::toast(&notice.id, &place(&notice), &notice.title, &text, buttons(notice.kind), self.settings.notices_sound, |id, action| {
             let _ = slint::invoke_from_event_loop(move || with_app(|app| app.mail_answered(&id, &action)));
         });
         #[cfg(target_os = "android")]
-        android::post_notice(&notice.id, notice.kind.name(), &notice.title, &notice.text);
+        android::post_notice(&notice.id, &place(&notice), notice.kind.name(), &notice.title, &text);
     }
 
     fn in_view(&self) -> bool {
-        // The bridge knows whether Koda is on screen and keeps quiet then.
         #[cfg(target_os = "android")]
-        return false;
+        return self.in_front;
         #[cfg(not(target_os = "android"))]
         self.ui().is_some_and(|ui| ui.window().is_visible() && !ui.window().is_minimized() && ui.get_focused())
     }
@@ -138,9 +151,23 @@ impl App {
             return;
         };
         notice.read = true;
-        let (kind, target) = (notice.kind, notice.target.clone());
+        let (kind, target, word) = (notice.kind, notice.target.clone(), notice.word.clone());
+        // Entered: it has nothing more to say.
+        if kind == Kind::Room {
+            self.mail.notices.retain(|n| n.id != id);
+        }
         self.mail.save();
         self.push_mail();
+        if let Some(word) = word {
+            // Pressed outside Koda, a page opens at once; music never starts on its own.
+            return match word {
+                Word::Music { .. } | Word::Room { .. } => {
+                    self.uncover();
+                    self.gift_action(word, "open");
+                }
+                _ => self.mail_show(),
+            };
+        }
         match (kind, target) {
             (Kind::Update, _) => {
                 self.open_updates();
@@ -148,11 +175,19 @@ impl App {
                     self.check_updates(false);
                 }
             }
+            (Kind::Friend, _) => self.pals_show(),
             (_, Some(target)) => {
                 self.uncover();
                 self.card_target_action(target, None, "open");
             }
             _ => {}
+        }
+    }
+
+    fn mail_show(&mut self) {
+        if let Some(ui) = self.ui() {
+            ui.set_more_open(false);
+            ui.set_mail_open(true);
         }
     }
 
@@ -166,11 +201,33 @@ impl App {
 
     pub(crate) fn mail_action(&mut self, id: &str, action: &str) {
         match action {
+            // Pressed here, on the song itself.
+            "open" if self.mail.notices.iter().any(|n| n.id == id && matches!(n.word, Some(Word::Song { .. } | Word::List { .. }))) => self.mail_action(id, "play"),
+            "reply" => self.reply_open(id),
+            "open" if self.mail.notices.iter().any(|n| n.id == id && matches!(n.word, Some(Word::Reply { .. }))) => self.reply_open(id),
             "open" => self.mail_open(id),
             "remove" => {
                 self.mail.notices.retain(|n| n.id != id);
                 self.mail.save();
                 self.push_mail();
+            }
+            "accept" | "refuse" => {
+                if let Some(from) = self.mail.notices.iter().find(|n| n.id == id).and_then(|n| n.from.clone()) {
+                    self.pals_action(&from, if action == "accept" { "accept" } else { "remove" });
+                }
+            }
+            "play" | "enqueue" | "save" | "enter" if self.mail.notices.iter().any(|n| n.id == id && n.word.is_some()) => {
+                let Some(notice) = self.mail.notices.iter_mut().find(|n| n.id == id) else { return };
+                notice.read = true;
+                let word = notice.word.clone();
+                if notice.kind == Kind::Room {
+                    self.mail.notices.retain(|n| n.id != id);
+                }
+                self.mail.save();
+                self.push_mail();
+                if let Some(word) = word {
+                    self.gift_action(word, action);
+                }
             }
             _ => {
                 if let Some(target) = self.mail.notices.iter().find(|n| n.id == id).and_then(|n| n.target.clone()) {
@@ -182,6 +239,8 @@ impl App {
 
     /// The panel closed: what was on it has been seen.
     pub(crate) fn mail_seen(&mut self) {
+        #[cfg(windows)]
+        platform::forget_toasts();
         if self.mail.read_all() {
             self.mail.save();
             self.push_mail();
@@ -202,7 +261,22 @@ impl App {
             .iter()
             .map(|n| {
                 let art = n.image.as_ref().and_then(|url| self.art_for(&format!("u:{url}"), &ArtSource::Url(url.clone())));
+                let photo = n.from.as_ref().and_then(|id| self.pals_face(id));
                 Mail {
+                    who: match &n.from {
+                        // Not a friend any more: the notice still begins with their name.
+                        Some(id) => self.pals_friend(id).unwrap_or(&n.title).into(),
+                        None => "".into(),
+                    },
+                    has_photo: photo.is_some(),
+                    photo: photo.unwrap_or_default(),
+                    list: matches!(n.word, Some(Word::List { .. })),
+                    replies: matches!(n.word, Some(Word::Song { .. } | Word::Music { .. } | Word::List { .. } | Word::Reply { .. })),
+                    reaction: match n.word {
+                        Some(Word::Reply { kind: Some(kind), .. }) => kind.into(),
+                        _ => -1,
+                    },
+                    asks: n.id.starts_with("friend:"),
                     id: n.id.as_str().into(),
                     kind: n.kind.name().into(),
                     title: n.title.as_str().into(),
@@ -231,6 +305,8 @@ impl App {
         ui.set_notices(s.notices);
         ui.set_notices_updates(s.notices_updates);
         ui.set_notices_albums(s.notices_albums);
+        ui.set_notices_friends(s.notices_friends);
+        ui.set_notices_rooms(s.notices_rooms);
         ui.set_notices_sound(s.notices_sound);
         ui.set_notices_hide(s.notices_hide);
         ui.set_notices_quiet(s.notices_quiet);
@@ -248,6 +324,8 @@ impl App {
             "notices" => &mut s.notices,
             "notices-updates" => &mut s.notices_updates,
             "notices-albums" => &mut s.notices_albums,
+            "notices-friends" => &mut s.notices_friends,
+            "notices-rooms" => &mut s.notices_rooms,
             "notices-sound" => &mut s.notices_sound,
             "notices-hide" => &mut s.notices_hide,
             "notices-quiet" => &mut s.notices_quiet,
@@ -255,5 +333,24 @@ impl App {
         };
         *field = value;
         true
+    }
+}
+
+/// Two notices with the same place are not both kept by the system: the newest version, the last
+/// thing each friend sent.
+fn place(notice: &Notice) -> String {
+    match (&notice.kind, &notice.from) {
+        (Kind::Update, _) => "update".into(),
+        (kind, Some(from)) => format!("{}:{}", kind.name(), &from[..from.len().min(16)]),
+        _ => notice.id.clone(),
+    }
+}
+
+#[cfg(windows)]
+fn buttons(kind: Kind) -> &'static [(&'static str, &'static str)] {
+    match kind {
+        Kind::Update => &[("Ver novedades", "open"), ("Más tarde", "later")],
+        Kind::Room => &[("Entrar", "open"), ("Ahora no", "later")],
+        _ => &[("Ver", "open")],
     }
 }

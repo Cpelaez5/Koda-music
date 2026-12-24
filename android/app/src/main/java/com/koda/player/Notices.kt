@@ -53,7 +53,8 @@ object Notices {
         return if (from <= to) hour in from until to else hour >= from || hour < to
     }
 
-    fun show(ctx: Context, id: String, kind: String, title: String, text: String) {
+    /** A notice takes the place of the one that was in the same [place]. */
+    fun show(ctx: Context, id: String, kind: String, title: String, text: String, place: String = kind) {
         val prefs = prefs(ctx)
         // The daily look and Koda itself find the same version: it is told once.
         if (kind == "update" && prefs.getString(TOLD, "") == id) return
@@ -61,7 +62,12 @@ object Notices {
         val manager = ctx.getSystemService(NotificationManager::class.java)
         // A channel's sound cannot be changed once made: with and without are two.
         val channel = "koda_$kind" + if (sound) "" else "_silent"
-        val name = if (kind == "update") "Versiones nuevas de Koda" else "Discos nuevos"
+        val name = when (kind) {
+            "update" -> "Versiones nuevas de Koda"
+            "album" -> "Discos nuevos"
+            "room" -> "Invitaciones a escuchar juntos"
+            else -> "Amigos y recomendaciones"
+        }
         manager.createNotificationChannel(
             NotificationChannel(channel, if (sound) name else "$name (sin sonido)", if (sound) NotificationManager.IMPORTANCE_DEFAULT else NotificationManager.IMPORTANCE_LOW),
         )
@@ -86,8 +92,7 @@ object Notices {
                 NotificationCompat.Builder(ctx, channel).setSmallIcon(R.drawable.ic_notice).setContentTitle("Koda").setContentText("Tienes un aviso").build(),
             )
             .build()
-        // One update at a time: a newer one takes the place of the last.
-        manager.notify(if (kind == "update") "update" else id, 1, notice)
+        manager.notify(place, 1, notice)
         if (kind == "update") prefs.edit().putString(TOLD, id).apply()
     }
 }

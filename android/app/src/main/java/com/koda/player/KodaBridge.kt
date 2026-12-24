@@ -411,7 +411,7 @@ object KodaBridge {
         if (inView()) return
         runCatching {
             val notice = org.json.JSONObject(json)
-            Notices.show(ctx, notice.getString("id"), notice.getString("kind"), notice.getString("title"), notice.getString("text"))
+            Notices.show(ctx, notice.getString("id"), notice.getString("kind"), notice.getString("title"), notice.getString("text"), notice.getString("place"))
         }
     }
 

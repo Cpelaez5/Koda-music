@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::friends::Word;
 use crate::online::{Card, Target};
 
 const KEPT: usize = 100;
@@ -19,6 +20,12 @@ const MOST_ALBUMS: usize = 2;
 pub enum Kind {
     Update,
     Album,
+    /// Someone wants to be a friend, or is one now.
+    Friend,
+    /// Something a friend recommends.
+    Gift,
+    /// A friend's room.
+    Room,
 }
 
 impl Kind {
@@ -26,6 +33,9 @@ impl Kind {
         match self {
             Kind::Update => "update",
             Kind::Album => "album",
+            Kind::Friend => "friend",
+            Kind::Gift => "gift",
+            Kind::Room => "room",
         }
     }
 }
@@ -40,6 +50,11 @@ pub struct Notice {
     pub image: Option<String>,
     #[serde(default)]
     pub target: Option<Target>,
+    /// The friend it comes from, and what they sent.
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub word: Option<Word>,
     /// Unix seconds.
     pub at: u64,
     #[serde(default)]
@@ -81,7 +96,9 @@ impl Mailbox {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Ok(json) = serde_json::to_vec(self) {
+        // A room's key is not left lying around, and the room will be gone.
+        let kept = Self { notices: self.notices.iter().filter(|n| n.kind != Kind::Room).cloned().collect(), known: self.known.clone(), looked: self.looked };
+        if let Ok(json) = serde_json::to_vec(&kept) {
             let part = path.with_extension("json.part");
             if std::fs::write(&part, json).is_ok() {
                 let _ = std::fs::rename(&part, &path);
@@ -160,6 +177,17 @@ pub fn quiet(hour: i32, from: i32, to: i32) -> bool {
 }
 
 /// The first few new things of a version, for a short notice.
+/// The system cuts what is long and leaves the separator hanging: the first one, and how many more.
+pub fn brief(highlights: &str) -> String {
+    let mut items = highlights.split(" · ").filter(|i| !i.is_empty());
+    let first = items.next().unwrap_or_default();
+    match items.count() {
+        0 => first.into(),
+        1 => format!("{first} y otra novedad"),
+        more => format!("{first} y {more} novedades más"),
+    }
+}
+
 pub fn highlights(notes: &str) -> String {
     let items: Vec<&str> = notes.lines().filter_map(|l| l.trim().strip_prefix("• ")).map(|l| l.split([':', '.']).next().unwrap_or(l).trim()).filter(|l| !l.is_empty()).take(3).collect();
     items.join(" · ")
@@ -174,7 +202,13 @@ mod tests {
     }
 
     fn notice(id: &str, kind: Kind) -> Notice {
-        Notice { id: id.into(), kind, title: String::new(), text: String::new(), image: None, target: None, at: 1, read: false }
+        Notice { id: id.into(), kind, title: String::new(), text: String::new(), image: None, target: None, from: None, word: None, at: 1, read: false }
+    }
+
+    #[test]
+    fn a_version_is_told_in_a_line() {
+        assert_eq!(brief("Votos en la sala · Campana de avisos · Avisos del sistema"), "Votos en la sala y 2 novedades más");
+        assert_eq!((brief("Votos"), brief("")), ("Votos".into(), String::new()));
     }
 
     #[test]
@@ -208,7 +242,7 @@ mod tests {
         let mut mail = Mailbox::default();
         mail.add(notice("album:1", Kind::Album));
         let mut json = serde_json::to_value(&mail).unwrap();
-        json["notices"].as_array_mut().unwrap().push(serde_json::json!({"id": "x", "kind": "friend", "title": "", "text": "", "at": 1}));
+        json["notices"].as_array_mut().unwrap().push(serde_json::json!({"id": "x", "kind": "hologram", "title": "", "text": "", "at": 1}));
         assert_eq!(Mailbox::read(&serde_json::to_vec(&json).unwrap()).unwrap().notices.len(), 1);
         assert!(Mailbox::read(b"no").is_none());
     }

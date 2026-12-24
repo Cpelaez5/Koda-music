@@ -1,6 +1,6 @@
 //! What people in a room show each other besides the queue: their picture and their reactions.
 //! Everything received was written by someone else, so only a small JPEG and a number from a short
-//! list get through.
+//! list get through, or a few words shown as plain text.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,8 @@ pub enum Say {
     Face(String),
     /// Which one, and the second of the song it was for.
     React { kind: u8, at: f64 },
+    /// A few words.
+    Text(String),
 }
 
 impl Say {
@@ -32,9 +34,35 @@ impl Say {
         match serde_json::from_slice(text).ok()? {
             Self::React { kind, at } if kind >= KINDS || !at.is_finite() || at < 0.0 => None,
             Self::Face(face) if face.len() > MAX_SENT * 4 / 3 + 4 => None,
+            Self::Text(text) => Some(words(&text)).filter(|t| !t.is_empty()).map(Self::Text),
             other => Some(other),
         }
     }
+}
+
+/// How long a message may be.
+pub const MAX_WORDS: usize = 140;
+const LONGEST: usize = 24;
+
+/// Someone else's words: one line, and without what turns the text around them backwards.
+pub fn words(text: &str) -> String {
+    let text: String = text.chars().filter(|c| !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+    unglued(&crate::connect::sanitize_str(&text, MAX_WORDS))
+}
+
+/// A word as long as a sentence would come out of the bubble it is shown in.
+fn unglued(text: &str) -> String {
+    let mut run = 0;
+    let apart = text.chars().fold(String::with_capacity(text.len()), |mut out, c| {
+        run = if c == ' ' { 0 } else { run + 1 };
+        if run > LONGEST {
+            out.push(' ');
+            run = 1;
+        }
+        out.push(c);
+        out
+    });
+    apart.chars().take(MAX_WORDS).collect::<String>().trim_end().into()
 }
 
 pub fn own_file() -> PathBuf {
@@ -94,22 +122,29 @@ pub fn read_face(face: &str) -> Option<RgbaImage> {
     Some(reader.decode().ok()?.to_rgba8())
 }
 
-/// How many reactions one person may still send: a burst of six, then three a second.
+/// How many reactions one person may still send: a burst of six, then three a second. Messages take
+/// longer to read: four, then one every two seconds.
 #[derive(Clone, Copy, Debug)]
 pub struct Pace {
     left: f64,
     at: f64,
+    most: f64,
+    rate: f64,
 }
 
 impl Default for Pace {
     fn default() -> Self {
-        Self { left: 6.0, at: 0.0 }
+        Self { left: 6.0, at: 0.0, most: 6.0, rate: 3.0 }
     }
 }
 
 impl Pace {
+    pub fn of_words() -> Self {
+        Self { left: 4.0, at: 0.0, most: 4.0, rate: 0.5 }
+    }
+
     pub fn may(&mut self, now: f64) -> bool {
-        self.left = (self.left + (now - self.at).max(0.0) * 3.0).min(6.0);
+        self.left = (self.left + (now - self.at).max(0.0) * self.rate).min(self.most);
         self.at = now;
         let may = self.left >= 1.0;
         if may {
@@ -132,6 +167,22 @@ mod tests {
         assert_eq!(Say::received(br#"{"Name":"x"}"#), None);
         let huge = serde_json::to_vec(&Say::Face("A".repeat(40_000))).unwrap();
         assert_eq!(Say::received(&huge), None);
+    }
+
+    #[test]
+    fn a_message_is_one_short_line_of_plain_text() {
+        let hear = |text: &str| Say::received(&serde_json::to_vec(&Say::Text(text.into())).unwrap());
+        assert_eq!(hear("  ¡qué\ntemazo! 🔥 "), Some(Say::Text("¡qué temazo! 🔥".into())));
+        assert_eq!(hear("a\u{202e}b\u{7}c"), Some(Say::Text("abc".into())));
+        assert_eq!(hear(" \n\u{200f} "), None);
+        let long = words(&"ñ".repeat(9000));
+        assert!(long.chars().count() <= MAX_WORDS && long.split(' ').all(|w| w.chars().count() <= LONGEST));
+        // The one who writes and the one who reads do the same: twice must be like once.
+        assert_eq!(words(&long), long);
+        assert_eq!(words("supercalifragilisticoespialidoso"), "supercalifragilisticoesp ialidoso");
+        let mut pace = Pace::of_words();
+        assert_eq!((0..10).filter(|_| pace.may(5.0)).count(), 4);
+        assert!(!pace.may(6.0) && pace.may(8.5));
     }
 
     #[test]

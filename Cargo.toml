@@ -1,6 +1,6 @@
 [package]
 name = "zuno-vlc"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2021"
 description = "Reproductor de música nativo y local-first en Rust para Windows y Android"
 license = "GPL-3.0-only"
@@ -47,6 +47,8 @@ ring = "0.17"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 base64 = "0.22"
+# Friends: a key of one's own that is kept (ring only makes X25519 keys for one use).
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
 qrcodegen = "1.8.0"
 
 [target.'cfg(windows)'.dependencies]
@@ -67,6 +69,8 @@ ndk = { version = "0.9", optional = true }
 rquickjs-sys = { version = "0.9", features = ["bindgen"], optional = true }
 
 [features]
+# Only for trying a phone with no network (see `jam_ui::server`): never in a release.
+local-relay = []
 default = ["desktop", "voice", "visualizer"]
 android = ["slint/backend-android-activity-06", "dep:jni", "dep:ndk", "dep:rquickjs-sys", "dep:realfft"]
 desktop = [

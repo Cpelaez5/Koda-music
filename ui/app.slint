@@ -101,7 +101,7 @@ export struct Param {
 /// Something Koda has to tell (a new version, a new record).
 export struct Mail {
     id: string,
-    /// "update" or "album".
+    /// "update", "album", "friend", "gift" or "room".
     kind: string,
     title: string,
     text: string,
@@ -109,6 +109,16 @@ export struct Mail {
     cover: image,
     has-cover: bool,
     unread: bool,
+    /// Set when it comes from someone.
+    who: string,
+    photo: image,
+    has-photo: bool,
+    /// A whole list; and whether it waits for a yes.
+    list: bool,
+    asks: bool,
+    /// Whether it can be answered, and the reaction it brings (-1: none).
+    replies: bool,
+    reaction: int,
 }
 
 export struct YtmList {
@@ -1101,15 +1111,22 @@ export struct Person { name: string, photo: image, has-photo: bool }
 /// A reaction on its way up.
 export struct Reaction { id: int, kind: int, name: string, photo: image, has-photo: bool, count: int, side: float }
 
+/// Something someone in the room wrote, while it can be read.
+export struct Talk { id: int, name: string, text: string, photo: image, has-photo: bool, life: duration }
+
 /// The room as people: who is there, and what they send while a song plays.
 export global Live {
     in property <bool> on;
     in property <[Person]> people;
     in property <[Reaction]> reactions;
+    in property <[Talk]> talks;
+    /// Where to write to the room is open.
+    in-out property <bool> writing;
     in property <image> photo;
     in property <bool> has-photo;
     in property <bool> shown: true;
     callback react(int);
+    callback talk(string);
     callback choose-photo();
     callback remove-photo();
     callback shown-changed(bool);
@@ -1140,7 +1157,9 @@ component Face inherits Rectangle {
 /// One tap sends one; holding it sends a stream.
 component ReactBar inherits HorizontalLayout {
     in property <bool> enabled: true;
+    in property <bool> stream: true;
     callback used();
+    callback send(int);
     alignment: center;
     for kind in 6: spot := Rectangle {
         width: 44px;
@@ -1151,13 +1170,13 @@ component ReactBar inherits HorizontalLayout {
         ta := TouchArea {
             enabled: root.enabled;
             mouse-cursor: pointer;
-            clicked => { if (!hold.sent) { root.used(); Live.react(kind); } hold.sent = false; }
+            clicked => { if (!hold.sent) { root.used(); root.send(kind); } hold.sent = false; }
         }
         hold := Timer {
             property <bool> sent;
             interval: 350ms;
-            running: ta.pressed;
-            triggered => { self.sent = true; root.used(); Live.react(kind); }
+            running: root.stream && ta.pressed;
+            triggered => { self.sent = true; root.used(); root.send(kind); }
         }
         Image {
             width: 28px;
@@ -1179,7 +1198,7 @@ component ReactButton inherits IconButton {
         // Under the button, kept inside the window.
         x: max(8px, min(root.absolute-position.x + (root.width - self.width) / 2, Device.win-width - self.width - 8px)) - root.absolute-position.x;
         y: root.height + 6px;
-        width: 280px;
+        width: 334px;
         height: 60px;
         close-policy: close-on-click-outside;
         property <bool> up: false;
@@ -1198,7 +1217,9 @@ component ReactButton inherits IconButton {
                 padding: 4px;
                 padding-left: 8px;
                 padding-right: 8px;
-                ReactBar { used => { rest.restart(); root.used(); } }
+                ReactBar { used => { rest.restart(); root.used(); } send(kind) => { Live.react(kind); } }
+                Rectangle { width: 9px; Rectangle { width: 1px; height: 24px; background: Theme.line; } }
+                IconButton { icon: @image-url("icons/chat.svg"); size: 44px; glyph: 24px; tint: Theme.text; accessible-role: button; accessible-label: "Escribir a la sala"; clicked => { pop.close(); Live.writing = true; } }
             }
         }
     }
@@ -1266,6 +1287,43 @@ component Rising inherits Rectangle {
         border-radius: 11px;
         background: Theme.raised;
         many := Text { text: "×" + root.r.count; color: Theme.text; font-size: Font.small; font-weight: 700; }
+    }
+}
+
+/// What someone wrote: it comes in, stays while it is read, and goes.
+component TalkBubble inherits Rectangle {
+    in property <Talk> talk;
+    property <bool> here: false;
+    property <length> room: 260px - 24px - 3 * 10px;
+    width: 260px;
+    height: said.preferred-height + 6px;
+    Timer { interval: 16ms; running: !root.here && !leave.gone; triggered => { root.here = true; } }
+    leave := Timer {
+        property <bool> gone: false;
+        interval: root.talk.life - 260ms;
+        running: !self.gone;
+        triggered => { self.gone = true; root.here = false; }
+    }
+    Rectangle {
+        x: root.width - self.width;
+        y: root.here ? 0px : 8px;
+        opacity: root.here ? 1 : 0;
+        animate y, opacity { duration: 220ms; easing: Motion.ease-out; }
+        width: min(root.width, max(who.preferred-width, words.preferred-width) + 24px + 3 * 10px);
+        height: said.preferred-height;
+        border-radius: Radius.md;
+        background: Theme.raised;
+        border-width: 1px;
+        border-color: Theme.line;
+        said := HorizontalLayout {
+            padding: 10px;
+            spacing: 10px;
+            VerticalLayout { alignment: start; Face { size: 24px; name: root.talk.name; photo: root.talk.photo; has-photo: root.talk.has-photo; } }
+            VerticalLayout {
+                who := Text { text: root.talk.name; color: Theme.muted; font-size: Font.caption; font-weight: 600; overflow: elide; }
+                words := Text { text: root.talk.text; color: Theme.text; font-size: Font.small; wrap: word-wrap; }
+            }
+        }
     }
 }
 
@@ -2052,6 +2110,7 @@ component TrackList inherits ListView {
                 { id: "move-down", label: "Bajar una posición", icon: @image-url("icons/menu/arrow-down.svg"), shown: root.in-queue && i < root.entries.length - 1 },
                 { id: "favorite", label: entry.favorite ? "Quitar de Mis favoritos" : "Guardar en Mis favoritos", icon: entry.favorite ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg"), shown: true },
                 { id: "playlists", label: "Guardar en una lista", icon: @image-url("icons/menu/playlist.svg"), shown: true },
+                { id: "recommend", label: "Recomendar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: true },
                 { id: "download", label: "Descargar", icon: @image-url("icons/menu/download-simple.svg"), shown: entry.online && !entry.downloaded },
                 { id: "go-album", label: "Ir al álbum", icon: @image-url("icons/menu/vinyl-record.svg"), shown: entry.local && root.page != "albums" },
                 { id: "go-artist", label: "Ir al artista", icon: @image-url("icons/menu/microphone-stage.svg"), shown: root.page != "artists" && root.page != "online-artist" },
@@ -2126,6 +2185,7 @@ component CardTile inherits Rectangle {
                 { id: "play-next", label: "Reproducir a continuación", icon: @image-url("icons/menu/play-next.svg"), shown: true },
                 { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: true },
                 { id: "playlists", label: "Guardar en una lista", icon: @image-url("icons/menu/playlist.svg"), shown: !root.is-list },
+                { id: "recommend", label: "Recomendar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: true },
                 { id: "rename", label: "Cambiar nombre", icon: @image-url("icons/menu/pencil.svg"), shown: root.own-list },
                 { id: "pin", label: Device.touch ? "Mostrar en el menú Más" : "Anclar a la barra lateral", icon: @image-url("icons/menu/push-pin.svg"), shown: root.own-list && !root.card.on },
                 { id: "unpin", label: Device.touch ? "Quitar del menú Más" : "Quitar de la barra lateral", icon: @image-url("icons/menu/push-pin-slash.svg"), shown: root.own-list && root.card.on },
@@ -2206,6 +2266,7 @@ component MediaTile inherits Rectangle {
                 { id: "download", label: "Descargar", icon: @image-url("icons/menu/download-simple.svg"), shown: root.card.kind == "song" },
                 { id: "go-artist", label: "Ir al artista", icon: @image-url("icons/menu/microphone-stage.svg"), shown: root.card.kind == "song" },
                 { id: "save", label: "Guardar como lista", icon: @image-url("icons/menu/playlist.svg"), shown: root.card.kind == "list" },
+                { id: "recommend", label: "Recomendar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: true },
                 { id: "copy", label: "Copiar enlace", icon: @image-url("icons/menu/link.svg"), shown: root.card.kind != "song" },
             ];
             pick(id) => { if (id == "open") { root.open(); } else { root.act(id); } }
@@ -2270,6 +2331,7 @@ component SongCell inherits Rectangle {
                 { id: "play-next", label: "Reproducir a continuación", icon: @image-url("icons/menu/play-next.svg"), shown: true },
                 { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: true },
                 { id: "favorite", label: root.card.on ? "Quitar de Mis favoritos" : "Guardar en Mis favoritos", icon: root.card.on ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg"), shown: true },
+                { id: "recommend", label: "Recomendar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: true },
                 { id: "download", label: "Descargar", icon: @image-url("icons/menu/download-simple.svg"), shown: true },
                 { id: "go-artist", label: "Ir al artista", icon: @image-url("icons/menu/microphone-stage.svg"), shown: true },
             ];
@@ -3508,6 +3570,398 @@ component SettingsTab inherits Pill {
     }
 }
 
+/// A friend, or someone about to be one.
+export struct Pal { id: string, name: string, photo: image, has-photo: bool, picked: bool, muted: bool, code: string }
+
+export global Pals {
+    in property <[Pal]> friends;
+    in property <[Pal]> requests;
+    in property <[Pal]> asked;
+    in property <bool> online: true;
+    /// Someone's invitation was opened here.
+    in property <bool> offered;
+    in property <string> offer-name;
+    /// An invitation of this person's, and its code for a camera.
+    in property <bool> has-link;
+    in property <image> qr;
+    /// The paired device, if any.
+    in property <string> other;
+    in property <bool> asking;
+    in property <bool> same-asked;
+    // What is about to be sent.
+    in property <bool> giving;
+    in property <string> gift-title;
+    in property <string> gift-text;
+    in property <image> gift-cover;
+    in property <bool> gift-has-cover;
+    in property <bool> gift-room;
+    in property <int> picked;
+    callback act(string, string);
+    callback pick(string);
+    callback send(string);
+    callback cancel();
+    // An answer to what a friend sent: a reaction, or words (-1).
+    in-out property <bool> replying;
+    in property <string> reply-title;
+    in property <string> reply-text;
+    callback reply(int, string);
+    callback copy(string);
+    callback restore(string, string);
+}
+
+/// One friend; what can be done with them is in the menu, and opens under their name.
+component FriendRow inherits Rectangle {
+    in property <Pal> pal;
+    /// 0 closed, 1 the code to compare, 2 taking them away.
+    property <int> open: 0;
+    /// Its width, told by the panel.
+    in property <length> wide;
+    height: inside.preferred-height;
+    border-radius: Radius.md;
+    background: root.open > 0 ? Theme.surface : press.pressed || press.has-hover ? Theme.hover : transparent;
+    animate background { duration: Motion.fast; easing: Motion.ease-out; }
+    press := TouchArea {
+        clicked => { menu.show-at-window(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) { menu.show-at-window(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+        }
+    }
+    menu := ActionSheet {
+        heading: root.pal.name;
+        items: [
+            { id: "room", label: "Invitar a escuchar juntos", icon: @image-url("icons/menu/radio.svg"), shown: true },
+            { id: "code", label: "Comprobar su identidad", icon: @image-url("icons/info.svg"), shown: true },
+            { id: "mute", label: "Silenciar sus avisos", icon: @image-url("icons/speaker-x.svg"), shown: !root.pal.muted },
+            { id: "unmute", label: "Volver a avisar", icon: @image-url("icons/speaker-high.svg"), shown: root.pal.muted },
+            { id: "ask-remove", label: "Quitar de mis amigos", icon: @image-url("icons/menu/x.svg"), shown: true },
+        ];
+        pick(id) => { if (id == "code") { root.open = 1; } else if (id == "ask-remove") { root.open = 2; } else { Pals.act(root.pal.id, id); } }
+    }
+    inside := VerticalLayout {
+        padding: Space.sm;
+        spacing: Space.sm;
+        HorizontalLayout {
+            spacing: Space.md;
+            VerticalLayout { alignment: center; Face { size: 40px; name: root.pal.name; photo: root.pal.photo; has-photo: root.pal.has-photo; } }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text { text: root.pal.name; color: Theme.text; font-weight: 600; overflow: elide; }
+                if root.pal.muted: Text { text: "Avisos silenciados"; color: Theme.muted; font-size: Font.small; }
+            }
+            VerticalLayout { alignment: center; Icon { source: @image-url("icons/dots-three.svg"); tint: Theme.muted; width: 20px; height: 20px; } }
+        }
+        if root.open == 1: VerticalLayout {
+            spacing: Space.sm;
+            Text { text: root.pal.code; color: Theme.text; font-family: Font.mono; font-size: Font.callout; font-weight: 600; horizontal-alignment: center; }
+            // Its width is said here: measured inside an `if`, a text counts as a single line.
+            Text { width: root.wide - 2 * Space.sm; text: "Llámale y compara estos números. Si los dos ven los mismos, nadie se ha metido entre ustedes."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+            HorizontalLayout { alignment: end; Button { label: "Cerrar"; clicked => { root.open = 0; } } }
+        }
+        if root.open == 2: VerticalLayout {
+            spacing: Space.sm;
+            Text { width: root.wide - 2 * Space.sm; text: "Dejará de poder escribirte. Koda no le avisará."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: Space.sm;
+                alignment: end;
+                Button { label: "Cancelar"; clicked => { root.open = 0; } }
+                Button { label: "Quitar"; primary: true; clicked => { Pals.act(root.pal.id, "remove"); } }
+            }
+        }
+    }
+}
+
+/// A few words for a friend or for the room, and for a friend the reactions too.
+component WriteCard inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> reactions;
+    callback react(int);
+    callback send(string);
+    callback cancel();
+    public function write() { field.focus(); }
+    height: card.preferred-height;
+    border-radius: Radius.lg;
+    background: Theme.raised;
+    border-width: 1px;
+    border-color: Theme.line;
+    drop-shadow-blur: 40px;
+    drop-shadow-offset-y: 16px;
+    drop-shadow-color: #000000a0;
+    TouchArea { }
+    card := VerticalLayout {
+        padding: Space.xl;
+        spacing: Space.lg;
+        VerticalLayout {
+            spacing: 2px;
+            Text { text: root.title; color: Theme.text; font-size: Font.callout; font-weight: 700; overflow: elide; }
+            if root.text != "": Text { text: root.text; color: Theme.muted; font-size: Font.small; overflow: elide; }
+        }
+        if root.reactions: ReactBar { stream: false; send(kind) => { root.react(kind); } }
+        field := Field { ground: Theme.surface; placeholder-text: root.hint; touch: Device.touch; accepted(text) => { root.send(text); } }
+        HorizontalLayout {
+            spacing: Space.sm;
+            alignment: end;
+            Button { label: "Cancelar"; ground: Theme.surface; clicked => { root.cancel(); } }
+            Button { label: "Enviar"; primary: true; enabled: field.text != ""; clicked => { root.send(field.text); } }
+        }
+    }
+}
+
+/// Something that waits for an answer: who, what and two buttons.
+component AskCard inherits Rectangle {
+    in property <string> name;
+    in property <image> photo;
+    in property <bool> has-photo;
+    in property <string> title;
+    in property <string> text;
+    in property <string> yes: "Aceptar";
+    in property <string> no: "Rechazar";
+    callback answer(bool);
+    height: ask-body.preferred-height;
+    border-radius: Radius.md;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.line;
+    ask-body := VerticalLayout {
+        padding: Space.md;
+        spacing: Space.md;
+        HorizontalLayout {
+            spacing: Space.md;
+            if root.name != "": VerticalLayout { alignment: start; Face { size: 44px; name: root.name; photo: root.photo; has-photo: root.has-photo; } }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text { text: root.title; color: Theme.text; font-weight: 600; wrap: word-wrap; }
+                Text { text: root.text; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+            }
+        }
+        HorizontalLayout {
+            spacing: Space.sm;
+            alignment: start;
+            Button { label: root.yes; primary: true; clicked => { root.answer(true); } }
+            Button { label: root.no; clicked => { root.answer(false); } }
+        }
+    }
+}
+
+component FriendsPanel inherits Rectangle {
+    in property <string> my-name;
+    callback renamed(string);
+    callback scan();
+    callback paste(string);
+    callback close();
+    property <bool> adding: false;
+    /// Someone used the invitation: what matters now is their request.
+    property <bool> linked: Pals.has-link;
+    changed linked => { if (!self.linked) { root.adding = false; } }
+    /// 0 closed, 1 making a copy, 2 bringing one back.
+    property <int> copying: 0;
+    property <bool> nobody: Pals.friends.length == 0 && Pals.requests.length == 0 && Pals.asked.length == 0 && !Pals.offered;
+    VerticalLayout {
+        padding: Space.lg;
+        spacing: 14px;
+        HorizontalLayout {
+            spacing: Space.xs;
+            Text { text: "Amigos"; color: Theme.text; font-size: Font.headline; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+            IconButton { icon: @image-url("icons/x.svg"); accessible-role: button; accessible-label: "Cerrar"; clicked => { root.close(); } }
+        }
+        Flickable {
+            vertical-stretch: 1;
+            content-height: all.preferred-height;
+            all := VerticalLayout {
+                spacing: Space.md;
+                alignment: start;
+                if Pals.same-asked: AskCard {
+                    title: "¿Usar los mismos amigos en otro dispositivo tuyo?";
+                    text: "Lo pide un dispositivo vinculado con este. Acepta solo si acabas de pedirlo tú: podrá escribir en tu nombre.";
+                    no: "No";
+                    answer(yes) => { Pals.act("", yes ? "same-yes" : "same-no"); }
+                }
+                if Pals.offered: VerticalLayout {
+                    spacing: Space.sm;
+                    if root.my-name == "": JamName { hint: "Tu nombre, para que sepa quién eres"; value: root.my-name; phone: Device.touch; renamed(text) => { root.renamed(text); } }
+                    AskCard {
+                        name: Pals.offer-name;
+                        title: Pals.offer-name == "" ? "Te invitan a ser amigos en Koda" : Pals.offer-name + " te invita a ser amigos en Koda";
+                        text: "Verá tu nombre y tu foto, y podrán recomendarse música.";
+                        no: "Ahora no";
+                        answer(yes) => { Pals.act("", yes ? "offer-yes" : "offer-no"); }
+                    }
+                }
+                for pal in Pals.requests: AskCard {
+                    name: pal.name;
+                    photo: pal.photo;
+                    has-photo: pal.has-photo;
+                    title: pal.name + " quiere que sean amigos";
+                    text: "Acepta solo si le mandaste tú la invitación.";
+                    answer(yes) => { Pals.act(pal.id, yes ? "accept" : "remove"); }
+                }
+                if root.nobody && !root.adding: Text { text: "Recomiéndense canciones, discos y listas, e invítense a escuchar juntos. Sin cuentas ni correos: solo tú y ellos pueden leer lo que se mandan."; color: Theme.muted; wrap: word-wrap; }
+                if Pals.friends.length > 0: VerticalLayout {
+                    for pal in Pals.friends: FriendRow { pal: pal; wide: root.width - 2 * Space.lg; }
+                }
+                for pal in Pals.asked: HorizontalLayout {
+                    padding-left: Space.sm;
+                    spacing: Space.md;
+                    VerticalLayout { alignment: center; Face { size: 40px; name: pal.name; photo: pal.photo; has-photo: pal.has-photo; } }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Text { text: pal.name; color: Theme.muted; font-weight: 600; overflow: elide; }
+                        Text { text: "Esperando a que acepte"; color: Theme.faint; font-size: Font.small; overflow: elide; }
+                    }
+                    IconButton { icon: @image-url("icons/x.svg"); glyph: 16px; accessible-role: button; accessible-label: "Dejar de esperar"; clicked => { Pals.act(pal.id, "remove"); } }
+                }
+                if !root.adding: HorizontalLayout {
+                    alignment: start;
+                    Button { label: "Agregar a un amigo"; icon: @image-url("icons/plus.svg"); has-icon: true; primary: root.nobody; clicked => { root.adding = true; Pals.act("", "link"); } }
+                }
+                if root.adding: Rectangle {
+                    height: add-body.preferred-height;
+                    border-radius: Radius.md;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    add-body := VerticalLayout {
+                        padding: Space.md;
+                        spacing: Space.md;
+                        HorizontalLayout {
+                            Text { text: "Agregar a un amigo"; color: Theme.text; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                            IconButton { icon: @image-url("icons/x.svg"); accessible-role: button; accessible-label: "Cerrar"; clicked => { root.adding = false; } }
+                        }
+                        if root.my-name == "": JamName { hint: "Tu nombre, para que sepa quién eres"; value: root.my-name; phone: Device.touch; renamed(text) => { root.renamed(text); } }
+                        if Pals.has-link: HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 188px;
+                                height: 188px;
+                                border-radius: Radius.sm;
+                                background: white;
+                                clip: true;
+                                Image { width: 100%; height: 100%; source: Pals.qr; image-rendering: pixelated; }
+                            }
+                        }
+                        Text { text: "Que lo lea con su cámara, o mándale el enlace. Sirve para una sola persona y durante 7 días."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                        if !Pals.online: Text { text: "Ahora no hay conexión: el enlace servirá cuando Koda vuelva a tenerla."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                        if Pals.has-link: HorizontalLayout {
+                            spacing: Space.sm;
+                            Button { label: "Compartir"; primary: true; horizontal-stretch: 1; clicked => { Pals.act("", "share-link"); } }
+                            Button { label: "Copiar"; horizontal-stretch: 1; clicked => { Pals.act("", "copy-link"); } }
+                        }
+                        Rectangle { height: 1px; background: Theme.line; }
+                        Text { text: "¿Te invitaron a ti?"; color: Theme.text; font-weight: 600; }
+                        if Device.touch: Button { label: "Escanear código QR"; icon: @image-url("icons/menu/qr-code.svg"); has-icon: true; clicked => { root.adding = false; root.scan(); } }
+                        Field { placeholder-text: "Pega su invitación"; touch: Device.touch; accepted(text) => { root.adding = false; root.paste(text); } edited(text) => { if (text.character-count > 85) { root.adding = false; root.paste(text); } } }
+                    }
+                }
+                // What is needed once: under the friends, and out of the way.
+                if Pals.other != "" && !root.adding: VerticalLayout {
+                    spacing: Space.sm;
+                    padding-top: Space.sm;
+                    Text { text: Pals.asking ? "Acepta en " + Pals.other + " para terminar." : "Ten los mismos amigos aquí y en " + Pals.other + "."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                    if !Pals.asking: HorizontalLayout { alignment: start; Button { label: "Usar los mismos amigos"; clicked => { Pals.act("", "same"); } } }
+                }
+                if !root.adding && root.copying == 0: HorizontalLayout {
+                    spacing: Space.sm;
+                    alignment: start;
+                    if Pals.friends.length > 0: Button { label: "Guardar copia"; clicked => { root.copying = 1; } }
+                    if Pals.friends.length == 0: Button { label: "Recuperar mis amigos"; clicked => { root.copying = 2; } }
+                }
+                if !root.adding && root.copying > 0: VerticalLayout {
+                    spacing: Space.sm;
+                    Text { text: root.copying == 1 ? "Si pierdes este dispositivo, la copia te devuelve a tus amigos. Sin la contraseña nadie la abre, tampoco tú." : Device.touch ? "Pega el texto de la copia y escribe su contraseña." : "Escribe la contraseña de la copia y elige el archivo."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                    copy-text := Field { visible: root.copying == 2 && Device.touch; height: self.visible ? 44px : 0px; placeholder-text: "Copia de tus amigos"; touch: Device.touch; }
+                    copy-key := Field { placeholder-text: root.copying == 1 ? "Contraseña (8 o más)" : "Contraseña"; input-type: InputType.password; touch: Device.touch; }
+                    HorizontalLayout {
+                        spacing: Space.sm;
+                        alignment: start;
+                        Button { label: root.copying == 1 ? "Guardar copia" : "Recuperar"; primary: true; enabled: copy-key.text.character-count >= 8; clicked => { if (root.copying == 1) { Pals.copy(copy-key.text); } else { Pals.restore(copy-text.text, copy-key.text); } copy-key.text = ""; root.copying = 0; } }
+                        Button { label: "Cancelar"; clicked => { copy-key.text = ""; root.copying = 0; } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// «Recomendar»: what, to whom and a line to go with it.
+component GiveCard inherits Rectangle {
+    callback add();
+    property <bool> alone: Pals.friends.length == 0;
+    height: give-body.preferred-height;
+    border-radius: Radius.lg;
+    background: Theme.raised;
+    border-width: 1px;
+    border-color: Theme.line;
+    drop-shadow-blur: 40px;
+    drop-shadow-offset-y: 16px;
+    drop-shadow-color: #000000a0;
+    TouchArea { }
+    give-body := VerticalLayout {
+        padding: Space.xl;
+        spacing: Space.lg;
+        HorizontalLayout {
+            spacing: Space.md;
+            if !Pals.gift-room: Cover { width: 52px; height: 52px; source: Pals.gift-cover; has-image: Pals.gift-has-cover; }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text { text: Pals.gift-room ? "Invitar a escuchar juntos" : Pals.gift-title; color: Theme.text; font-size: Font.callout; font-weight: 700; overflow: elide; }
+                if Pals.gift-text != "": Text { text: Pals.gift-text; color: Theme.muted; font-size: Font.small; overflow: elide; }
+            }
+        }
+        if root.alone: Text { text: "Aún no tienes amigos en Koda. Mándale una invitación a alguien y podrás recomendarle música."; color: Theme.muted; wrap: word-wrap; }
+        if !root.alone: Flickable {
+            height: min(people.preferred-height, Device.touch ? 224px : 280px);
+            content-height: people.preferred-height;
+            people := VerticalLayout {
+                for pal in Pals.friends: Rectangle {
+                    height: 56px;
+                    border-radius: Radius.sm;
+                    background: choose.pressed || choose.has-hover ? Theme.hover : transparent;
+                    animate background { duration: Motion.fast; easing: Motion.ease-out; }
+                    accessible-role: checkbox;
+                    accessible-label: pal.name;
+                    accessible-checked: pal.picked;
+                    choose := TouchArea { mouse-cursor: pointer; clicked => { Pals.pick(pal.id); } }
+                    HorizontalLayout {
+                        padding-left: Space.sm;
+                        padding-right: Space.sm;
+                        spacing: Space.md;
+                        VerticalLayout { alignment: center; Face { size: 40px; name: pal.name; photo: pal.photo; has-photo: pal.has-photo; } }
+                        Text { text: pal.name; color: Theme.text; font-weight: 600; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 24px;
+                                height: 24px;
+                                border-radius: 12px;
+                                border-width: pal.picked ? 0px : 2px;
+                                border-color: Theme.faint;
+                                background: pal.picked ? Theme.accent : transparent;
+                                animate background { duration: Motion.fast; easing: Motion.ease-out; }
+                                if pal.picked: Image { width: 14px; height: 14px; source: @image-url("icons/check.svg"); colorize: Theme.on-accent; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !root.alone && !Pals.gift-room: Field { ground: Theme.surface; placeholder-text: "Escríbele algo (si quieres)"; touch: Device.touch; edited(text) => { root.words = text; } accepted(text) => { if (Pals.picked > 0) { Pals.send(text); } } }
+        HorizontalLayout {
+            spacing: Space.sm;
+            alignment: end;
+            Button { label: "Cancelar"; ground: Theme.surface; clicked => { Pals.cancel(); } }
+            if root.alone: Button { label: "Agregar a un amigo"; primary: true; clicked => { root.add(); } }
+            if !root.alone: Button { label: Pals.picked > 1 ? "Enviar a " + Pals.picked : "Enviar"; primary: true; enabled: Pals.picked > 0; clicked => { Pals.send(root.words); } }
+        }
+    }
+    property <string> words;
+}
+
 /// One notice: a press goes to what it is about; a record also plays from here.
 component MailRow inherits Rectangle {
     in property <Mail> note;
@@ -3526,7 +3980,27 @@ component MailRow inherits Rectangle {
             VerticalLayout {
                 alignment: start;
                 if root.note.kind == "update": Image { source: @image-url("icons/koda-256.png"); width: 44px; height: 44px; }
-                if root.note.kind != "update": Cover { width: 44px; height: 44px; source: root.note.cover; has-image: root.note.has-cover; }
+                if root.note.kind == "friend" || root.note.kind == "room": Rectangle {
+                    width: 44px;
+                    height: 44px;
+                    Face { size: 44px; name: root.note.who; photo: root.note.photo; has-photo: root.note.has-photo; }
+                    if root.note.reaction >= 0: Image { x: 24px; y: 24px; width: 26px; height: 26px; source: Live.icon(root.note.reaction); }
+                }
+                if root.note.kind == "album" || root.note.kind == "gift": Rectangle {
+                    width: 44px;
+                    height: 44px;
+                    Cover { width: 44px; height: 44px; source: root.note.cover; has-image: root.note.has-cover; }
+                    // Who sends it, on the corner of what they send.
+                    if root.note.kind == "gift": Rectangle {
+                        x: 24px;
+                        y: 24px;
+                        width: 26px;
+                        height: 26px;
+                        border-radius: 13px;
+                        background: Theme.surface;
+                        Face { size: 22px; name: root.note.who; photo: root.note.photo; has-photo: root.note.has-photo; }
+                    }
+                }
             }
             VerticalLayout {
                 horizontal-stretch: 1;
@@ -3535,6 +4009,11 @@ component MailRow inherits Rectangle {
                     spacing: 6px;
                     Text { text: root.note.title; color: Theme.text; font-weight: 600; wrap: word-wrap; horizontal-stretch: 1; }
                     if root.note.unread: VerticalLayout { padding-top: 6px; alignment: start; Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.accent; } }
+                    // On the corner, where nobody looks for what to do with it.
+                    if !root.note.asks && root.note.kind != "room": Rectangle {
+                        width: 24px;
+                        IconButton { x: -4px; y: -8px; icon: @image-url("icons/x.svg"); size: 36px; glyph: 14px; accessible-role: button; accessible-label: "Quitar aviso"; clicked => { root.act("remove"); } }
+                    }
                 }
                 if root.note.text != "": Text { text: root.note.text; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
                 Text { text: root.note.when; color: Theme.faint; font-size: Font.small; }
@@ -3543,9 +4022,15 @@ component MailRow inherits Rectangle {
                     spacing: 6px;
                     alignment: start;
                     if root.note.kind == "update": Button { label: "Ver novedades"; clicked => { root.act("open"); } }
-                    if root.note.kind == "album": Button { label: "Reproducir"; clicked => { root.act("play"); } }
-                    if root.note.kind == "album": IconButton { icon: @image-url("icons/queue.svg"); size: Device.touch ? 40px : 36px; accessible-role: button; accessible-label: "Añadir a la cola"; clicked => { root.act("enqueue"); } }
-                    IconButton { icon: @image-url("icons/x.svg"); size: Device.touch ? 40px : 36px; glyph: 16px; accessible-role: button; accessible-label: "Quitar aviso"; clicked => { root.act("remove"); } }
+                    if root.note.asks: Button { label: "Aceptar"; primary: true; clicked => { root.act("accept"); } }
+                    if root.note.asks: Button { label: "Rechazar"; clicked => { root.act("refuse"); } }
+                    if root.note.kind == "room": Button { label: "Entrar"; primary: true; clicked => { root.act("enter"); } }
+                    if root.note.kind == "room": Button { label: "Ahora no"; clicked => { root.act("remove"); } }
+                    if root.note.kind == "album" || root.note.kind == "gift": Button { label: "Reproducir"; clicked => { root.act("play"); } }
+                    if root.note.list: Button { label: "Guardar"; clicked => { root.act("save"); } }
+                    if root.note.kind == "album" || (root.note.kind == "gift" && !root.note.list): IconButton { icon: @image-url("icons/queue.svg"); size: Device.touch ? 40px : 36px; accessible-role: button; accessible-label: "Añadir a la cola"; clicked => { root.act("enqueue"); } }
+                    if root.note.replies && root.note.kind == "friend": Button { label: "Responder"; clicked => { root.act("reply"); } }
+                    if root.note.replies && root.note.kind != "friend": IconButton { icon: @image-url("icons/chat.svg"); size: Device.touch ? 40px : 36px; accessible-role: button; accessible-label: "Responder"; clicked => { root.act("reply"); } }
                 }
             }
         }
@@ -3847,6 +4332,8 @@ component SettingsView inherits PageScroll {
     in property <bool> notices: true;
     in property <bool> notices-updates: true;
     in property <bool> notices-albums: true;
+    in property <bool> notices-friends: true;
+    in property <bool> notices-rooms: true;
     in property <bool> notices-sound: true;
     in property <bool> notices-hide;
     in property <bool> notices-quiet;
@@ -4164,7 +4651,7 @@ component SettingsView inherits PageScroll {
                         Text { text: "Así te ven los demás cuando escuchan contigo. Se queda en este equipo hasta que entras en una sala."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
                         HorizontalLayout {
                             spacing: Space.md;
-                            Text { text: "Ver las reacciones de la sala"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+                            Text { text: "Ver las reacciones y los mensajes de la sala"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
                             VerticalLayout { alignment: center; Switch { checked: Live.shown; toggled(on) => { Live.shown-changed(on); } } }
                         }
                     }
@@ -4353,6 +4840,15 @@ component SettingsView inherits PageScroll {
                 title: "Discos nuevos de tus artistas";
                 hint: "De los artistas que sigues. Koda los busca una vez al día mientras está abierta.";
                 Switch { checked: root.notices-albums; toggled(on) => { root.setting-bool("notices-albums", on); } }
+            }
+            if root.notices: SettingRow {
+                title: "Amigos y recomendaciones";
+                hint: "Quién quiere ser tu amigo y lo que te mandan. A cada uno lo puedes silenciar en Amigos.";
+                Switch { checked: root.notices-friends; toggled(on) => { root.setting-bool("notices-friends", on); } }
+            }
+            if root.notices: SettingRow {
+                title: "Invitaciones a escuchar juntos";
+                Switch { checked: root.notices-rooms; toggled(on) => { root.setting-bool("notices-rooms", on); } }
             }
             if root.notices: SettingRow {
                 title: "Sonido";
@@ -5679,6 +6175,8 @@ export component AppWindow inherits Window {
     in property <bool> notices: true;
     in property <bool> notices-updates: true;
     in property <bool> notices-albums: true;
+    in property <bool> notices-friends: true;
+    in property <bool> notices-rooms: true;
     in property <bool> notices-sound: true;
     in property <bool> notices-hide;
     in property <bool> notices-quiet;
@@ -5687,8 +6185,12 @@ export component AppWindow inherits Window {
     in property <[Mail]> mail;
     in property <int> mail-unread;
     in-out property <bool> mail-open: false;
+    in-out property <bool> friends-open: false;
+    callback jam-ask-friend();
     callback mail-action(string, string);
     callback mail-seen();
+    /// It is about to be looked at: how long ago each came is worked out again.
+    callback mail-shown();
     callback mail-clear();
     callback check-updates();
     callback download-update();
@@ -6013,7 +6515,7 @@ export component AppWindow inherits Window {
     property <bool> small-head: root.tiny || root.bar-cramped || Device.win-height < 640px;
     // The two sides move as one: the sidebar folds while a panel comes in. What a panel shows
     // stays until it is out of sight.
-    /// 0 none, 1 queue, 2 effects, 3 lyrics, 4 notices.
+    /// 0 none, 1 queue, 2 effects, 3 lyrics, 4 notices, 5 friends.
     property <int> side-kind: 0;
     /// The panel's own width, and the room it has right now.
     property <length> side-width: 340px;
@@ -6041,9 +6543,9 @@ export component AppWindow inherits Window {
         let filled = root.panel-fills;
         root.tiny = root.width < Breakpoint.phone;
         root.compact = root.width < Breakpoint.tablet
-            || (!root.tiny && (root.queue-open || root.effects-open || root.lyrics-open || root.mail-open) && !(root.queue-open && root.queue-compact && !root.effects-open) && root.width < Breakpoint.wide-with-panel);
+            || (!root.tiny && (root.queue-open || root.effects-open || root.lyrics-open || root.mail-open || root.friends-open) && !(root.queue-open && root.queue-compact && !root.effects-open) && root.width < Breakpoint.wide-with-panel);
         let sidebar = root.tiny ? 0px : root.compact ? 64px : 228px;
-        let panel-open = root.queue-open || root.effects-open || root.lyrics-open || root.mail-open;
+        let panel-open = root.queue-open || root.effects-open || root.lyrics-open || root.mail-open || root.friends-open;
         // The queue folded to its rail of covers is narrow: no need to shrink anything for it.
         let rail = root.queue-open && !root.effects-open && root.queue-compact && !root.tiny;
         // Too narrow for the list and a side panel together: the panel takes the content's place
@@ -6054,7 +6556,7 @@ export component AppWindow inherits Window {
         if (panel-open) {
             side-out.running = false;
             root.side-width = panel;
-            root.side-kind = root.effects-open ? 2 : root.queue-open ? 1 : root.lyrics-open ? 3 : 4;
+            root.side-kind = root.effects-open ? 2 : root.queue-open ? 1 : root.lyrics-open ? 3 : root.friends-open ? 5 : 4;
         } else if (filled || root.side-time == 0ms) {
             root.side-kind = 0;
         } else if (root.side-kind > 0) {
@@ -6063,10 +6565,21 @@ export component AppWindow inherits Window {
         root.side-target = panel-open && !root.panel-fills ? panel : 0px;
     }
     changed width => { root.update-layout(); Device.win-width = self.width; }
-    changed queue-open => { if (root.queue-open) { root.mail-open = false; } root.update-layout(); }
-    changed lyrics-open => { if (root.lyrics-open) { root.mail-open = false; } root.update-layout(); }
+    changed queue-open => { if (root.queue-open) { root.mail-open = false; root.friends-open = false; } root.update-layout(); }
+    changed lyrics-open => { if (root.lyrics-open) { root.mail-open = false; root.friends-open = false; } root.update-layout(); }
+    changed friends-open => {
+        if (root.friends-open) {
+            root.queue-open = false;
+            root.effects-open = false;
+            root.mail-open = false;
+            if (root.lyrics-open) { root.lyrics-open = false; root.lyrics-toggled(false); }
+        }
+        root.update-layout();
+    }
     changed mail-open => {
         if (root.mail-open) {
+            root.mail-shown();
+            root.friends-open = false;
             root.queue-open = false;
             root.effects-open = false;
             if (root.lyrics-open) { root.lyrics-open = false; root.lyrics-toggled(false); }
@@ -6077,7 +6590,7 @@ export component AppWindow inherits Window {
         root.update-layout();
     }
     changed queue-compact => { root.update-layout(); }
-    changed effects-open => { if (root.effects-open) { root.mail-open = false; } root.update-layout(); }
+    changed effects-open => { if (root.effects-open) { root.mail-open = false; root.friends-open = false; } root.update-layout(); }
     init => {
         root.update-layout();
         Ticker.active = self.playing;
@@ -6353,6 +6866,16 @@ export component AppWindow inherits Window {
                             clicked => { Hear.open(); }
                         }
                         if root.page == "home" && !root.connect-remote-active: IconButton {
+                            icon: @image-url("icons/users.svg");
+                            size: root.touch ? 40px : 36px;
+                            y: (parent.height - self.height) / 2;
+                            active: root.friends-open;
+                            accessible-role: button;
+                            accessible-label: "Amigos";
+                            clicked => { root.friends-open = !root.friends-open; }
+                            if Pals.requests.length > 0: Rectangle { x: parent.width / 2 + 5px; y: 6px; width: 8px; height: 8px; border-radius: 4px; background: Theme.accent; }
+                        }
+                        if root.page == "home" && !root.connect-remote-active: IconButton {
                             icon: @image-url("icons/bell.svg");
                             size: root.touch ? 40px : 36px;
                             y: (parent.height - self.height) / 2;
@@ -6484,6 +7007,7 @@ export component AppWindow inherits Window {
                             }
                             if root.page == "online-artist": Button { label: ""; icon: @image-url("icons/radio.svg"); has-icon: true; clicked => { root.online-action("mix"); } }
                             if root.page == "online-list" || root.page == "smart-list": Button { label: ""; icon: @image-url("icons/plus.svg"); has-icon: true; clicked => { root.online-action("save"); } }
+                            if root.page == "online-list" || root.page == "online-artist" || root.page == "smart-list": Button { label: ""; icon: @image-url("icons/users.svg"); has-icon: true; accessible-role: button; accessible-label: "Recomendar a un amigo"; clicked => { root.online-action("recommend"); } }
                             if root.page == "online-list": Button { label: ""; icon: @image-url("icons/download-simple.svg"); has-icon: true; clicked => { root.online-action("download-all"); } }
                             if root.page == "artists": Button { label: ""; icon: @image-url("icons/youtube-logo.svg"); has-icon: true; clicked => { root.online-action("artist-online"); } }
                             if root.page == "albums" && root.detail: Button { label: ""; icon: @image-url("icons/youtube-logo.svg"); has-icon: true; clicked => { root.online-action("album-online"); } }
@@ -6537,6 +7061,7 @@ export component AppWindow inherits Window {
                                 }
                                 if root.page == "online-artist": Button { label: root.bar-narrow ? "" : "Mix"; icon: @image-url("icons/radio.svg"); has-icon: true; clicked => { root.online-action("mix"); } }
                                 if root.page == "online-list" || root.page == "smart-list": Button { label: root.bar-narrow ? "" : root.page == "smart-list" ? "Guardar una copia" : "Guardar lista"; icon: @image-url("icons/plus.svg"); has-icon: true; clicked => { root.online-action("save"); } }
+                                if root.page == "online-list" || root.page == "online-artist" || root.page == "smart-list": Button { label: root.bar-narrow ? "" : "Recomendar"; icon: @image-url("icons/users.svg"); has-icon: true; clicked => { root.online-action("recommend"); } }
                                 if root.page == "online-list": Button { label: root.bar-narrow ? "" : "Descargar todo"; icon: @image-url("icons/download-simple.svg"); has-icon: true; clicked => { root.online-action("download-all"); } }
                                 if root.page == "artists": Button { label: root.bar-narrow ? "" : "En YouTube Music"; icon: @image-url("icons/youtube-logo.svg"); has-icon: true; clicked => { root.online-action("artist-online"); } }
                                 if root.page == "albums" && root.detail: Button { label: root.bar-narrow ? "" : "En YouTube Music"; icon: @image-url("icons/youtube-logo.svg"); has-icon: true; clicked => { root.online-action("album-online"); } }
@@ -6674,6 +7199,8 @@ export component AppWindow inherits Window {
                         notices: root.notices;
                         notices-updates: root.notices-updates;
                         notices-albums: root.notices-albums;
+                        notices-friends: root.notices-friends;
+                        notices-rooms: root.notices-rooms;
                         notices-sound: root.notices-sound;
                         notices-hide: root.notices-hide;
                         notices-quiet: root.notices-quiet;
@@ -6931,6 +7458,7 @@ export component AppWindow inherits Window {
                                                 detail: root.jam-people != "" ? root.jam-people : root.jam-status;
                                                 items: [
                                                     { id: "share", label: "Compartir invitación", icon: @image-url("icons/menu/export.svg"), shown: true },
+                                                    { id: "friend", label: "Invitar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: true },
                                                     { id: "copy", label: "Copiar invitación", icon: @image-url("icons/menu/link.svg"), shown: true },
                                                     { id: "qr", label: "Mostrar código QR", icon: @image-url("icons/menu/qr-code.svg"), shown: !jam-box.qr },
                                                     { id: "votes", label: "Decidir la cola por votos", icon: @image-url("icons/menu/arrow-up.svg"), shown: root.jam-leads && root.jam-mode != 1 },
@@ -6942,6 +7470,7 @@ export component AppWindow inherits Window {
                                                 pick(id) => {
                                                     if (id == "share") { root.jam-share(); }
                                                     if (id == "copy") { root.jam-invite(); }
+                                                    if (id == "friend") { root.jam-ask-friend(); }
                                                     if (id == "qr") { jam-box.qr = true; root.jam-show-qr(); }
                                                     if (id == "votes") { root.jam-decides(1); }
                                                     if (id == "all") { root.jam-decides(2); }
@@ -6958,6 +7487,7 @@ export component AppWindow inherits Window {
                                     Button { label: "Compartir"; primary: true; horizontal-stretch: 1; clicked => { root.jam-share(); } }
                                     Button { label: "Código QR"; horizontal-stretch: 1; clicked => { jam-box.qr = true; root.jam-show-qr(); } }
                                 }
+                                if root.jam-people == "" && !jam-box.qr && Pals.friends.length > 0: Button { label: "Invitar a un amigo"; icon: @image-url("icons/users.svg"); has-icon: true; clicked => { root.jam-ask-friend(); } }
                                 if jam-box.qr: HorizontalLayout {
                                     alignment: center;
                                     Rectangle {
@@ -7148,7 +7678,7 @@ export component AppWindow inherits Window {
                         IconButton { icon: @image-url("icons/gear-six.svg"); accessible-role: button; accessible-label: "Ajustes de notificaciones"; clicked => { root.settings-tab = 11; if (root.panel-fills) { root.go-tab("settings"); } else { root.navigate("settings"); } } }
                         IconButton { icon: @image-url("icons/x.svg"); clicked => { root.mail-open = false; } }
                     }
-                    if root.mail.length == 0: Text { text: "No hay avisos. Aquí verás las versiones nuevas de Koda y los discos nuevos de los artistas que sigues."; color: Theme.muted; wrap: word-wrap; }
+                    if root.mail.length == 0: Text { text: "No hay avisos. Aquí verás lo que te recomienden tus amigos, los discos nuevos de los artistas que sigues y las versiones nuevas de Koda."; color: Theme.muted; wrap: word-wrap; }
                     if root.mail.length > 0: ListView {
                         vertical-stretch: 1;
                         for note in root.mail: MailRow {
@@ -7157,6 +7687,25 @@ export component AppWindow inherits Window {
                         }
                     }
                     if root.mail.length == 0: Rectangle { vertical-stretch: 1; }
+                }
+            }
+
+            if root.side-kind == 5: Rectangle {
+                clip: true;
+                min-height: 0px;
+                min-width: root.panel-fills ? 0px : root.side-room;
+                max-width: root.panel-fills ? 100000px : root.side-room;
+                horizontal-stretch: root.panel-fills ? 1 : 0;
+                FriendsPanel {
+                    x: root.panel-fills ? 28px * (1 - root.side-arrived) : 0px;
+                    width: root.panel-fills ? parent.width : root.side-width;
+                    height: parent.height;
+                    opacity: root.side-arrived;
+                    my-name: root.jam-name;
+                    renamed(text) => { root.jam-rename(text); }
+                    scan => { root.jam-scan(); }
+                    paste(text) => { root.jam-join(text); }
+                    close => { root.friends-open = false; }
                 }
             }
 
@@ -7660,14 +8209,14 @@ export component AppWindow inherits Window {
             HorizontalLayout {
                 padding-left: Space.xs;
                 padding-right: Space.xs;
-                TabItem { icon: @image-url("icons/house.svg"); label: "Inicio"; selected: !root.more-open && (!root.panel-fills || root.side-kind == 4) && (root.page == "home" || root.page == "youtube" || root.page == "mood"); clicked => { root.go-tab("home"); } }
+                TabItem { icon: @image-url("icons/house.svg"); label: "Inicio"; selected: !root.more-open && (!root.panel-fills || (root.side-kind == 4 || root.side-kind == 5)) && (root.page == "home" || root.page == "youtube" || root.page == "mood"); clicked => { root.go-tab("home"); } }
                 TabItem { icon: @image-url("icons/music-notes.svg"); label: "Biblioteca"; selected: !root.more-open && !root.panel-fills && (root.in-library || root.library-detail); clicked => { root.go-tab(root.library-page); } }
                 TabItem { icon: @image-url("icons/playlist.svg"); label: "Listas"; selected: !root.more-open && !root.panel-fills && (root.page == "playlists" || root.page == "playlist" || root.page == "smart-list"); clicked => { root.go-tab("playlists"); } }
                 // (No YouTube tab: Inicio searches YouTube Music.)
                 TabItem {
                     icon: @image-url("icons/dots-three.svg");
                     label: "Más";
-                    selected: root.more-open || (root.panel-fills && root.side-kind != 4) || root.page == "stats" || root.page == "settings";
+                    selected: root.more-open || (root.panel-fills && root.side-kind != 4 && root.side-kind != 5) || root.page == "stats" || root.page == "settings";
                     clicked => { root.more-open = !root.more-open; }
                 }
             }
@@ -7822,6 +8371,7 @@ export component AppWindow inherits Window {
             { id: "play", label: root.nav-kind == "songs" ? "Reproducir todo" : "Reproducir", icon: @image-url("icons/menu/play.svg"), shown: root.nav-kind == "songs" || root.nav-kind == "list" },
             { id: "shuffle", label: "Aleatorio", icon: @image-url("icons/menu/shuffle.svg"), shown: root.nav-kind == "songs" || root.nav-kind == "list" },
             { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: root.nav-is-list },
+            { id: "recommend", label: "Recomendar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: root.nav-is-list },
             { id: "random", label: root.nav-kind == "albums" ? "Reproducir un álbum al azar" : root.nav-kind == "artists" ? "Reproducir un artista al azar" : "Reproducir un género al azar", icon: @image-url("icons/menu/shuffle.svg"), shown: root.nav-kind == "albums" || root.nav-kind == "artists" || root.nav-kind == "genres" },
             { id: "add-folder", label: "Añadir carpeta de música", icon: @image-url("icons/menu/plus.svg"), shown: root.nav-kind == "folders" },
             { id: "rescan", label: "Volver a escanear tu música", icon: @image-url("icons/menu/arrows-clockwise.svg"), shown: root.nav-kind == "folders" },
@@ -7983,6 +8533,15 @@ export component AppWindow inherits Window {
         for r in Live.reactions: Rising { r: r; x: r.side * (parent.width - self.width); travel: rising.height - self.height; }
     }
 
+    // What they write, over the player and to one side.
+    if Live.talks.length > 0: VerticalLayout {
+        x: root.width - self.width - Space.md;
+        y: root.height - self.height - root.inset-bottom - (root.touch || root.tiny ? 176px : 116px);
+        width: 260px;
+        height: self.preferred-height;
+        for t in Live.talks: TalkBubble { talk: t; }
+    }
+
     // A library song on its way to the queue: a card that follows the pointer.
     property <bool> queue-shown: root.queue-open && !root.effects-open;
     changed queue-shown => { Dnd.queue-shown = self.queue-shown; }
@@ -8103,6 +8662,43 @@ export component AppWindow inherits Window {
             y: (parent.height - self.height) / 2;
         }
     }
+    giving := Rectangle {
+        opacity: Pals.giving ? 1 : 0;
+        visible: self.opacity > 0.01;
+        animate opacity { duration: Pals.giving ? 200ms : 140ms; easing: Motion.ease-out; }
+        background: #000000a0;
+        TouchArea { clicked => { Pals.cancel(); } }
+        if giving.visible: GiveCard {
+            width: min(420px, parent.width - 32px);
+            x: (parent.width - self.width) / 2;
+            // A phone's keyboard takes the lower half.
+            y: root.touch ? root.inset-top + 24px : (parent.height - self.height) / 2;
+            add => { Pals.cancel(); root.friends-open = true; }
+        }
+    }
+    answering := Rectangle {
+        property <bool> on: Pals.replying || Live.writing;
+        property <bool> to-room;
+        changed on => { if (self.on) { self.to-room = Live.writing; } }
+        opacity: self.on ? 1 : 0;
+        visible: self.opacity > 0.01;
+        animate opacity { duration: self.on ? 200ms : 140ms; easing: Motion.ease-out; }
+        background: #000000a0;
+        TouchArea { clicked => { Pals.replying = false; Live.writing = false; } }
+        if answering.visible: WriteCard {
+            width: min(400px, parent.width - 32px);
+            x: (parent.width - self.width) / 2;
+            y: root.touch ? root.inset-top + 24px : (parent.height - self.height) / 2;
+            title: answering.to-room ? "Escribir a la sala" : Pals.reply-title;
+            text: answering.to-room ? "Lo verán todos durante unos segundos." : Pals.reply-text;
+            hint: answering.to-room ? "Tu mensaje" : "O escríbele algo";
+            reactions: !answering.to-room;
+            init => { if (Live.writing) { self.write(); } }
+            react(kind) => { Pals.reply(kind, ""); }
+            send(text) => { if (answering.to-room) { Live.writing = false; Live.talk(text); } else { Pals.reply(-1, text); } }
+            cancel => { Pals.replying = false; Live.writing = false; }
+        }
+    }
     // What just happened ("Añadida a Mis favoritos"): over the page, so nothing moves to make room.
     toast := Rectangle {
         property <string> shown;
@@ -8110,7 +8706,8 @@ export component AppWindow inherits Window {
         property <string> text: Sound.flash ? (Sound.level <= 0 ? "Silencio" : "Volumen " + round(Sound.level) + " %") : root.big-picture ? "" : root.notice;
         changed text => { if (self.text != "") { self.shown = self.text; } }
         width: min(root.width - 32px, toast-text.preferred-width + 40px);
-        height: 42px;
+        // A long one takes another line on a phone instead of losing its end.
+        height: max(42px, toast-text.preferred-height + 20px);
         x: (parent.width - self.width) / 2;
         y: parent.height - root.inset-bottom - (root.tiny ? 58px + 72px : 92px) - 14px - self.height + (self.on ? 0px : 10px);
         opacity: self.on ? 1 : 0;
@@ -8124,7 +8721,7 @@ export component AppWindow inherits Window {
             running: Sound.flash;
             triggered => { if (toast.seen == Sound.changes) { Sound.flash = false; } toast.seen = Sound.changes; }
         }
-        border-radius: self.height / 2;
+        border-radius: 21px;
         background: Theme.text;
         drop-shadow-blur: 24px;
         drop-shadow-offset-y: 8px;
@@ -8137,6 +8734,7 @@ export component AppWindow inherits Window {
             font-weight: 600;
             horizontal-alignment: center;
             vertical-alignment: center;
+            wrap: word-wrap;
             overflow: elide;
         }
     }
@@ -8197,6 +8795,7 @@ export component AppWindow inherits Window {
     function go-tab(page: string) {
         root.more-open = false;
         root.mail-open = false;
+        root.friends-open = false;
         root.effects-open = false;
         root.queue-open = false;
         if (root.lyrics-open) { root.lyrics-open = false; root.lyrics-toggled(false); }

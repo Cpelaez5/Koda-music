@@ -57,16 +57,16 @@ impl Invite {
     }
 }
 
-fn mac(key: &[u8], what: &str) -> [u8; 32] {
+pub(crate) fn mac(key: &[u8], what: &str) -> [u8; 32] {
     hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), what.as_bytes()).as_ref().try_into().expect("32 bytes")
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// `about` ties the text to its room, its kind and who wrote it: the relay cannot pass one off as another.
-fn seal(cipher: &LessSafeKey, about: &str, text: &[u8]) -> Result<String, String> {
+pub(crate) fn seal(cipher: &LessSafeKey, about: &str, text: &[u8]) -> Result<String, String> {
     let mut nonce = [0; 12];
     SystemRandom::new().fill(&mut nonce).map_err(|_| "El sistema no dio números al azar")?;
     let mut sealed = text.to_vec();
@@ -76,11 +76,37 @@ fn seal(cipher: &LessSafeKey, about: &str, text: &[u8]) -> Result<String, String
     Ok(B64.encode([&nonce[..], &sealed].concat()))
 }
 
-fn open(cipher: &LessSafeKey, about: &str, sealed: &str) -> Option<Vec<u8>> {
+pub(crate) fn open(cipher: &LessSafeKey, about: &str, sealed: &str) -> Option<Vec<u8>> {
     let mut bytes = B64.decode(sealed).ok()?;
     let nonce: [u8; 12] = bytes.get(..12)?.try_into().ok()?;
     let text = cipher.open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(about.as_bytes()), &mut bytes[12..]).ok()?;
     Some(text.to_vec())
+}
+
+/// Connects to the relay. Reading gives up after `turn`. `Err(Some)`: it answered with that status.
+pub(crate) fn dial(url: &str, headers: &[(&str, &str)], turn: Duration) -> Result<Socket, Option<u16>> {
+    let uri: tungstenite::http::Uri = url.parse().map_err(|_| None)?;
+    let host = uri.host().ok_or(None)?.to_string();
+    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("ws") { 80 } else { 443 });
+    let stream = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|_| None)?
+        .find_map(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(6)).ok())
+        .ok_or(None)?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let request = headers.iter().fold(ClientRequestBuilder::new(uri), |r, (name, value)| r.with_header(*name, *value));
+    let config = WebSocketConfig::default().max_message_size(Some(1 << 20)).max_frame_size(Some(1 << 20));
+    let (socket, _) = tungstenite::client_tls_with_config(request, stream, Some(config), None).map_err(|e| match e {
+        HandshakeError::Failure(WsError::Http(answer)) => Some(answer.status().as_u16()),
+        _ => None,
+    })?;
+    let (MaybeTlsStream::Plain(tcp) | MaybeTlsStream::Rustls(rustls::StreamOwned { sock: tcp, .. })) = socket.get_ref() else {
+        return Err(None);
+    };
+    tcp.set_read_timeout(Some(turn)).map_err(|_| None)?;
+    Ok(socket)
 }
 
 /// Seconds on a clock that nobody sets or corrects, unlike the system's.
@@ -203,7 +229,7 @@ enum Heard {
     Unknown,
 }
 
-type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+pub(crate) type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
 struct Line {
     url: String,
@@ -262,32 +288,11 @@ impl Line {
 
     /// `Err(Some)`: there is no point in trying again.
     fn connect(&self) -> Result<Socket, Option<Why>> {
-        let uri: tungstenite::http::Uri = self.url.parse().map_err(|_| None)?;
-        let host = uri.host().ok_or(None)?.to_string();
-        let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("ws") { 80 } else { 443 });
-        let stream = (host.as_str(), port)
-            .to_socket_addrs()
-            .map_err(|_| None)?
-            .find_map(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(6)).ok())
-            .ok_or(None)?;
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-        let request = ClientRequestBuilder::new(uri).with_header("X-Koda-Me", self.secret.as_str());
-        let config = WebSocketConfig::default().max_message_size(Some(1 << 20)).max_frame_size(Some(1 << 20));
-        let (socket, _) = tungstenite::client_tls_with_config(request, stream, Some(config), None).map_err(|e| match e {
-            HandshakeError::Failure(WsError::Http(answer)) => match answer.status().as_u16() {
-                403 => Some(Why::PutOut),
-                409 => Some(Why::Full),
-                _ => None,
-            },
+        dial(&self.url, &[("X-Koda-Me", &self.secret)], Self::TURN).map_err(|refused| match refused {
+            Some(403) => Some(Why::PutOut),
+            Some(409) => Some(Why::Full),
             _ => None,
-        })?;
-        let (MaybeTlsStream::Plain(tcp) | MaybeTlsStream::Rustls(rustls::StreamOwned { sock: tcp, .. })) = socket.get_ref() else {
-            return Err(None);
-        };
-        tcp.set_read_timeout(Some(Self::TURN)).map_err(|_| None)?;
-        Ok(socket)
+        })
     }
 
     /// Until the connection falls (`None`) or the room is over.

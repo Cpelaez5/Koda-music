@@ -62,6 +62,7 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="koda" android:host="jam" />
+                <data android:scheme="koda" android:host="amigo" />
             </intent-filter>
             <!-- The same invitation as a web link: opens here without passing through the browser. -->
             <intent-filter android:autoVerify="true">
@@ -69,6 +70,7 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="koda-player.pages.dev" android:path="/jam" />
+                <data android:scheme="https" android:host="koda-player.pages.dev" android:path="/amigo" />
             </intent-filter>
         </activity>
 

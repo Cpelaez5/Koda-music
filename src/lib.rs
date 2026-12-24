@@ -9,9 +9,11 @@ mod connect;
 mod dsp;
 mod engine;
 mod follow;
+mod friends;
 mod host;
 mod jam;
 mod people;
+mod post;
 mod index;
 mod intent;
 #[cfg(feature = "desktop")]
@@ -201,6 +203,8 @@ struct Settings {
     notices: bool,
     notices_updates: bool,
     notices_albums: bool,
+    notices_friends: bool,
+    notices_rooms: bool,
     notices_sound: bool,
     notices_hide: bool,
     notices_quiet: bool,
@@ -321,6 +325,8 @@ impl Default for Settings {
             notices: true,
             notices_updates: true,
             notices_albums: true,
+            notices_friends: true,
+            notices_rooms: true,
             notices_sound: true,
             notices_hide: false,
             notices_quiet: false,
@@ -1204,6 +1210,7 @@ struct App {
     jam_serial: u64,
     jam_pending: Option<relay::Invite>,
     mail: mail::Mailbox,
+    pals: friends_ui::Pals,
     /// Artists still to ask about in this round: name and channel.
     mail_asking: Vec<(String, String)>,
     /// The user's picture, and the small copy the others get.
@@ -1211,6 +1218,8 @@ struct App {
     face: String,
     risen: Vec<jam_ui::Risen>,
     reactions: Rc<VecModel<Reaction>>,
+    talks: Rc<VecModel<Talk>>,
+    talk_ends: Vec<Instant>,
     reaction_id: i32,
     reaction_timer: Timer,
     started: Instant,
@@ -1353,6 +1362,7 @@ macro_rules! trace {
 
 mod jam_ui;
 mod mail_ui;
+mod friends_ui;
 
 /// The id the remote control uses for a PC-local cover: a hash of its art key, so the song's path
 /// never leaves the PC.
@@ -1661,6 +1671,7 @@ impl App {
         self.art.insert(key.clone(), image.clone());
         let Some(image) = image else { return };
         self.recap_art(&key, &image);
+        self.gift_art(&key, &image);
         self.recognizer_art(&key, Some(&image));
         if self.connect_remote_active
             && self
@@ -3206,6 +3217,15 @@ impl App {
             return;
         }
         self.in_front = false;
+        // Whatever was just sent has time to leave.
+        #[cfg(target_os = "android")]
+        Timer::single_shot(Duration::from_secs(60), || {
+            with_app(|app| {
+                if !app.in_front && !app.playing {
+                    app.pals_rest();
+                }
+            })
+        });
         let keep_local = self
             .index
             .and_then(|i| self.queue.get(i))
@@ -3245,6 +3265,7 @@ impl App {
         self.host_used();
         // What could not be looked for while nobody saw Koda.
         Timer::single_shot(Duration::from_secs(5), || with_app(App::mail_tick));
+        self.pals_connect();
         self.update_spectrum();
         if self.big_picture && self.large_art_for.is_none() {
             self.load_large_art();
@@ -3268,6 +3289,7 @@ impl App {
         ui.set_queue_open(false);
         ui.set_effects_open(false);
         ui.set_mail_open(false);
+        ui.set_friends_open(false);
         ui.set_more_open(false);
         if self.big_picture {
             self.set_big_picture(false);
@@ -3289,6 +3311,15 @@ impl App {
         }
         // A panel opened from Big Picture shows over it: Back closes the panel first.
         if let Some(ui) = self.ui() {
+            if ui.global::<Pals>().get_giving() {
+                ui.global::<Pals>().set_giving(false);
+                return true;
+            }
+            if ui.global::<Pals>().get_replying() || ui.global::<Live>().get_writing() {
+                ui.global::<Pals>().set_replying(false);
+                ui.global::<Live>().set_writing(false);
+                return true;
+            }
             if ui.get_tools_open() {
                 ui.set_tools_open(false);
                 return true;
@@ -3322,6 +3353,10 @@ impl App {
             }
             if ui.get_mail_open() {
                 ui.set_mail_open(false);
+                return true;
+            }
+            if ui.get_friends_open() {
+                ui.set_friends_open(false);
                 return true;
             }
             if ui.get_queue_open() {
@@ -4714,6 +4749,10 @@ impl App {
                 }
                 self.append_at(tracks, drop_place(drop));
             }
+            "recommend" => {
+                let tracks = self.tracks_of(&View::Playlist(id));
+                self.give_tracks(name, &tracks);
+            }
             "play" | "shuffle" | "play-next" | "enqueue" => {
                 let tracks = self.tracks_of(&View::Playlist(id));
                 if tracks.is_empty() {
@@ -4932,6 +4971,7 @@ impl App {
     fn track_action(&mut self, track: Track, action: &str) {
         match action {
             "mix" => self.song_mix(&track),
+            "recommend" => self.give_track(&track),
             "trash" | "delete" => {
                 if let Source::File(path) = &track.source {
                     self.remove_file(path.clone(), action == "trash");
@@ -5519,6 +5559,7 @@ impl App {
                 "play-next" => self.insert_next(tracks),
                 "enqueue" => self.append(tracks),
                 "save" => self.save_smart(kind),
+                "recommend" => self.give_tracks(kind.name().to_string(), &tracks),
                 other if other.starts_with(DROP_AT) => self.append_at(tracks, drop_place(other)),
                 _ => {}
             };
@@ -5568,6 +5609,7 @@ impl App {
                 #[cfg(all(not(feature = "desktop"), not(target_os = "android")))]
                 let _ = link;
             }
+            ("recommend", _) => self.give_target(target, card),
             (_, Target::Artist(_)) => {}
             _ => self.with_list(target, action.to_string()),
         }
@@ -7458,6 +7500,12 @@ impl App {
             ("save", View::Smart(kind)) => self.save_smart(kind),
             ("download-all", View::OnlineList(target)) => self.download_online_list(&target),
             ("follow", _) => self.toggle_follow(),
+            ("recommend", View::Smart(kind)) => {
+                let tracks = self.tracks_of(&View::Smart(kind));
+                self.give_tracks(kind.name().to_string(), &tracks);
+            }
+            ("recommend", View::OnlineArtist(id)) => self.give_target(Target::Artist(id), None),
+            ("recommend", View::OnlineList(target)) => self.give_target(target, None),
             ("artist-online", local @ View::Artist(_)) | ("album-online", local @ View::Album(_)) => {
                 self.find_online_twin(local, true);
             }
@@ -7579,6 +7627,14 @@ impl App {
             "shuffle" => self.play_list(tracks, 0, true),
             "play-next" => self.insert_next(tracks),
             "enqueue" => self.append(tracks),
+            "recommend" => {
+                let name = match (&view, tracks.first()) {
+                    (View::Album(_), Some(first)) => first.album.clone(),
+                    (View::Artist(_), Some(first)) => first.artist.clone(),
+                    _ => "Música".into(),
+                };
+                self.give_tracks(name, &tracks);
+            }
             other if other.starts_with(DROP_AT) => self.append_at(tracks, drop_place(other)),
             _ => {}
         }
@@ -8711,6 +8767,7 @@ impl App {
                     None => connect::RpcResponse::Error("Sin carátula".into()),
                 }
             }
+            connect::RpcRequest::Friends { ticket, book } => self.pals_asked(ticket, *book),
             connect::RpcRequest::GetQueueCover(key) => {
                 let found = self.order.iter().take(200).filter_map(|&i| self.queue.get(i)).find_map(|t| match &t.art {
                     ArtSource::Song(path) if remote_cover_key(&t.art_key) == key => Some((t.art_key.clone(), path.clone())),
@@ -9102,6 +9159,7 @@ impl App {
                             let host = target.host_name.clone();
                             app.connect_store.target = Some(target);
                             app.connect_store.save();
+                            app.push_pals();
                             if let Some(ui) = app.ui() {
                                 ui.set_connect_pin_input(SharedString::new());
                             }
@@ -9123,6 +9181,7 @@ impl App {
         self.connect_store.target = None;
         self.connect_store.save();
         self.push_connect();
+        self.push_pals();
         self.notify("Equipo desvinculado".into());
     }
 
@@ -10597,11 +10656,14 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             jam_serial: 0,
             jam_pending: None,
             mail: mail::Mailbox::load(),
+            pals: Default::default(),
             mail_asking: Vec::new(),
             photo: None,
             face: String::new(),
             risen: Vec::new(),
             reactions: Rc::new(VecModel::default()),
+            talks: Rc::new(VecModel::default()),
+            talk_ends: Vec::new(),
             reaction_id: 0,
             reaction_timer: Timer::default(),
             started: Instant::now(),
@@ -10736,11 +10798,13 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.on_jam_start(|| with_app(App::jam_start));
     let live = ui.global::<Live>();
     live.on_react(|kind| with_app(|app| app.jam_react(kind)));
+    live.on_talk(|text| with_app(|app| app.jam_talk(&text)));
     live.on_choose_photo(|| with_app(App::choose_photo));
     live.on_remove_photo(|| with_app(App::remove_photo));
     live.on_shown_changed(|on| with_app(|app| app.show_reactions(on)));
     with_app(|app| {
         live.set_reactions(app.reactions.clone().into());
+        live.set_talks(app.talks.clone().into());
         live.set_shown(!app.settings.hide_reactions);
         app.load_photo();
     });
@@ -10771,7 +10835,18 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     });
     ui.on_mail_action(|id, action| with_app(|app| app.mail_action(&id, &action)));
     ui.on_mail_seen(|| with_app(App::mail_seen));
+    ui.on_mail_shown(|| with_app(App::push_mail));
     ui.on_mail_clear(|| with_app(App::mail_clear));
+    let pals = ui.global::<Pals>();
+    pals.on_act(|id, action| with_app(|app| app.pals_action(&id, &action)));
+    pals.on_pick(|id| with_app(|app| app.give_pick(&id)));
+    pals.on_send(|note| with_app(|app| app.give_send(&note)));
+    pals.on_cancel(|| with_app(App::give_close));
+    pals.on_reply(|kind, text| with_app(|app| app.reply_send(kind, &text)));
+    pals.on_copy(|password| with_app(|app| app.pals_copy(&password)));
+    pals.on_restore(|text, password| with_app(|app| app.pals_restore(&text, &password)));
+    ui.on_jam_ask_friend(|| with_app(App::give_room));
+    Timer::single_shot(Duration::from_millis(1500), || with_app(App::pals_load));
     ui.on_jam_rename(|name| with_app(|app| app.jam_rename(&name)));
     ui.on_jam_decides(|mode| with_app(|app| app.jam_rules(mode)));
     ui.on_export_playlist(|| with_app(App::export_current_playlist_m3u8));

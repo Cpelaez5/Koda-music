@@ -455,8 +455,8 @@ fn call_with_text(method: &'static jni::strings::JNIStr, text: &str) -> Result<(
 }
 
 /// A notice of the system, unless Koda is on screen.
-pub fn post_notice(id: &str, kind: &str, title: &str, text: &str) {
-    let _ = call_with_text(jni_str!("postNotice"), &serde_json::json!({"id": id, "kind": kind, "title": title, "text": text}).to_string());
+pub fn post_notice(id: &str, place: &str, kind: &str, title: &str, text: &str) {
+    let _ = call_with_text(jni_str!("postNotice"), &serde_json::json!({"id": id, "place": place, "kind": kind, "title": title, "text": text}).to_string());
 }
 
 /// How the notices are, and whether to look for new versions once a day with Koda closed.

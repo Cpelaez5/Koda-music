@@ -6,10 +6,11 @@ everything with a key that is only in the invitation link (the part after `#`, w
 apps never send). It does see how many people are in a room, their network address while connected,
 and the size and time of the messages.
 
-Runs on Cloudflare's free plan (one Durable Object per room). Koda lets you use your own instead.
+Runs on Cloudflare's free plan (one Durable Object per room or mailbox). Koda lets you use your own instead.
 
     npx wrangler dev            # on this computer, port 8787
     node test/room.mjs          # the tests, against it
+    node test/box.mjs
     npx wrangler deploy
 
 ## Protocol
@@ -38,3 +39,34 @@ is always encrypted.
 Closing codes: 4000 again, 4001 room ended, 4003 put out, 4008 too many messages. The leader is
 whoever opened the room; while they are away, who has been there longest. 32 people at most. An empty
 room is erased after six hours.
+
+## Mailboxes
+
+What friends send each other waits here, sealed with a key that only the two of them have. The relay
+sees the address of the mailbox, which writing key was used, the size and the time; not who anyone
+is, nor what they say.
+
+A mailbox's address is the fingerprint of a secret of its owner, so nobody else can open it. Each
+friend writes with a key of their own that the owner allowed; the relay only keeps its fingerprint.
+Taking someone away is taking away their key, for good.
+
+`GET /box/<32 hex>` as a WebSocket, with `X-Koda-Box: <64 hex>` (the secret) and
+`X-Koda-Device: <16 hex>` (which of the owner's devices).
+
+| From the app | |
+|---|---|
+| `{t:"allow", k:[[fingerprint, 0 \| until]]}` | These keys may write; with a date, once and until then (an invitation) |
+| `{t:"deny", k}` | This one no longer; what it wrote is erased |
+| `{t:"note", d}` | For the owner's other devices |
+| `{t:"got", n}` | This device has everything up to `n` |
+
+| From the relay | |
+|---|---|
+| `{t:"hi", now}`, `{t:"allowed"}` | |
+| `{t:"mail", n, k, at, d}` | Message `n`, written with the key `k` (`"me"`: a note) |
+
+`POST /box/<32 hex>` with `X-Koda-Key` and the sealed message (base64, 64 KB at most) leaves one:
+204 kept, 403 that key may not write, 429 too many (100 a day and 60 waiting for each friend).
+
+A message is erased when all the devices have it, or after 30 days. A mailbox nobody opens in 180
+days is forgotten; the app builds it again when it comes back.

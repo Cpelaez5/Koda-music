@@ -756,10 +756,10 @@ pub fn share(_window: &slint::Window, _title: &str, _text: &str, _link: &str) ->
     Err("no share menu here".into())
 }
 
-/// A notice of the system. `answered` gets the notice's id and what was pressed: "open" or "later".
+/// A notice of the system, instead of the one that was in the same `place`. `answered` gets the notice's id and what was pressed: "open" or "later".
 /// It works while Koda runs, in the tray too; afterwards Windows only opens Koda.
 #[cfg(windows)]
-pub fn toast(id: &str, title: &str, text: &str, update: bool, sound: bool, answered: impl Fn(String, String) + Send + 'static) {
+pub fn toast(id: &str, place: &str, title: &str, text: &str, buttons: &[(&str, &str)], sound: bool, answered: impl Fn(String, String) + Send + 'static) {
     use windows::core::{IInspectable, Interface, Ref, HSTRING};
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
@@ -768,12 +768,15 @@ pub fn toast(id: &str, title: &str, text: &str, update: bool, sound: bool, answe
         // Dropped, it would no longer say that it was pressed.
         static SHOWN: std::cell::RefCell<Vec<ToastNotification>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let xml = toast_xml(title, text, update, sound);
+    let xml = toast_xml(title, text, buttons, sound);
     let id = id.to_string();
     let show = || -> windows::core::Result<()> {
         let document = XmlDocument::new()?;
         document.LoadXml(&HSTRING::from(xml))?;
         let toast = ToastNotification::CreateToastNotification(&document)?;
+        // At most 64 characters, and nothing in it says what the notice is about.
+        toast.SetTag(&HSTRING::from(tag(place)))?;
+        toast.SetGroup(&HSTRING::from(TOASTS))?;
         toast.Activated(&TypedEventHandler::new(move |_, args: Ref<IInspectable>| {
             let pressed = args.ok()?.cast::<ToastActivatedEventArgs>()?.Arguments()?.to_string();
             answered(id.clone(), pressed);
@@ -793,11 +796,26 @@ pub fn toast(id: &str, title: &str, text: &str, update: bool, sound: bool, answe
     }
 }
 
+#[cfg(windows)]
+const TOASTS: &str = "koda";
+
+#[cfg(windows)]
+fn tag(place: &str) -> String {
+    ring::digest::digest(&ring::digest::SHA256, place.as_bytes()).as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// They were read in Koda: the system does not need to keep them.
+#[cfg(windows)]
+pub fn forget_toasts() {
+    use windows::core::HSTRING;
+    let _ = windows::UI::Notifications::ToastNotificationManager::History().and_then(|h| h.RemoveGroupWithId(&HSTRING::from(TOASTS), &HSTRING::from(APP_ID)));
+}
+
 /// Titles come from outside (a record's name): as text, never as part of the document.
 #[cfg(windows)]
-fn toast_xml(title: &str, text: &str, update: bool, sound: bool) -> String {
+fn toast_xml(title: &str, text: &str, buttons: &[(&str, &str)], sound: bool) -> String {
     let plain = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
-    let buttons = if update { "<action content=\"Ver novedades\" arguments=\"open\"/><action content=\"Más tarde\" arguments=\"later\"/>" } else { "<action content=\"Ver\" arguments=\"open\"/>" };
+    let buttons: String = buttons.iter().map(|(label, action)| format!("<action content=\"{label}\" arguments=\"{action}\"/>")).collect();
     let audio = if sound { "" } else { "<audio silent=\"true\"/>" };
     format!(
         "<toast launch=\"open\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual><actions>{buttons}</actions>{audio}</toast>",

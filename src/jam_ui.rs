@@ -9,6 +9,25 @@ use relay::{Invite, Relay, Why};
 use room::{Ask, Room};
 
 const SERVER: &str = "wss://koda-relay.koda-music.workers.dev";
+
+/// Koda's server. Debug builds and `--features local-relay` only: `relay.txt` next to the settings may name one on this same
+/// device (`ws://127.0.0.1:8787`, which `adb reverse` takes to the PC), to try a phone with no
+/// network. No other address is accepted.
+pub(crate) fn server() -> &'static str {
+    #[cfg(any(debug_assertions, feature = "local-relay"))]
+    {
+        static LOCAL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let local = LOCAL.get_or_init(|| {
+            let text = std::fs::read_to_string(paths::config().join("relay.txt")).ok()?;
+            let port: u16 = text.trim().strip_prefix("ws://127.0.0.1:")?.parse().ok()?;
+            Some(format!("ws://127.0.0.1:{port}"))
+        });
+        if let Some(local) = local {
+            return local;
+        }
+    }
+    SERVER
+}
 /// An invitation is a link to Koda's page, which opens the app or says how to get it. The key goes
 /// after the `#`: browsers do not send that part to anyone.
 const LINK: &str = "https://koda-player.pages.dev/jam#";
@@ -56,6 +75,7 @@ pub(crate) struct Jam {
     /// The others' pictures, and how much each may still react.
     faces: HashMap<String, Image>,
     paces: HashMap<String, Pace>,
+    talks: HashMap<String, Pace>,
 }
 
 /// A reaction on screen, and when it came.
@@ -69,6 +89,8 @@ pub(crate) struct Risen {
 const MAX_RISEN: usize = 12;
 const RISE: Duration = Duration::from_millis(2300);
 const TOGETHER: Duration = Duration::from_millis(700);
+/// Messages on screen at once.
+const MAX_TALKS: usize = 3;
 
 impl Jam {
     fn leads(&self) -> bool {
@@ -92,7 +114,11 @@ pub(crate) fn invitation(text: &str) -> Option<Invite> {
 
 /// Who invites, as the link says it: only a name to show, nothing proves it.
 fn inviter(text: &str) -> String {
-    let link = text.find(MARK).and_then(|at| text[at..].split_whitespace().next()).unwrap_or_default();
+    name_in(text, MARK)
+}
+
+pub(crate) fn name_in(text: &str, mark: &str) -> String {
+    let link = text.find(mark).and_then(|at| text[at..].split_whitespace().next()).unwrap_or_default();
     let name = link.split('&').find_map(|part| part.strip_prefix("n=")).filter(|n| n.len() <= 200);
     let name = name.and_then(|n| B64_URL.decode(n).ok()).and_then(|bytes| String::from_utf8(bytes).ok());
     connect::sanitize_str(&name.unwrap_or_default(), 32)
@@ -108,7 +134,7 @@ pub(crate) fn wait_with(link: String) {
 }
 
 /// This Koda's secret: the same person when it enters a room again.
-fn device() -> Option<[u8; 32]> {
+pub(crate) fn device() -> Option<[u8; 32]> {
     let file = paths::config().join("jam.key");
     if let Some(key) = vault::read_file(&file).and_then(|k| k.try_into().ok()) {
         return Some(key);
@@ -120,7 +146,7 @@ fn device() -> Option<[u8; 32]> {
 }
 
 /// One pixel per square, with the white margin readers need.
-fn qr(text: &str) -> Option<Image> {
+pub(crate) fn qr(text: &str) -> Option<Image> {
     let code = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).ok()?;
     let side = code.size() + 8;
     let mut buffer = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(side as u32, side as u32);
@@ -168,6 +194,7 @@ impl App {
     pub(crate) fn jam_join(&mut self, text: &str) {
         match invitation(text) {
             Some(invite) => self.jam_enter(invite, None),
+            None if self.pals_invited(text) => {}
             None => self.notify("Eso no es una invitación de Koda. Copia el enlace entero".into()),
         }
     }
@@ -183,7 +210,7 @@ impl App {
         let Some(key) = device() else { return self.notify("No se pudo entrar en la sala".into()) };
         self.jam_serial += 1;
         let serial = self.jam_serial;
-        let relay = Relay::enter(SERVER, &invite, &key, move |event| {
+        let relay = Relay::enter(server(), &invite, &key, move |event| {
             let _ = slint::invoke_from_event_loop(move || with_app(|app| app.jam_event(serial, event)));
         });
         let own = Own { queue: self.queue.clone(), order: self.order.clone(), index: self.index, position: self.position };
@@ -212,6 +239,7 @@ impl App {
             jumps: 2,
             faces: HashMap::new(),
             paces: HashMap::new(),
+            talks: HashMap::new(),
         });
         self.stretch = None;
         self.push_stretch();
@@ -350,7 +378,7 @@ impl App {
         self.push_jam();
     }
 
-    fn jam_name(&self) -> String {
+    pub(crate) fn jam_name(&self) -> String {
         let own = self.settings.jam_name.trim();
         if !own.is_empty() {
             return own.to_string();
@@ -367,6 +395,8 @@ impl App {
         self.persist_soon();
         let name = self.jam_name();
         self.jam_ask(Ask::Name(name));
+        self.push_pals();
+        self.pals_profile_soon();
     }
 
     fn jam_keep(&self) {
@@ -757,10 +787,19 @@ impl App {
         Some(if name.is_empty() { format!("{LINK}{code}") } else { format!("{LINK}{code}&n={}", B64_URL.encode(name)) })
     }
 
+    pub(crate) fn jam_code(&self) -> Option<String> {
+        self.jam.as_ref().map(|j| j.invite.code())
+    }
+
     pub(crate) fn jam_invite(&mut self) {
-        let Some(text) = self.jam_link() else { return };
+        if let Some(link) = self.jam_link() {
+            self.copy_link(&link);
+        }
+    }
+
+    pub(crate) fn copy_link(&mut self, text: &str) {
         #[cfg(target_os = "android")]
-        let copied = android::copy_to_clipboard(&text).is_ok();
+        let copied = android::copy_to_clipboard(text).is_ok();
         #[cfg(feature = "desktop")]
         let copied = arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok();
         #[cfg(all(not(feature = "desktop"), not(target_os = "android")))]
@@ -770,6 +809,9 @@ impl App {
 
     /// An invitation came from outside: it waits for a yes, since going in tells the others a name.
     pub(crate) fn jam_invited(&mut self, text: &str) -> bool {
+        if self.pals_invited(text) {
+            return true;
+        }
         let Some(invite) = invitation(text) else { return false };
         if self.jam.as_ref().is_some_and(|j| j.invite == invite) {
             self.notify("Ya estás en esta sala".into());
@@ -814,14 +856,18 @@ impl App {
     /// The system's share menu, on the phone and on the computer; the clipboard if there is none.
     pub(crate) fn jam_share(&mut self) {
         let Some(link) = self.jam_link() else { return };
-        let text = format!("Escucha música conmigo en Koda: {link}");
+        self.share_link("Escuchar juntos en Koda", &format!("Escucha música conmigo en Koda: {link}"), &link);
+    }
+
+    pub(crate) fn share_link(&mut self, title: &str, text: &str, link: &str) {
+        let _ = (title, link);
         #[cfg(target_os = "android")]
-        if let Err(error) = android::share_text(&text) {
+        if let Err(error) = android::share_text(text) {
             self.notify(error);
         }
         #[cfg(not(target_os = "android"))]
-        if !self.ui().is_some_and(|ui| platform::share(ui.window(), "Escuchar juntos en Koda", &text, &link).is_ok()) {
-            self.jam_invite();
+        if !self.ui().is_some_and(|ui| platform::share(ui.window(), title, text, link).is_ok()) {
+            self.copy_link(link);
         }
     }
 
@@ -904,7 +950,46 @@ impl App {
                 let (name, photo) = (jam.room.name(&from).unwrap_or_default().to_string(), jam.faces.get(&from).cloned());
                 self.rise(kind, name, photo);
             }
+            Say::Text(text) => {
+                let now = self.started.elapsed().as_secs_f64();
+                if !jam.talks.entry(from.clone()).or_insert_with(Pace::of_words).may(now) {
+                    return;
+                }
+                let (name, photo) = (jam.room.name(&from).unwrap_or_default().to_string(), jam.faces.get(&from).cloned());
+                self.talk(text, name, photo);
+            }
         }
+    }
+
+    /// The user wrote to the room.
+    pub(crate) fn jam_talk(&mut self, text: &str) {
+        let text = people::words(text);
+        let now = self.started.elapsed().as_secs_f64();
+        let Some(jam) = self.jam.as_mut().filter(|j| j.inside && !text.is_empty()) else { return };
+        let me = jam.me.clone();
+        if !jam.talks.entry(me).or_insert_with(Pace::of_words).may(now) {
+            return self.notify("Espera un momento antes de escribir más".into());
+        }
+        if let Ok(said) = serde_json::to_vec(&Say::Text(text.clone())) {
+            jam.relay.say(said);
+        }
+        self.talk(text, self.jam_name(), self.photo.clone());
+    }
+
+    /// Long enough to read it, and then it goes.
+    fn talk(&mut self, text: String, name: String, photo: Option<Image>) {
+        if self.settings.hide_reactions {
+            return;
+        }
+        if self.talk_ends.len() >= MAX_TALKS {
+            self.talk_ends.remove(0);
+            self.talks.remove(0);
+        }
+        let life = 4500 + 55 * text.chars().count() as u64;
+        self.reaction_id = self.reaction_id.wrapping_add(1) % 1_000_000;
+        self.talks.push(Talk { id: self.reaction_id, name: name.into(), text: text.into(), has_photo: photo.is_some(), photo: photo.unwrap_or_default(), life: life as i64 });
+        self.talk_ends.push(Instant::now() + Duration::from_millis(life));
+        self.reactions_watch();
     }
 
     /// The user reacted to what sounds.
@@ -949,6 +1034,10 @@ impl App {
         };
         self.reactions.push(shown.clone());
         self.risen.push(Risen { shown, since: Instant::now() });
+        self.reactions_watch();
+    }
+
+    fn reactions_watch(&self) {
         if !self.reaction_timer.running() {
             self.reaction_timer.start(TimerMode::Repeated, Duration::from_millis(200), || with_app(App::reactions_fall));
         }
@@ -959,7 +1048,14 @@ impl App {
             self.risen.remove(0);
             self.reactions.remove(0);
         }
-        if self.risen.is_empty() {
+        // The first may be a long one: each goes at its own time.
+        for row in (0..self.talk_ends.len()).rev() {
+            if self.talk_ends[row] <= Instant::now() {
+                self.talk_ends.remove(row);
+                self.talks.remove(row);
+            }
+        }
+        if self.risen.is_empty() && self.talk_ends.is_empty() {
             self.reaction_timer.stop();
         }
     }
@@ -978,6 +1074,7 @@ impl App {
         }
         self.jam_show_face(None);
         self.push_jam();
+        self.pals_profile_soon();
     }
 
     pub(crate) fn choose_photo(&mut self) {
@@ -1023,7 +1120,7 @@ impl App {
 }
 
 /// Cut to a circle here, once, instead of clipping it on every frame.
-fn round(mut pixels: image::RgbaImage) -> Image {
+pub(crate) fn round(mut pixels: image::RgbaImage) -> Image {
     let radius = pixels.width().min(pixels.height()) as f32 / 2.0;
     let (cx, cy) = (pixels.width() as f32 / 2.0, pixels.height() as f32 / 2.0);
     for (x, y, pixel) in pixels.enumerate_pixels_mut() {

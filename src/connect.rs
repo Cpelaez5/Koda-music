@@ -512,7 +512,7 @@ pub fn sanitize_bundle(mut bundle: SyncBundle) -> SyncBundle {
     bundle
 }
 
-fn sanitize_url(url: &str) -> String {
+pub fn sanitize_url(url: &str) -> String {
     let trimmed = sanitize_str(url, 512);
     if trimmed.starts_with("https://") {
         trimmed
@@ -657,6 +657,8 @@ pub enum RpcRequest {
     GetCover,
     /// The thumbnail of a queued song whose cover is in a file on the PC, by its key.
     GetQueueCover(String),
+    /// The same friends on both devices. Given only after a yes on this one (`App::pals_asked`).
+    Friends { ticket: String, book: Box<crate::friends::Book> },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -672,6 +674,9 @@ pub enum RpcResponse {
         key: String,
         jpeg_b64: String,
     },
+    /// Nobody has answered yet: ask again in a moment.
+    FriendsWait,
+    Friends(Box<crate::friends::Book>),
     Error(String),
 }
 
@@ -1935,6 +1940,7 @@ mod tests {
                 // A real cover is ~60-100 KB: it must fit the encrypted channel's limits.
                 RpcRequest::GetCover => RpcResponse::Cover { key: "k".into(), jpeg_b64: "A".repeat(140_000) },
                 RpcRequest::GetQueueCover(key) => RpcResponse::Cover { key, jpeg_b64: "B".repeat(40_000) },
+                RpcRequest::Friends { .. } => RpcResponse::FriendsWait,
             }),
             Arc::new(|| true),
         )
@@ -2008,6 +2014,7 @@ mod tests {
             Arc::new(move |op| {
                 let mut st = handler_state.lock().unwrap();
                 match op {
+                    RpcRequest::Friends { .. } => RpcResponse::FriendsWait,
                     RpcRequest::GetState => RpcResponse::State(st.clone()),
                     RpcRequest::Command(cmd) => {
                         match cmd {
