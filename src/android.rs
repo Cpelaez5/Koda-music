@@ -427,6 +427,29 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     })
 }
 
+/// The system's picture chooser. The answer comes to `nativeOnPicture`; no permission is needed.
+pub fn pick_picture() -> Result<(), String> {
+    with_bridge(|env, bridge, _| {
+        match env.call_static_method(bridge, jni_str!("pickPicture"), jni_sig!("()Z"), &[]).map_err(|e| e.to_string())? {
+            JValueOwned::Bool(ok) if ok == JNI_TRUE => Ok(()),
+            _ => Err("No se pudo abrir la galería".into()),
+        }
+    })
+}
+
+/// Koda's own QR reader. What it reads comes back through `nativeOpenLink`, after `SCANNED`.
+pub fn scan_qr() -> Result<(), String> {
+    with_bridge(|env, bridge, _| {
+        match env.call_static_method(bridge, jni_str!("scanQr"), jni_sig!("()Z"), &[]).map_err(|e| e.to_string())? {
+            JValueOwned::Bool(ok) if ok == JNI_TRUE => Ok(()),
+            _ => Err("No se pudo abrir la cámara".into()),
+        }
+    })
+}
+
+/// Before what the reader found: whoever scans it already means to go in.
+const SCANNED: &str = "scan:";
+
 /// The system's "share with" sheet.
 pub fn share_text(text: &str) -> Result<(), String> {
     with_bridge(|env, bridge, _| {
@@ -669,13 +692,39 @@ pub extern "system" fn Java_com_koda_player_KodaBridge_nativeMediaAction<'caller
     });
 }
 
+/// The picture chosen in the gallery, copied to Koda's cache (empty: it could not be read).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_koda_player_KodaBridge_nativeOnPicture<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    path: JString<'caller>,
+) {
+    let _ = unowned_env.with_env(|env| -> Result<(), jni::errors::Error> {
+        let path = path.try_to_string(env)?;
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(|app| {
+                if path.is_empty() {
+                    app.notify("No se pudo leer esa imagen".into());
+                } else {
+                    app.photo_chosen(PathBuf::from(path), true);
+                }
+            })
+        });
+        Ok(())
+    });
+}
+
 /// A link that opened Koda, until the app is there to answer it.
 static LINK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 pub fn open_waiting_link() {
     with_app(|app| {
         if let Some(link) = LINK.lock().ok().and_then(|mut l| l.take()) {
-            app.jam_invited(&link);
+            match link.strip_prefix(SCANNED) {
+                Some(code) => app.jam_join(code),
+                None if app.jam_invited(&link) => {}
+                None => app.notify("Esta invitación no está completa. Pide que te la manden otra vez".into()),
+            }
         }
     });
 }

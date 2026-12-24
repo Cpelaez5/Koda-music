@@ -12,15 +12,14 @@
 </head>
 <body class="invite">
 <main>
-<img class="logo" src="/koda.svg" alt="Koda">
+<div class="who"><span class="face" id="face" hidden></span><img class="logo" src="/koda.svg" alt="Koda"></div>
 <h1 id="title">Te invitan a escuchar música</h1>
 <p id="text">Entra en la sala y oirás lo mismo que los demás, a la vez. También puedes añadir tus canciones.</p>
 <div id="actions">
 <a class="btn main" id="open" hidden>Abrir en Koda</a>
-<button class="btn main" id="copy" type="button">Copiar la invitación</button>
 <a class="btn" href="/#descargar">Aún no tengo Koda</a>
 </div>
-<details><summary>¿No se abre?</summary><p>Copia la invitación, abre Koda y pégala en el buscador. Necesitas la versión 0.4.2 o posterior.</p></details>
+<details id="help"><summary>¿No se abre?</summary><p>Abre Koda una vez, por si es la primera, y vuelve a pulsar el botón. Necesitas la versión 0.4.3 o posterior. También puedes copiar la invitación y pegarla en el buscador de Koda.</p><button class="btn" id="copy" type="button">Copiar la invitación</button></details>
 </main>
 <script src="/jam.js" defer></script>
 </body>

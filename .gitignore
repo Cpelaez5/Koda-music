@@ -16,3 +16,4 @@
 
 .wrangler/
 __pycache__/
+/android/app/google-services.json

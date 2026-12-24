@@ -32,7 +32,8 @@ impl Invite {
 
     /// From a whole link or only its code.
     pub fn parse(text: &str) -> Option<Self> {
-        let code = text.trim().rsplit('#').next()?;
+        // What may follow the key (who invites) is not part of it.
+        let code = text.trim().rsplit('#').next()?.split('&').next()?;
         Some(Self(B64_URL.decode(code).ok()?.try_into().ok()?))
     }
 

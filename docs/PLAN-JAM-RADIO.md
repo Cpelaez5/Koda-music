@@ -246,6 +246,63 @@ Mientras suena una canción, cada persona puede reaccionar y todos ven subir el 
 
 Orden: salas (0.4.3, junto con la foto de perfil) → resumen por canción → Radio.
 
+### Buzón y avisos (pedido el 23 de diciembre de 2026)
+
+Un buzón dentro de Koda y avisos del sistema en Windows y Android. Ejemplo: «Lucía te recomienda una canción».
+
+- **Qué llega al buzón:** recomendaciones de amigos (canción, álbum, artista o lista, con una nota corta opcional), invitaciones a salas, solicitudes de amistad, cambios en listas compartidas, disco nuevo de un artista que sigues y versión nueva de Koda.
+- **Dónde está:** una campana con el número de avisos sin leer en Inicio, junto a la búsqueda. En el PC se abre como panel; en el teléfono, a pantalla completa.
+- **Cada aviso se usa ahí mismo:** carátula, quién y cuándo, con Reproducir, Añadir a la cola y Guardar. Se puede responder con una reacción, y a quien recomendó le llega «A Ana le gustó».
+- **Recomendar:** «Recomendar a…» en el menú de una canción, álbum, artista o lista; se eligen uno o varios amigos.
+- **Dos partes separadas:** el buzón es local y vale desde el primer día (discos nuevos, versiones, avisos perdidos). Lo de otras personas necesita la fase de Amigos.
+- **Servidor:** un buzón por persona en el relé. Guarda mensajes cifrados que solo abre su destinatario, los borra al entregarlos o a los 30 días y solo acepta los de amigos ya aceptados.
+- **Windows:** aviso del sistema con Koda abierta o en la bandeja. Cerrada del todo no recibe nada: se ve al abrirla. Opción «Iniciar con Windows», apagada de serie.
+- **Android, sin Google:** Koda mira el buzón de vez en cuando. El sistema no permite hacerlo más a menudo que cada 15 minutos y puede retrasarlo para ahorrar batería.
+- **Android, al momento:** con Firebase (aprobado el 23 de diciembre de 2026; gratis, lo crea el dueño del proyecto con su cuenta cuando llegue la fase de Amigos). Solo para Android: en Windows avisa la propia conexión de Koda con el relé. Google solo recibiría «hay algo nuevo», nunca quién ni qué; Koda lo descarga y descifra.
+- **Versión nueva de Koda** (pedido el 23 de diciembre de 2026, Windows y Android): aviso del sistema con lo principal de la versión y los botones «Actualizar» y «Más tarde», uno por versión; queda en el buzón con todas las novedades. Nunca actualiza sola ni corta la música. Windows: con Koda abierta o en la bandeja. Android: una comprobación al día aunque esté cerrada, sin Firebase; pulsar abre la pantalla de actualización y el sistema pide confirmar la instalación.
+- **Configurable** (pedido el 23 de diciembre de 2026), en Ajustes › Notificaciones: un interruptor general y, debajo, uno por tipo (versiones nuevas, recomendaciones, invitaciones, amistad, discos nuevos), sonido, horario de silencio y ocultar el contenido en la pantalla bloqueada. Apagado de verdad: sin comprobaciones en segundo plano y con el teléfono dado de baja en Firebase y en el relé. El buzón sigue guardando todo, sin avisar. En Android, un canal del sistema por tipo, para que también se puedan cambiar desde los ajustes del teléfono.
+- **Sin molestar:** un interruptor por tipo, horario de silencio, varios avisos del mismo amigo en uno solo y ninguno mientras Koda está a la vista. Permiso de Android pedido al activar los avisos, no al abrir la app. En la pantalla bloqueada, opción de ocultar el contenido.
+- **Abuso:** solo amigos, límite por día y persona, silenciar y bloquear. La nota se trata como texto desconocido y sin enlaces.
+
+Orden: buzón local con avisos del sistema → amigos → recomendaciones e invitaciones → entrega al momento en Android.
+
+### Invitaciones: abrir, escanear y responder (pedido el 23 de diciembre de 2026)
+
+**En la 0.4.3**
+
+- **Página de la invitación:** muestra quién invita (nombre e inicial) junto al logo de Koda. El nombre va detrás del `#`, igual que la clave: ningún servidor lo ve. Cualquiera puede escribir un nombre en un enlace, así que solo se enseña como texto y no demuestra nada.
+- **«Abrir en Koda»** abre la app en Windows y en Android con `koda://jam#…`. Si no se abre, a los pocos segundos la página enseña cómo seguir (copiar la invitación o descargar Koda).
+- **Nunca se entra solo:** Koda pregunta antes, porque entrar enseña tu nombre a los demás.
+- **«Escanear código QR»** dentro de Koda en Android. Funciona sin los servicios de Google y pide la cámara solo la primera vez. Quien escanea ya ha decidido entrar, así que no se le vuelve a preguntar.
+
+**La foto de quien invita** no cabe en un QR ni en un enlace cómodo, y para que la página la pidiera al servidor el navegador tendría que entrar en la sala. Queda para cuando haya amigos: Koda ya tendrá la foto de quien conoces y la enseñará en la tarjeta y en el aviso.
+
+**Avisos de invitación (con los amigos):** foto y nombre, con «Entrar» y «Ahora no» en el propio aviso. «Entrar» lleva directo a la sala, sin página ni enlace.
+
+### Votos en la sala y en la Radio (pedido el 23 de diciembre de 2026)
+
+Hoy en una sala cualquiera puede añadir canciones y las personas se turnan; mover, saltar y pausar es
+de quien dirige, o de todos si lo permite. Falta el punto medio: que el grupo decida.
+
+- **Un solo gesto:** cada canción que espera en la cola tiene una flecha con su número de votos. Un
+  toque vota y otro lo retira. Sin votos en contra: crean mal ambiente entre amigos.
+- **El orden sale de los votos:** más votos, antes suena; con los mismos votos se respetan los turnos de
+  ahora. La que suena y la siguiente no se mueven, para que la siguiente se pueda preparar.
+- **Añadir es votar:** una canción nueva entra con el voto de quien la pide; pedir una que ya está en la
+  cola le suma un voto en vez de duplicarla.
+- **Saltar:** si la mitad de los presentes lo pide, se salta. Se ve «2 de 3». Quien se va deja de contar.
+- **Quien dirige elige** en el menú de la sala quién ordena la cola: «Solo yo», «Por votos» o «Todos».
+  Siempre puede mover, quitar o saltar sin votar.
+- **En la Radio** la programación manda: se piden canciones a una lista aparte, la gente la vota y la
+  emisora toma la más votada en los huecos de peticiones. Quien emite puede aprobar antes cada petición,
+  y hay un límite de peticiones por persona.
+- **Trampas:** cuenta un voto por persona de la sala, que lleva quien dirige; en una emisora pública hará
+  falta además un límite en el relé, porque sin cuentas alguien puede entrar varias veces.
+- **Compatibilidad:** una Koda anterior no entiende los votos; en una sala mixta ve el orden que resulta,
+  pero no puede votar.
+
+Orden: votos en la cola y para saltar primero (sala); las peticiones, junto con la Radio.
+
 ### Listas de la comunidad (pedido y aprobado el 23 de diciembre de 2026)
 
 - Una lista pública que cualquiera con Koda puede abrir, seguir y alimentar. Sin tope de personas.

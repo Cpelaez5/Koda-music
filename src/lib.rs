@@ -11,6 +11,7 @@ mod engine;
 mod follow;
 mod host;
 mod jam;
+mod people;
 mod index;
 mod intent;
 #[cfg(feature = "desktop")]
@@ -204,6 +205,8 @@ struct Settings {
     connect_enabled: bool,
     /// How the others see this person when they listen together (empty: the device).
     jam_name: String,
+    /// The reactions of a room are not shown (nor sent from here).
+    hide_reactions: bool,
     /// Developer option: also reach phones plugged in by USB (`adb reverse`, see `usb_bridge`).
     connect_usb: bool,
     /// Selected hardware audio output device name (empty = OS default).
@@ -309,6 +312,7 @@ impl Default for Settings {
             ytm_lists: Vec::new(),
             connect_enabled: false,
             jam_name: String::new(),
+            hide_reactions: false,
             connect_usb: false,
             output_device: String::new(),
             bit_perfect: false,
@@ -1177,6 +1181,14 @@ struct App {
     jam_timer: Timer,
     jam_serial: u64,
     jam_pending: Option<relay::Invite>,
+    /// The user's picture, and the small copy the others get.
+    photo: Option<Image>,
+    face: String,
+    risen: Vec<jam_ui::Risen>,
+    reactions: Rc<VecModel<Reaction>>,
+    reaction_id: i32,
+    reaction_timer: Timer,
+    started: Instant,
     connect_busy: bool,
     connect_poll_busy: bool,
     connect_poll_failures: u32,
@@ -5859,6 +5871,17 @@ impl App {
     fn instance_message(&mut self, message: String) {
         let mut lines = message.lines();
         let kind = lines.next().unwrap_or("show").to_string();
+        if kind == "link" {
+            let link = lines.next().unwrap_or_default().to_string();
+            self.show_main();
+            if let Some(ui) = self.ui() {
+                platform::bring_to_front(ui.window());
+            }
+            if !self.jam_invited(&link) {
+                self.notify("Esta invitación no está completa. Pide que te la manden otra vez".into());
+            }
+            return;
+        }
         let paths: Vec<PathBuf> = lines.map(PathBuf::from).filter(|p| p.exists()).collect();
         if !self.big_picture {
             self.show_main();
@@ -10175,8 +10198,16 @@ pub fn main_desktop() -> Result<(), slint::PlatformError> {
             file_args.push(arg);
         }
     }
+    // An invitation from the browser. It comes from outside: nothing else on that line counts.
+    let link = args.iter().find(|a| a.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("koda:")));
+    if link.is_some() {
+        updated_to = None;
+        file_args.clear();
+    }
     let launch_files: Vec<PathBuf> = file_args.into_iter().map(PathBuf::from).filter(|p| p.exists()).collect();
-    let message = if launch_files.is_empty() {
+    let message = if let Some(link) = link {
+        format!("link\n{link}")
+    } else if launch_files.is_empty() {
         "show".to_string()
     } else {
         let kind = if enqueue { "enqueue" } else { "open" };
@@ -10187,6 +10218,9 @@ pub fn main_desktop() -> Result<(), slint::PlatformError> {
     let wait = if updated_to.is_some() { Duration::from_secs(4) } else { Duration::ZERO };
     if !platform::wait_first_instance(&message, wait) {
         return Ok(());
+    }
+    if let Some(link) = link.cloned() {
+        jam_ui::wait_with(link);
     }
     update::cleanup_old_files();
     platform::register_file_types();
@@ -10504,6 +10538,13 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             jam_timer: Timer::default(),
             jam_serial: 0,
             jam_pending: None,
+            photo: None,
+            face: String::new(),
+            risen: Vec::new(),
+            reactions: Rc::new(VecModel::default()),
+            reaction_id: 0,
+            reaction_timer: Timer::default(),
+            started: Instant::now(),
             connect_busy: false,
             connect_poll_busy: false,
             connect_poll_failures: 0,
@@ -10633,6 +10674,16 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.on_queue_action(|row, action| with_app(|app| app.queue_action(row.max(0) as usize, &action)));
     ui.on_queue_clear(|| with_app(App::queue_clear));
     ui.on_jam_start(|| with_app(App::jam_start));
+    let live = ui.global::<Live>();
+    live.on_react(|kind| with_app(|app| app.jam_react(kind)));
+    live.on_choose_photo(|| with_app(App::choose_photo));
+    live.on_remove_photo(|| with_app(App::remove_photo));
+    live.on_shown_changed(|on| with_app(|app| app.show_reactions(on)));
+    with_app(|app| {
+        live.set_reactions(app.reactions.clone().into());
+        live.set_shown(!app.settings.hide_reactions);
+        app.load_photo();
+    });
     ui.on_jam_join(|text| with_app(|app| app.jam_join(&text)));
     ui.on_jam_leave(|| with_app(App::jam_leave));
     ui.on_jam_end(|| with_app(App::jam_end));
@@ -10649,6 +10700,15 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             Timer::single_shot(Duration::from_secs(3), move || with_app(|app| app.jam_join(&code)));
         }
     }
+    Timer::single_shot(Duration::from_millis(700), || with_app(App::jam_opened_with));
+    ui.on_jam_scan(|| {
+        #[cfg(target_os = "android")]
+        with_app(|app| {
+            if let Err(error) = android::scan_qr() {
+                app.notify(error);
+            }
+        });
+    });
     ui.on_jam_rename(|name| with_app(|app| app.jam_rename(&name)));
     ui.on_jam_control_toggled(|on| with_app(|app| app.jam_rules(on)));
     ui.on_export_playlist(|| with_app(App::export_current_playlist_m3u8));

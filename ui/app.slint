@@ -201,6 +201,8 @@ component Button inherits Rectangle {
     in property <bool> has-icon: false;
     in property <bool> primary: false;
     in property <bool> enabled: true;
+    /// At rest. Another one when it sits on a card of this same colour.
+    in property <color> ground: Theme.raised;
     callback clicked();
     property <bool> icon-only: root.has-icon && root.label == "";
     height: Device.touch ? 40px : 36px;
@@ -212,7 +214,7 @@ component Button inherits Rectangle {
     opacity: !enabled ? 0.4 : touch.pressed ? 0.88 : 1;
     animate opacity { duration: Motion.instant; easing: Motion.ease-out; }
     background: primary ? (touch.pressed ? Theme.accent.darker(15%) : Theme.accent)
-        : touch.pressed ? Theme.line : touch.has-hover ? Theme.hover : Theme.raised;
+        : touch.pressed ? Theme.line : touch.has-hover ? Theme.hover : root.ground;
     animate background { duration: Motion.fast; easing: Motion.ease-out; }
     touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
     HorizontalLayout {
@@ -520,7 +522,8 @@ component NavItem inherits Rectangle {
     in property <image> icon;
     in property <string> label;
     in property <bool> selected;
-    in property <bool> compact;
+    /// 0: with its name; 1: only the icon. In between while the sidebar folds.
+    in property <float> fold;
     callback clicked();
     /// Right click (desktop), at the pointer in window coordinates.
     callback context-menu(length, length);
@@ -537,12 +540,14 @@ component NavItem inherits Rectangle {
         }
     }
     HorizontalLayout {
-        padding-left: root.compact ? (root.width - 20px) / 2 : 12px;
-        padding-right: root.compact ? 0px : 8px;
+        padding-left: 12px - 2px * root.fold;
+        padding-right: 8px * (1 - root.fold);
         spacing: Space.md;
         Icon { source: root.icon; y: (parent.height - self.height) / 2; tint: root.selected ? Theme.accent : Theme.muted; }
-        if !root.compact: Text {
+        if root.fold < 0.99: Text {
             text: root.label;
+            // Gone before the edge reaches it.
+            opacity: max(0, 1 - root.fold * 1.6);
             vertical-alignment: center;
             color: root.selected ? Theme.text : Theme.muted;
             font-weight: root.selected ? 600 : 400;
@@ -1074,6 +1079,179 @@ component EffectSection inherits VerticalLayout {
     }
 }
 
+/// Someone in the room.
+export struct Person { name: string, photo: image, has-photo: bool }
+/// A reaction on its way up.
+export struct Reaction { id: int, kind: int, name: string, photo: image, has-photo: bool, count: int, side: float }
+
+/// The room as people: who is there, and what they send while a song plays.
+export global Live {
+    in property <bool> on;
+    in property <[Person]> people;
+    in property <[Reaction]> reactions;
+    in property <image> photo;
+    in property <bool> has-photo;
+    in property <bool> shown: true;
+    callback react(int);
+    callback choose-photo();
+    callback remove-photo();
+    callback shown-changed(bool);
+    pure public function icon(kind: int) -> image {
+        return kind == 0 ? @image-url("icons/react/heart.svg")
+            : kind == 1 ? @image-url("icons/react/fire.svg")
+            : kind == 2 ? @image-url("icons/react/love.svg")
+            : kind == 3 ? @image-url("icons/react/laugh.svg")
+            : kind == 4 ? @image-url("icons/react/wow.svg")
+            : @image-url("icons/react/vibe.svg");
+    }
+}
+
+/// A person's picture (already round), or their initial.
+component Face inherits Rectangle {
+    in property <string> name;
+    in property <image> photo;
+    in property <bool> has-photo;
+    in property <length> size: 32px;
+    width: root.size;
+    height: root.size;
+    border-radius: root.size / 2;
+    background: root.has-photo ? transparent : root.name == "" ? Theme.hover : Theme.accent;
+    if root.has-photo: Image { width: 100%; height: 100%; source: root.photo; }
+    if !root.has-photo: Text { text: root.name == "" ? "?" : Initial.of(root.name); color: root.name == "" ? Theme.muted : Theme.on-accent; font-size: root.size * 0.42; font-weight: 700; }
+}
+
+/// One tap sends one; holding it sends a stream.
+component ReactBar inherits HorizontalLayout {
+    in property <bool> enabled: true;
+    callback used();
+    alignment: center;
+    for kind in 6: spot := Rectangle {
+        width: 44px;
+        height: 44px;
+        border-radius: 22px;
+        background: ta.has-hover && !Device.touch ? Theme.hover : transparent;
+        animate background { duration: Motion.fast; easing: Motion.ease-out; }
+        ta := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: pointer;
+            clicked => { if (!hold.sent) { root.used(); Live.react(kind); } hold.sent = false; }
+        }
+        hold := Timer {
+            property <bool> sent;
+            interval: 350ms;
+            running: ta.pressed;
+            triggered => { self.sent = true; root.used(); Live.react(kind); }
+        }
+        Image {
+            width: 28px;
+            height: 28px;
+            source: Live.icon(kind);
+            transform-scale-x: ta.pressed ? 0.82 : 1;
+            transform-scale-y: ta.pressed ? 0.82 : 1;
+            animate transform-scale-x, transform-scale-y { duration: Motion.instant; easing: Motion.ease-out; }
+        }
+    }
+}
+
+/// Opens the reactions, and puts them away once they are not being used.
+component ReactButton inherits IconButton {
+    callback used();
+    icon: @image-url("icons/smiley.svg");
+    clicked => { root.used(); pop.show(); }
+    pop := PopupWindow {
+        // Under the button, kept inside the window.
+        x: max(8px, min(root.absolute-position.x + (root.width - self.width) / 2, Device.win-width - self.width - 8px)) - root.absolute-position.x;
+        y: root.height + 6px;
+        width: 280px;
+        height: 60px;
+        close-policy: close-on-click-outside;
+        property <bool> up: false;
+        Timer { interval: 16ms; running: !pop.up; triggered => { pop.up = true; } }
+        rest := Timer { interval: 3s; running: true; triggered => { pop.close(); } }
+        Rectangle {
+            y: pop.up ? 0px : -6px;
+            opacity: pop.up ? 1 : 0;
+            animate y, opacity { duration: Motion.fast; easing: Motion.ease-out; }
+            height: 52px;
+            border-radius: 26px;
+            background: Theme.raised;
+            border-width: 1px;
+            border-color: Theme.line;
+            HorizontalLayout {
+                padding: 4px;
+                padding-left: 8px;
+                padding-right: 8px;
+                ReactBar { used => { rest.restart(); root.used(); } }
+            }
+        }
+    }
+}
+
+/// Who is here, in little room: up to three faces, or two and how many more.
+component FaceStack inherits Rectangle {
+    property <int> all: Live.people.length;
+    property <int> faces: root.all > 3 ? 2 : root.all;
+    width: 28px + (min(root.all, 3) - 1) * 18px;
+    height: 28px;
+    for p[i] in Live.people: Rectangle {
+        x: min(i, 2) * 18px - 2px;
+        y: -2px;
+        width: 32px;
+        height: 32px;
+        border-radius: 16px;
+        visible: i < root.faces;
+        // A rim of the card's colour tells one face from the next.
+        background: Theme.surface;
+        Face { size: 28px; name: p.name; photo: p.photo; has-photo: p.has-photo; }
+    }
+    if root.all > 3: Rectangle {
+        x: 34px;
+        y: -2px;
+        width: 32px;
+        height: 32px;
+        border-radius: 16px;
+        background: Theme.surface;
+        Rectangle {
+            width: 28px;
+            height: 28px;
+            border-radius: 14px;
+            background: Theme.hover;
+            Text { text: "+" + (root.all - 2); color: Theme.text; font-size: Font.caption; font-weight: 700; }
+        }
+    }
+}
+
+component Rising inherits Rectangle {
+    in property <Reaction> r;
+    in property <length> travel;
+    property <duration> born;
+    property <float> t: clamp((animation-tick() - root.born) / 2200ms, 0, 1);
+    property <float> grown: min(1, 0.6 + root.t * 5) * (root.r.count > 1 ? min(1.7, 1.1 + root.r.count * 0.06) : 1);
+    init => { self.born = animation-tick(); }
+    width: 84px;
+    height: 48px;
+    y: root.travel * (1 - root.t) * (1 - root.t);
+    opacity: min(1, root.t * 12) * (root.t > 0.65 ? (1 - root.t) / 0.35 : 1);
+    Image {
+        x: 6px + 4px * sin(root.t * 540deg + root.r.id * 70deg);
+        width: 38px;
+        height: 38px;
+        source: Live.icon(root.r.kind);
+        transform-scale-x: root.grown;
+        transform-scale-y: root.grown;
+    }
+    if root.r.count <= 1: Face { x: 38px; y: 22px; size: 24px; name: root.r.name; photo: root.r.photo; has-photo: root.r.has-photo; }
+    if root.r.count > 1: Rectangle {
+        x: 46px;
+        y: 20px;
+        width: many.preferred-width + 12px;
+        height: 22px;
+        border-radius: 11px;
+        background: Theme.raised;
+        many := Text { text: "×" + root.r.count; color: Theme.text; font-size: Font.small; font-weight: 700; }
+    }
+}
+
 // How the others see this person. Kept when they stop writing (every letter would rebuild it).
 export global Initial {
     pure callback of(string) -> string;
@@ -1083,8 +1261,10 @@ component JamName inherits VerticalLayout {
     in property <string> hint: "Tu nombre en la sala";
     in property <string> value;
     in property <bool> phone;
+    in property <color> ground: Theme.raised;
     callback renamed(string);
     name := Field {
+        ground: root.ground;
         placeholder-text: root.hint;
         touch: root.phone;
         init => { self.text = root.value; }
@@ -3847,20 +4027,31 @@ component SettingsView inherits PageScroll {
                     spacing: Space.lg;
                     VerticalLayout {
                         alignment: start;
-                        Rectangle {
-                            width: 64px;
-                            height: 64px;
-                            border-radius: self.width / 2;
-                            background: root.profile-name == "" ? Theme.hover : Theme.accent;
-                            Text { text: root.profile-name == "" ? "?" : Initial.of(root.profile-name); color: root.profile-name == "" ? Theme.muted : Theme.on-accent; font-size: Font.title; font-weight: 700; }
+                        Face {
+                            size: 72px;
+                            name: root.profile-name;
+                            photo: Live.photo;
+                            has-photo: Live.has-photo;
+                            TouchArea { mouse-cursor: pointer; clicked => { Live.choose-photo(); } }
                         }
                     }
                     VerticalLayout {
                         spacing: Space.sm;
                         horizontal-stretch: 1;
                         Text { text: "Tu perfil"; color: Theme.text; font-size: Font.headline; font-weight: 700; }
-                        JamName { value: root.profile-name; phone: !root.desktop; hint: "Tu nombre"; renamed(text) => { root.profile-renamed(text); } }
+                        JamName { value: root.profile-name; phone: !root.desktop; hint: "Tu nombre"; ground: Theme.surface; renamed(text) => { root.profile-renamed(text); } }
+                        HorizontalLayout {
+                            spacing: Space.sm;
+                            alignment: start;
+                            Button { label: Live.has-photo ? "Cambiar foto" : "Poner foto"; ground: Theme.surface; clicked => { Live.choose-photo(); } }
+                            if Live.has-photo: Button { label: "Quitar"; ground: Theme.surface; clicked => { Live.remove-photo(); } }
+                        }
                         Text { text: "Así te ven los demás cuando escuchan contigo. Se queda en este equipo hasta que entras en una sala."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: Space.md;
+                            Text { text: "Ver las reacciones de la sala"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+                            VerticalLayout { alignment: center; Switch { checked: Live.shown; toggled(on) => { Live.shown-changed(on); } } }
+                        }
                     }
                 }
             }
@@ -5140,7 +5331,8 @@ component BigPicture inherits Rectangle {
             opacity: root.awake || (!root.desktop && !root.hide-controls) ? 1 : 0;
             animate opacity { duration: root.awake ? Motion.fast : Motion.slow; easing: Motion.ease-out; }
             buttons := HorizontalLayout {
-                spacing: Space.sm;
+                spacing: root.narrow ? Space.xs : Space.sm;
+                if Live.on && Live.shown && Live.people.length > 1: ReactButton { size: root.desktop ? 36px : 40px; tint: Theme.text; used => { root.wake(); } }
                 if !root.desktop: IconButton { icon: @image-url("icons/queue.svg"); size: 40px; tint: Theme.text; clicked => { root.wake(); root.open-queue(); } }
                 if !root.desktop: IconButton { icon: @image-url("icons/sliders-horizontal.svg"); size: 40px; tint: Theme.text; clicked => { root.wake(); root.open-effects(); } }
                 IconButton { icon: @image-url("icons/timer.svg"); size: root.desktop ? 36px : 40px; tint: Theme.text; active: root.tools-on; clicked => { root.wake(); root.open-tools(); } }
@@ -5449,6 +5641,9 @@ export component AppWindow inherits Window {
     callback jam-share();
     /// An invitation that came from outside waits for an answer.
     in property <bool> jam-pending;
+    /// Who invites, as the link says it.
+    in property <string> jam-from;
+    callback jam-scan();
     callback jam-answer(bool);
     in property <image> jam-qr;
     callback jam-show-qr();
@@ -5646,7 +5841,34 @@ export component AppWindow inherits Window {
     property <bool> bar-cramped: root.content-room < 600px;
     /// A small page header: narrow windows, and low ones, where the big one hides the list.
     property <bool> small-head: root.tiny || root.bar-cramped || Device.win-height < 640px;
+    // The two sides move as one: the sidebar folds while a panel comes in. What a panel shows
+    // stays until it is out of sight.
+    /// 0 none, 1 queue, 2 effects, 3 lyrics.
+    property <int> side-kind: 0;
+    /// The panel's own width, and the room it has right now.
+    property <length> side-width: 340px;
+    property <length> side-target: 0px;
+    property <length> side-room: root.side-target;
+    property <float> fold: root.compact ? 1 : 0;
+    /// Nothing moves while the window is being put together.
+    property <bool> settled: false;
+    property <duration> side-time: !root.settled || Perf.low ? 0ms : 240ms;
+    animate side-room, fold { duration: root.side-time; easing: Motion.morph; }
+    // Read all the time, also with no panel: a value nobody has read yet does not animate.
+    changed side-room => { }
+    property <bool> side-arriving: false;
+    property <float> side-arrived: 1;
+    animate side-arrived { duration: root.side-arriving || Perf.low ? 0ms : 200ms; easing: Motion.ease-out; }
+    changed side-kind => { if (root.side-kind > 0 && !Perf.low) { root.side-arriving = true; root.side-arrived = 0; } }
+    Timer { interval: 500ms; running: !root.settled; triggered => { root.settled = true; } }
+    Timer { interval: 16ms; running: root.side-arriving; triggered => { root.side-arriving = false; root.side-arrived = 1; } }
+    side-out := Timer {
+        interval: 250ms;
+        running: false;
+        triggered => { self.running = false; if (root.side-target == 0px && !root.panel-fills) { root.side-kind = 0; } }
+    }
     function update-layout() {
+        let filled = root.panel-fills;
         root.tiny = root.width < Breakpoint.phone;
         root.compact = root.width < Breakpoint.tablet
             || (!root.tiny && (root.queue-open || root.effects-open || root.lyrics-open) && !(root.queue-open && root.queue-compact && !root.effects-open) && root.width < Breakpoint.wide-with-panel);
@@ -5659,6 +5881,16 @@ export component AppWindow inherits Window {
         let panel = rail ? 84px : 340px;
         root.panel-fills = panel-open && (root.tiny || root.width - sidebar - panel - 40px < Breakpoint.min-content);
         root.content-room = root.width - sidebar - (panel-open && !root.panel-fills ? panel : 0px) - 40px;
+        if (panel-open) {
+            side-out.running = false;
+            root.side-width = panel;
+            root.side-kind = root.effects-open ? 2 : root.queue-open ? 1 : 3;
+        } else if (filled || root.side-time == 0ms) {
+            root.side-kind = 0;
+        } else if (root.side-kind > 0) {
+            side-out.running = true;
+        }
+        root.side-target = panel-open && !root.panel-fills ? panel : 0px;
     }
     changed width => { root.update-layout(); Device.win-width = self.width; }
     changed queue-open => { root.update-layout(); }
@@ -5776,7 +6008,8 @@ export component AppWindow inherits Window {
         HorizontalLayout {
             vertical-stretch: 1;
             if !root.tiny: Rectangle {
-                width: root.compact ? 64px : 228px;
+                width: 228px - 164px * root.fold;
+                clip: true;
                 // The sidebar scrolls when the window is too short for it, instead of asking for
                 // its full height (which pushed the player bar out of the window). With room to
                 // spare it fills the height, so Estadísticas / Efectos / Ajustes stay at the bottom.
@@ -5793,16 +6026,16 @@ export component AppWindow inherits Window {
                     height: max(nav-scroll.height, self.preferred-height);
                     padding: Space.md;
                     spacing: Space.xxs;
-                    if !root.compact: HorizontalLayout { height: 44px; spacing: 10px; Logo { y: (parent.height - self.height) / 2; } Text { text: "Koda"; color: Theme.text; font-size: Font.title; font-weight: 700; vertical-alignment: center; letter-spacing: Font.tight; } }
-                    NavItem { icon: @image-url("icons/house.svg"); label: "Inicio"; compact: root.compact; selected: root.page == "home" || root.page == "youtube" || root.page == "mood"; clicked => { root.navigate("home"); } }
+                    if root.fold < 0.99: HorizontalLayout { height: 44px * (1 - root.fold); opacity: max(0, 1 - root.fold * 1.6); spacing: 10px; Logo { y: (parent.height - self.height) / 2; } Text { text: "Koda"; color: Theme.text; font-size: Font.title; font-weight: 700; vertical-alignment: center; letter-spacing: Font.tight; } }
+                    NavItem { icon: @image-url("icons/house.svg"); label: "Inicio"; fold: root.fold; selected: root.page == "home" || root.page == "youtube" || root.page == "mood"; clicked => { root.navigate("home"); } }
                     // Canciones, Álbumes, Artistas, Géneros and Carpetas are tabs inside it.
-                    NavItem { icon: @image-url("icons/music-notes.svg"); label: "Biblioteca"; compact: root.compact; selected: root.in-library || root.library-detail; clicked => { root.navigate(root.library-page); } context-menu(x, y) => { root.open-nav-menu("songs", "songs", -1, "Biblioteca", x, y); } }
+                    NavItem { icon: @image-url("icons/music-notes.svg"); label: "Biblioteca"; fold: root.fold; selected: root.in-library || root.library-detail; clicked => { root.navigate(root.library-page); } context-menu(x, y) => { root.open-nav-menu("songs", "songs", -1, "Biblioteca", x, y); } }
                     // YouTube Music has no tab of its own: Inicio searches it and shows its moods.
-                    if !root.compact: NavLabel { text: "Listas"; }
+                    if root.fold < 0.99: Rectangle { height: 28px * (1 - root.fold); opacity: max(0, 1 - root.fold * 1.6); NavLabel { width: parent.width; text: "Listas"; } }
                     NavItem {
                         icon: @image-url("icons/heart-fill.svg");
                         label: root.playlist-names.length > 0 ? root.playlist-names[0] : "Mis favoritos";
-                        compact: root.compact;
+                        fold: root.fold;
                         selected: root.page == "playlist" && root.current-playlist == 0;
                         clicked => { root.open-playlist(0); }
                         context-menu(x, y) => { root.open-nav-menu("list:0", "list", 0, self.label, x, y); }
@@ -5812,7 +6045,7 @@ export component AppWindow inherits Window {
                         height: k < nav.pin-slots ? 38px : 0px;
                         icon: @image-url("icons/playlist.svg");
                         label: root.playlist-names[list];
-                        compact: root.compact;
+                        fold: root.fold;
                         selected: root.page == "playlist" && root.current-playlist == list;
                         clicked => { root.open-playlist(list); }
                         context-menu(x, y) => { root.open-nav-menu("list:" + list, "list", list, self.label, x, y); }
@@ -5820,13 +6053,13 @@ export component AppWindow inherits Window {
                     NavItem {
                         icon: @image-url("icons/squares-four.svg");
                         label: "Tus listas";
-                        compact: root.compact;
+                        fold: root.fold;
                         selected: root.page == "playlists" || root.page == "smart-list";
                         clicked => { root.navigate("playlists"); }
                     }
                     Rectangle { }
-                    NavItem { icon: @image-url("icons/chart-bar.svg"); label: "Estadísticas"; compact: root.compact; selected: root.page == "stats"; clicked => { root.navigate("stats"); } }
-                    NavItem { icon: @image-url("icons/gear-six.svg"); label: "Ajustes"; compact: root.compact; selected: root.page == "settings"; clicked => { root.navigate("settings"); } }
+                    NavItem { icon: @image-url("icons/chart-bar.svg"); label: "Estadísticas"; fold: root.fold; selected: root.page == "stats"; clicked => { root.navigate("stats"); } }
+                    NavItem { icon: @image-url("icons/gear-six.svg"); label: "Ajustes"; fold: root.fold; selected: root.page == "settings"; clicked => { root.navigate("settings"); } }
                 }
                 }
             }
@@ -6379,17 +6612,22 @@ export component AppWindow inherits Window {
             }
 
             // The queue (VLC's playlist toggle). Folds to a rail of covers (not on phones).
-            if root.queue-open && !root.effects-open: qpanel := Rectangle {
+            if root.side-kind == 1: qpanel := Rectangle {
+                clip: true;
                 property <bool> rail: root.queue-compact && !root.panel-fills;
                 border-radius: Radius.lg;
                 border-width: Dnd.active ? 2px : 0px;
                 border-color: Dnd.over-queue ? Theme.accent : Theme.line;
                 background: Dnd.over-queue ? Theme.accent.with-alpha(0.06) : transparent;
                 animate border-color, background { duration: Motion.fast; easing: Motion.ease-out; }
-                min-width: root.panel-fills ? 0px : self.rail ? 84px : 340px;
-                max-width: root.panel-fills ? 100000px : self.rail ? 84px : 340px;
+                min-width: root.panel-fills ? 0px : root.side-room;
+                max-width: root.panel-fills ? 100000px : root.side-room;
                 horizontal-stretch: root.panel-fills ? 1 : 0;
                 VerticalLayout {
+                    // Its own width all along: it slides, it is never squeezed.
+                    x: root.panel-fills ? 28px * (1 - root.side-arrived) : 0px;
+                    width: root.panel-fills ? parent.width : root.side-width;
+                    opacity: root.side-arrived;
                     padding: qpanel.rail ? Space.sm : Space.lg;
                     spacing: 10px;
                     HorizontalLayout {
@@ -6428,9 +6666,14 @@ export component AppWindow inherits Window {
                             spacing: Space.sm;
                             if root.jam-pending: VerticalLayout {
                                 spacing: Space.sm;
-                                Text { text: "Te invitaron a escuchar juntos"; color: Theme.text; font-size: Font.body; font-weight: 700; }
-                                Text { text: "Oirás lo mismo que los demás, a la vez. Tu cola te espera para cuando salgas."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
-                                JamName { value: root.jam-name; phone: root.touch; renamed(text) => { root.jam-rename(text); } }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    if root.jam-from != "": VerticalLayout { alignment: center; Face { size: 36px; name: root.jam-from; } }
+                                    Text { text: root.jam-from != "" ? root.jam-from + " te invita a escuchar juntos" : "Te invitan a escuchar juntos"; color: Theme.text; font-size: Font.body; font-weight: 700; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+                                }
+                                Text { text: root.jam-on ? "Para entrar saldrás de la sala en la que estás." : "Oirás lo mismo que los demás, a la vez. Tu cola te espera para cuando salgas."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                                if root.jam-name == "": JamName { value: root.jam-name; phone: root.touch; renamed(text) => { root.jam-rename(text); } }
+                                if root.jam-name != "": Text { text: "Los demás te verán como " + root.jam-name; color: Theme.muted; font-size: Font.small; overflow: elide; }
                                 HorizontalLayout {
                                     spacing: Space.sm;
                                     alignment: start;
@@ -6449,26 +6692,60 @@ export component AppWindow inherits Window {
                                     IconButton { icon: @image-url("icons/x.svg"); clicked => { jam-box.open = false; } }
                                 }
                                 Text { text: "Todos oyen lo mismo a la vez, estén donde estén. Cada uno añade canciones a la cola."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
-                                JamName { value: root.jam-name; phone: root.touch; renamed(text) => { root.jam-rename(text); } }
+                                if root.jam-name == "": JamName { value: root.jam-name; phone: root.touch; renamed(text) => { root.jam-rename(text); } }
+                                if root.jam-name != "": Text { text: "Los demás te verán como " + root.jam-name; color: Theme.muted; font-size: Font.small; overflow: elide; }
                                 Button { label: "Crear una sala"; primary: true; clicked => { jam-box.open = false; root.jam-start(); } }
+                                if root.touch: Button { label: "Escanear código QR"; icon: @image-url("icons/menu/qr-code.svg"); has-icon: true; clicked => { jam-box.open = false; root.jam-scan(); } }
                                 Field { placeholder-text: "O pega una invitación"; touch: root.touch; accepted(text) => { jam-box.open = false; root.jam-join(text); } edited(text) => { if (text.character-count > 45) { jam-box.open = false; root.jam-join(text); } } }
                             }
-                            if root.jam-on: VerticalLayout {
+                            if root.jam-on && !root.jam-pending: VerticalLayout {
                                 spacing: Space.sm;
-                                Text { text: "Escuchando juntos"; color: Theme.text; font-size: Font.body; font-weight: 700; }
-                                Text { text: root.jam-status; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
-                                if root.jam-people != "": Text { text: root.jam-people; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
-                                if root.jam-leads: HorizontalLayout {
-                                    spacing: Space.sm;
-                                    Text { text: "Todos pueden pausar y saltar"; color: Theme.text; font-size: Font.small; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
-                                    VerticalLayout { alignment: center; Switch { checked: root.jam-all-control; toggled(on) => { root.jam-control-toggled(on); } } }
-                                }
+                                // One line says who is here and holds everything: what can wait is in the menu.
                                 HorizontalLayout {
                                     spacing: Space.sm;
-                                    alignment: start;
-                                    Button { label: "Compartir"; primary: true; clicked => { root.jam-share(); } }
-                                    Button { label: "Copiar"; clicked => { root.jam-invite(); } }
-                                    Button { label: "QR"; clicked => { jam-box.qr = !jam-box.qr; if (jam-box.qr) { root.jam-show-qr(); } } }
+                                    if root.jam-people != "": VerticalLayout { alignment: center; FaceStack { } }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        Text { text: "Escuchando juntos"; color: Theme.text; font-size: Font.footnote; font-weight: 700; overflow: elide; }
+                                        Text { text: root.jam-status; color: Theme.muted; font-size: Font.small; overflow: elide; }
+                                    }
+                                    // Alone there is nobody to react for: the room offers to invite instead.
+                                    if Live.shown && root.jam-people != "": VerticalLayout { alignment: center; ReactButton { size: root.touch ? 44px : 36px; } }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        room-more := IconButton {
+                                            icon: @image-url("icons/dots-three.svg");
+                                            size: root.touch ? 44px : 36px;
+                                            clicked => { jam-menu.show-at-window(self.absolute-position.x + self.width - 290px, self.absolute-position.y + self.height); }
+                                            jam-menu := ActionSheet {
+                                                heading: "Escuchando juntos";
+                                                detail: root.jam-people != "" ? root.jam-people : root.jam-status;
+                                                items: [
+                                                    { id: "share", label: "Compartir invitación", icon: @image-url("icons/menu/export.svg"), shown: true },
+                                                    { id: "copy", label: "Copiar invitación", icon: @image-url("icons/menu/link.svg"), shown: true },
+                                                    { id: "qr", label: "Mostrar código QR", icon: @image-url("icons/menu/qr-code.svg"), shown: !jam-box.qr },
+                                                    { id: "control", label: root.jam-all-control ? "Que solo yo pause y salte" : "Dejar que todos pausen y salten", icon: @image-url("icons/menu/users.svg"), shown: root.jam-leads },
+                                                    { id: "leave", label: "Salir de la sala", icon: @image-url("icons/menu/sign-out.svg"), shown: true },
+                                                    { id: "end", label: "Terminar para todos", icon: @image-url("icons/menu/stop-circle.svg"), shown: root.jam-leads && root.jam-people != "" },
+                                                ];
+                                                pick(id) => {
+                                                    if (id == "share") { root.jam-share(); }
+                                                    if (id == "copy") { root.jam-invite(); }
+                                                    if (id == "qr") { jam-box.qr = true; root.jam-show-qr(); }
+                                                    if (id == "control") { root.jam-control-toggled(!root.jam-all-control); }
+                                                    if (id == "leave") { jam-box.qr = false; root.jam-leave(); }
+                                                    if (id == "end") { jam-box.qr = false; root.jam-end(); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.jam-people == "" && !jam-box.qr: HorizontalLayout {
+                                    spacing: Space.sm;
+                                    Button { label: "Compartir"; primary: true; horizontal-stretch: 1; clicked => { root.jam-share(); } }
+                                    Button { label: "Código QR"; horizontal-stretch: 1; clicked => { jam-box.qr = true; root.jam-show-qr(); } }
                                 }
                                 if jam-box.qr: HorizontalLayout {
                                     alignment: center;
@@ -6481,12 +6758,10 @@ export component AppWindow inherits Window {
                                         Image { width: 100%; height: 100%; source: root.jam-qr; image-rendering: pixelated; }
                                     }
                                 }
-                                if jam-box.qr: Text { text: "Apúntale con la cámara del teléfono"; color: Theme.muted; font-size: Font.small; horizontal-alignment: center; }
-                                HorizontalLayout {
+                                if jam-box.qr: HorizontalLayout {
                                     spacing: Space.sm;
-                                    alignment: start;
-                                    Button { label: "Salir"; clicked => { root.jam-leave(); } }
-                                    if root.jam-leads: Button { label: "Terminar para todos"; clicked => { root.jam-end(); } }
+                                    Text { text: "Apúntale con la cámara del teléfono"; color: Theme.muted; font-size: Font.small; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+                                    Button { label: "Ocultar"; clicked => { jam-box.qr = false; } }
                                 }
                             }
                         }
@@ -6605,12 +6880,17 @@ export component AppWindow inherits Window {
             }
 
             // Lyrics: synced to the song when it can be.
-            if root.lyrics-open && !root.queue-open && !root.effects-open: Rectangle {
+            if root.side-kind == 3: Rectangle {
+                clip: true;
                 // As wide as the queue: the layout keeps room for a 340 px panel.
-                min-width: root.panel-fills ? 0px : 340px;
-                max-width: root.panel-fills ? 100000px : 340px;
+                min-width: root.panel-fills ? 0px : root.side-room;
+                max-width: root.panel-fills ? 100000px : root.side-room;
                 horizontal-stretch: root.panel-fills ? 1 : 0;
                 VerticalLayout {
+                    // Its own width all along: it slides, it is never squeezed.
+                    x: root.panel-fills ? 28px * (1 - root.side-arrived) : 0px;
+                    width: root.panel-fills ? parent.width : root.side-width;
+                    opacity: root.side-arrived;
                     padding: Space.lg;
                     spacing: 10px;
                     HorizontalLayout {
@@ -6638,13 +6918,17 @@ export component AppWindow inherits Window {
             }
 
             // Effects drawer: changes apply live (< 10 ms) and persist automatically.
-            if root.effects-open: Rectangle {
+            if root.side-kind == 2: Rectangle {
                 clip: true;
                 min-height: 0px;
-                min-width: root.panel-fills ? 0px : 340px;
-                max-width: root.panel-fills ? 100000px : 340px;
+                min-width: root.panel-fills ? 0px : root.side-room;
+                max-width: root.panel-fills ? 100000px : root.side-room;
                 horizontal-stretch: root.panel-fills ? 1 : 0;
                 VerticalLayout {
+                    // Its own width all along: it slides, it is never squeezed.
+                    x: root.panel-fills ? 28px * (1 - root.side-arrived) : 0px;
+                    width: root.panel-fills ? parent.width : root.side-width;
+                    opacity: root.side-arrived;
                     padding: Space.lg;
                     spacing: 14px;
                     HorizontalLayout {
@@ -7445,6 +7729,15 @@ export component AppWindow inherits Window {
         favorite: root.now-favorite;
         toggle-favorite => { root.toggle-now-favorite(); }
     }
+    }
+
+    // What people send while a song plays, over everything and in nobody's way.
+    if Live.reactions.length > 0: rising := Rectangle {
+        x: root.width - self.width - Space.md;
+        y: root.height * 0.32;
+        width: 132px;
+        height: root.height - self.y - root.inset-bottom - 150px;
+        for r in Live.reactions: Rising { r: r; x: r.side * (parent.width - self.width); travel: rising.height - self.height; }
     }
 
     // A library song on its way to the queue: a card that follows the pointer.

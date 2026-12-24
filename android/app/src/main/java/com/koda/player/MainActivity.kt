@@ -5,6 +5,8 @@ import android.app.NativeActivity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import com.google.zxing.client.android.Intents
+import com.google.zxing.integration.android.IntentIntegrator
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -21,6 +23,7 @@ class MainActivity : NativeActivity() {
     companion object {
         const val REQ_MEDIA_PERMISSIONS = 1001
         const val REQ_RECORD_AUDIO = 1002
+        const val REQ_PICTURE = 1003
     }
 
     private var backCallback: OnBackInvokedCallback? = null
@@ -176,6 +179,58 @@ class MainActivity : NativeActivity() {
         } else {
             KodaBridge.safeOnLibraryPermissionGranted()
         }
+    }
+
+    fun pickPicture() {
+        val pick = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Intent(android.provider.MediaStore.ACTION_PICK_IMAGES).setType("image/*")
+        } else {
+            Intent(Intent.ACTION_GET_CONTENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE)
+        }
+        @Suppress("DEPRECATION")
+        runCatching { startActivityForResult(pick, REQ_PICTURE) }.onFailure { KodaBridge.safeOnPicture("") }
+    }
+
+    fun scanQr() {
+        runCatching {
+            IntentIntegrator(this)
+                .setCaptureActivity(ScanActivity::class.java)
+                .setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
+                .addExtra(Intents.Scan.SHOW_MISSING_CAMERA_PERMISSION_DIALOG, true)
+                .addExtra(Intents.Scan.MISSING_CAMERA_PERMISSION_DIALOG_MESSAGE, "Koda necesita la cámara para leer el código. Puedes permitirla en los ajustes del teléfono, o pegar la invitación.")
+                .setBeepEnabled(false)
+                .initiateScan()
+        }
+    }
+
+    @Deprecated("NativeActivity has no newer way")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == IntentIntegrator.REQUEST_CODE) {
+            IntentIntegrator.parseActivityResult(requestCode, resultCode, data)?.contents?.let { KodaBridge.safeOpenLink("scan:$it") }
+            return
+        }
+        val uri = data?.data
+        if (requestCode != REQ_PICTURE || resultCode != RESULT_OK || uri == null) return
+        Thread { KodaBridge.safeOnPicture(runCatching { copyPicture(uri) }.getOrDefault("")) }.start()
+    }
+
+    /** Upright and at most ~1024 px, whatever its format (HEIC too): the rest of the work is Koda's. */
+    private fun copyPicture(uri: android.net.Uri): String {
+        val file = java.io.File(cacheDir, "picked-picture")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val source = android.graphics.ImageDecoder.createSource(contentResolver, uri)
+            val picture = android.graphics.ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                val shrink = minOf(info.size.width, info.size.height) / 1024
+                if (shrink > 1) decoder.setTargetSampleSize(shrink)
+            }
+            file.outputStream().use { picture.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        } else {
+            contentResolver.openInputStream(uri)!!.use { from -> file.outputStream().use { from.copyTo(it) } }
+        }
+        return file.path
     }
 
     /** Asked only when a visualizer opens: Android needs it for any `Visualizer`. */

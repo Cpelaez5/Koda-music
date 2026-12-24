@@ -284,6 +284,7 @@ Koda es posible gracias al trabajo de los siguientes proyectos y comunidades de 
 - **Exploración y extracción de flujos online**
   - [RustyPipe](https://codeberg.org/ThetaDev/rustypipe) — cliente InnerTube nativo en Rust (`GPL-3.0`).
   - [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor) por *TeamNewPipe* — extractor de flujos multimedia en Android (`GPL-3.0`).
+  - [ZXing Android Embedded](https://github.com/journeyapps/zxing-android-embedded) por *JourneyApps* y [ZXing](https://github.com/zxing/zxing) — lector de códigos QR en Android (`Apache-2.0`).
   - [yt-dlp](https://github.com/yt-dlp/yt-dlp) — resolución de flujos multimedia en escritorio (`Unlicense`).
 - **Criptografía, red e integración del sistema**
   - [ring](https://github.com/briansmith/ring) — primitivas criptográficas `X25519`, `PBKDF2`, `HKDF` y `ChaCha20-Poly1305` para *Koda Connect* (`Apache-2.0 / ISC`).

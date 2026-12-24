@@ -20,6 +20,8 @@ export component Field inherits Rectangle {
     in property <bool> enabled: true;
     in property <InputType> input-type: InputType.text;
     in property <bool> touch;
+    /// At rest. Another one when it sits on a card of this same colour.
+    in property <color> ground: Theme.raised;
     out property <bool> has-focus: input.has-focus;
     callback edited(string);
     callback accepted(string);
@@ -28,7 +30,7 @@ export component Field inherits Rectangle {
     height: root.touch ? 44px : 36px;
     min-width: 96px;
     border-radius: self.height / 2;
-    background: input.has-focus ? Theme.hover : over.has-hover ? Theme.hover : Theme.raised;
+    background: input.has-focus ? Theme.hover : over.has-hover ? Theme.hover : root.ground;
     border-width: 1.5px;
     border-color: input.has-focus ? Theme.accent : transparent;
     animate background, border-color { duration: Motion.fast; easing: Motion.ease-out; }

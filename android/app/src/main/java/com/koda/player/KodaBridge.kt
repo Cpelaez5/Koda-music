@@ -394,6 +394,27 @@ object KodaBridge {
         }.getOrDefault(false)
     }
 
+    /** The system's own picture chooser: Koda only gets the picture chosen, with no permission. */
+    @JvmStatic
+    fun pickPicture(): Boolean {
+        val activity = activityRef?.get() ?: return false
+        activity.runOnUiThread { activity.pickPicture() }
+        return true
+    }
+
+    /** Koda's QR reader, for invitations. */
+    @JvmStatic
+    fun scanQr(): Boolean {
+        val activity = activityRef?.get() ?: return false
+        activity.runOnUiThread { activity.scanQr() }
+        return true
+    }
+
+    fun safeOnPicture(path: String) {
+        ensureNativeLoaded()
+        runCatching { nativeOnPicture(path) }
+    }
+
     /** The system's own "share with" sheet: WhatsApp, Telegram, mail… */
     @JvmStatic
     fun shareText(text: String): Boolean {
@@ -665,6 +686,9 @@ object KodaBridge {
 
     @JvmStatic
     external fun nativeOpenLink(link: String)
+
+    @JvmStatic
+    external fun nativeOnPicture(path: String)
 
     @JvmStatic
     external fun nativeOnBackPressed(): Boolean

@@ -80,7 +80,12 @@ footer .wrap{display:grid;gap:1rem}
 footer nav{display:flex;flex-wrap:wrap;gap:.25rem 1.5rem}footer nav a{padding:.5rem 0}
 .invite{min-height:100dvh;display:grid;place-items:center;padding:2.5rem 1.25rem}
 .invite main{width:min(30rem,100%)}
-.invite .logo{width:64px;margin-bottom:1.75rem}
+.invite .who{display:flex;align-items:center;margin-bottom:1.75rem}
+.invite .logo{width:64px}
+.invite .face{width:72px;height:72px;border-radius:50%;display:grid;place-items:center;background:var(--line);color:var(--text);font-size:2rem;font-weight:700}
+.invite .face[hidden]{display:none}
+.invite .face:not([hidden])+.logo{width:44px;margin-left:-18px;border-radius:12px;box-shadow:0 0 0 5px var(--bg)}
+.invite h1{overflow-wrap:anywhere}
 .invite h1{font-size:clamp(2.1rem,8vw,3rem)}
 .invite p{color:var(--muted);margin:1.1rem 0 1.75rem}
 .invite .btn{width:100%}.invite .btn+.btn{margin-top:.75rem}

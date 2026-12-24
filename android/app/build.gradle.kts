@@ -100,4 +100,6 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.media:media:1.7.0")
+    // Reads invitation QR codes (Apache 2.0, works without Google services).
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 }

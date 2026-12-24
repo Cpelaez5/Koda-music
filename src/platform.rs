@@ -817,11 +817,15 @@ pub fn bring_to_front(_window: &slint::Window) {}
 pub fn register_file_types() {
     use windows_sys::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
     use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+    // A test Koda must not become the one Windows opens music and invitations with.
+    if std::env::var_os("KODA_HOME").is_some() {
+        return;
+    }
     let Ok(exe) = std::env::current_exe() else { return };
     let exe = exe.display().to_string();
     // Once per location (and version of this layout): nothing to do on most launches.
     let marker = crate::paths::data().join("file-types.txt");
-    let stamp = format!("2|{exe}");
+    let stamp = format!("3|{exe}");
     if std::fs::read_to_string(&marker).ok().as_deref() == Some(stamp.as_str()) {
         return;
     }
@@ -858,6 +862,11 @@ pub fn register_file_types() {
         set(&format!("{app}\\SupportedTypes"), Some(&format!(".{ext}")), "");
         set("Software\\Koda\\Capabilities\\FileAssociations", Some(&format!(".{ext}")), PROG_ID);
     }
+    // koda:// links: the button of an invitation's page opens it here.
+    set(&format!("{classes}\\koda"), None, "URL:Koda");
+    set(&format!("{classes}\\koda"), Some("URL Protocol"), "");
+    set(&format!("{classes}\\koda\\DefaultIcon"), None, &icon);
+    set(&format!("{classes}\\koda\\shell\\open\\command"), None, &open);
     // Settings › Default apps lists registered applications.
     set("Software\\Koda\\Capabilities", Some("ApplicationName"), "Koda");
     set("Software\\Koda\\Capabilities", Some("ApplicationDescription"), "Reproductor de música");
