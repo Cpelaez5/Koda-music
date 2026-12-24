@@ -6,6 +6,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- So that the daily look for a new version goes on after restarting the phone. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Being found by another Koda on the wifi, while this phone lets itself be controlled. -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
@@ -69,6 +71,12 @@
                 <data android:scheme="https" android:host="koda-player.pages.dev" android:path="/jam" />
             </intent-filter>
         </activity>
+
+        <!-- Looks for a new version once a day, if the user lets it. -->
+        <service
+            android:name=".VersionJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <service
             android:name=".KodaPlaybackService"

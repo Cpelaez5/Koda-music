@@ -19,6 +19,7 @@ mod island;
 mod library;
 mod links;
 mod lyrics;
+mod mail;
 #[cfg(feature = "voice")]
 mod voice;
 #[cfg(feature = "desktop")]
@@ -195,6 +196,16 @@ struct Settings {
     update_auto: bool,
     update_skipped: String,
     update_last_check: u64,
+    /// The system's notices: all of them, by kind, with sound, without saying what on the lock
+    /// screen, and none between two hours.
+    notices: bool,
+    notices_updates: bool,
+    notices_albums: bool,
+    notices_sound: bool,
+    notices_hide: bool,
+    notices_quiet: bool,
+    notices_from: i32,
+    notices_to: i32,
     /// YouTube Music account: when its lists were last brought in (unix seconds), and the linked
     /// lists the user deleted from Koda (so a sync doesn't bring them back).
     ytm_last_sync: u64,
@@ -307,6 +318,14 @@ impl Default for Settings {
             update_auto: true,
             update_skipped: String::new(),
             update_last_check: 0,
+            notices: true,
+            notices_updates: true,
+            notices_albums: true,
+            notices_sound: true,
+            notices_hide: false,
+            notices_quiet: false,
+            notices_from: 22,
+            notices_to: 8,
             ytm_last_sync: 0,
             ytm_hidden: Vec::new(),
             ytm_lists: Vec::new(),
@@ -816,6 +835,9 @@ impl Track {
             favorite: false,
             stats: SharedString::new(),
             unavailable: false,
+            votable: false,
+            votes: 0,
+            voted: false,
         }
     }
 }
@@ -1181,6 +1203,9 @@ struct App {
     jam_timer: Timer,
     jam_serial: u64,
     jam_pending: Option<relay::Invite>,
+    mail: mail::Mailbox,
+    /// Artists still to ask about in this round: name and channel.
+    mail_asking: Vec<(String, String)>,
     /// The user's picture, and the small copy the others get.
     photo: Option<Image>,
     face: String,
@@ -1327,6 +1352,7 @@ macro_rules! trace {
 }
 
 mod jam_ui;
+mod mail_ui;
 
 /// The id the remote control uses for a PC-local cover: a hash of its art key, so the song's path
 /// never leaves the PC.
@@ -1704,6 +1730,7 @@ impl App {
             #[cfg(feature = "desktop")]
             self.update_system_media();
         }
+        self.mail_art(&key);
         for (shelf, card, home_key) in &self.home_art {
             if *home_key == key {
                 if let Some(model) = self.home_models.get(*shelf) {
@@ -2234,6 +2261,7 @@ impl App {
     fn push_settings(&self) {
         let Some(ui) = self.ui() else { return };
         ui.set_jam_name(self.settings.jam_name.as_str().into());
+        self.push_mail_settings();
         let s = &self.settings;
         ui.set_set_background(s.background);
         ui.set_set_island(s.island);
@@ -2350,6 +2378,10 @@ impl App {
     }
 
     fn setting_bool(&mut self, key: &str, value: bool) {
+        if self.mail_setting(key, value) {
+            self.persist_soon();
+            return self.push_mail_settings();
+        }
         match key {
             "background" => {
                 self.settings.background = value;
@@ -2440,7 +2472,10 @@ impl App {
                 self.apply_accent();
             }
             "auto-save" => self.settings.auto_save_youtube = value,
-            "update-auto" => self.settings.update_auto = value,
+            "update-auto" => {
+                self.settings.update_auto = value;
+                self.push_mail_settings();
+            }
             "connect-enabled" => self.connect_host(value),
             "connect-usb" => {
                 self.settings.connect_usb = value;
@@ -2492,6 +2527,12 @@ impl App {
     }
 
     fn setting_int(&mut self, key: &str, value: i32) {
+        if key == "notices-from" || key == "notices-to" {
+            let hour = value.clamp(0, 23);
+            *(if key == "notices-from" { &mut self.settings.notices_from } else { &mut self.settings.notices_to }) = hour;
+            self.persist_soon();
+            return self.push_mail_settings();
+        }
         if key == "cache-limit" {
             self.settings.cache_limit = value;
             youtube::set_cache_limit(limit_bytes(value));
@@ -2982,6 +3023,7 @@ impl App {
                     ui.set_update_error("".into());
                     ui.set_update_state(2);
                 }
+                self.mail_version(&info.version, &info.notes);
                 self.update_info = Some(info);
             }
             update::Event::Downloading { downloaded, total } => {
@@ -3201,6 +3243,8 @@ impl App {
     fn on_foreground(&mut self) {
         self.in_front = true;
         self.host_used();
+        // What could not be looked for while nobody saw Koda.
+        Timer::single_shot(Duration::from_secs(5), || with_app(App::mail_tick));
         self.update_spectrum();
         if self.big_picture && self.large_art_for.is_none() {
             self.load_large_art();
@@ -3223,6 +3267,7 @@ impl App {
         }
         ui.set_queue_open(false);
         ui.set_effects_open(false);
+        ui.set_mail_open(false);
         ui.set_more_open(false);
         if self.big_picture {
             self.set_big_picture(false);
@@ -3273,6 +3318,10 @@ impl App {
                 } else {
                     ui.set_effects_open(false);
                 }
+                return true;
+            }
+            if ui.get_mail_open() {
+                ui.set_mail_open(false);
                 return true;
             }
             if ui.get_queue_open() {
@@ -6674,6 +6723,9 @@ impl App {
     /// A queue row's menu: "a continuación" and "quitar" move or drop it in the queue itself;
     /// everything else is the song's own menu.
     fn queue_action(&mut self, row: usize, action: &str) {
+        if action == "vote" {
+            return self.jam_votes(row);
+        }
         // «Subir» / «Bajar» one place (menu alternative to dragging; also on the remote queue).
         if matches!(action, "move-up" | "move-down") {
             let to = if action == "move-up" { row.checked_sub(1) } else { Some(row + 1) };
@@ -7779,7 +7831,12 @@ impl App {
         for &index in &self.order.clone() {
             let track = self.queue[index].clone();
             let art = self.art_for(&track.art_key, &track.art);
-            entries.push(track.entry(current == Some(index), art, true));
+            let mut entry = track.entry(current == Some(index), art, true);
+            // In a room by votes, those of the songs that still wait.
+            if let Some((votes, voted)) = self.jam_votes_of(index) {
+                (entry.votable, entry.votes, entry.voted) = (true, votes, voted);
+            }
+            entries.push(entry);
         }
         self.queue_entries.set_vec(entries);
         self.push_queue_at();
@@ -9504,6 +9561,7 @@ impl App {
                 favorite: false,
                 stats: SharedString::new(),
                 unavailable: false,
+                ..Default::default()
             });
         }
         self.remote_queue_art_keys = q_keys;
@@ -10538,6 +10596,8 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             jam_timer: Timer::default(),
             jam_serial: 0,
             jam_pending: None,
+            mail: mail::Mailbox::load(),
+            mail_asking: Vec::new(),
             photo: None,
             face: String::new(),
             risen: Vec::new(),
@@ -10709,8 +10769,11 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             }
         });
     });
+    ui.on_mail_action(|id, action| with_app(|app| app.mail_action(&id, &action)));
+    ui.on_mail_seen(|| with_app(App::mail_seen));
+    ui.on_mail_clear(|| with_app(App::mail_clear));
     ui.on_jam_rename(|name| with_app(|app| app.jam_rename(&name)));
-    ui.on_jam_control_toggled(|on| with_app(|app| app.jam_rules(on)));
+    ui.on_jam_decides(|mode| with_app(|app| app.jam_rules(mode)));
     ui.on_export_playlist(|| with_app(App::export_current_playlist_m3u8));
     ui.on_import_playlist_file(|| with_app(App::import_playlist_from_file));
     ui.on_import_stop(|| with_app(App::stop_spotify_import));
@@ -10783,6 +10846,8 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     // Following the Windows accent: pick up a change made in Windows settings within seconds,
     // and refresh True-Peak Limiter telemetry while Studio PEQ is open.
     let accent_watch = Timer::default();
+    let mail_watch = Timer::default();
+    mail_watch.start(TimerMode::Repeated, Duration::from_secs(15 * 60), || with_app(App::mail_tick));
     accent_watch.start(TimerMode::Repeated, Duration::from_millis(500), || {
         with_app(|app| {
             if let Some(ui) = app.ui() {
@@ -11173,11 +11238,12 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             let shown = if ver.is_empty() { update::VERSION.to_string() } else { ver };
             app.notify(format!("Koda se actualizó a v{shown}"));
         }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let due = now.saturating_sub(app.settings.update_last_check) >= 6 * 3600 || std::env::var_os("KODA_UPDATE_URL").is_some();
-        if app.settings.update_auto && due {
-            Timer::single_shot(Duration::from_secs(3), || with_app(|app| app.check_updates(true)));
+        app.mail.updated(|version| update::is_newer(version, update::VERSION));
+        app.push_mail();
+        if app.settings.update_auto && std::env::var_os("KODA_UPDATE_URL").is_some() {
+            app.settings.update_last_check = 0;
         }
+        Timer::single_shot(Duration::from_secs(20), || with_app(App::mail_tick));
         #[cfg(all(windows, feature = "desktop"))]
         std::thread::spawn(google_login::remove_stale_profiles);
         // A Spotify list that was still coming in when Koda closed goes on.

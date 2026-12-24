@@ -46,6 +46,8 @@ Koda combina la inmediatez y ligereza de un reproductor de escritorio nativo (si
 - **Arranque instantáneo y consumo mínimo**: interfaz nativa renderizada con **Slint 1.18** a altos fotogramas por segundo y binario portable en Windows con el runtime de C++ enlazado estáticamente (sin instalador).
 - **Privacidad *local-first* sin cuentas obligatorias**: cero telemetría, cero rastreadores ocultos; tu biblioteca, favoritos, listas e historial se guardan únicamente en tus dispositivos.
 - **Escuchar juntos por internet**: una sala que se abre con un enlace o un código QR, sin registrarse. Todos oyen lo mismo a la vez y lo que viaja va cifrado de extremo a extremo.
+- **Votos en la sala**: una flecha adelanta la canción que la gente quiere oír y la mitad de los presentes puede saltar la que suena. Quien dirige elige si decide solo, por votos o entre todos.
+- **Avisos**: una campana en Inicio con las versiones nuevas y los discos nuevos de los artistas que sigues, y notificaciones del sistema que se ajustan o se apagan por tipo, sonido y horario.
 - **Ecosistema conectado en tu propia red**: controla tu PC desde el móvil y fusiona tus listas, favoritos, artistas seguidos y estadísticas por Wi-Fi con cifrado autenticado **`ChaCha20-Poly1305`**, sin servidores intermedios ni nubes de terceros.
 
 ---

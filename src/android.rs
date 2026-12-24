@@ -447,6 +447,26 @@ pub fn scan_qr() -> Result<(), String> {
     })
 }
 
+fn call_with_text(method: &'static jni::strings::JNIStr, text: &str) -> Result<(), String> {
+    with_bridge(|env, bridge, _| {
+        let j_text = JString::from_str(env, text).map_err(|e| e.to_string())?;
+        env.call_static_method(bridge, method, jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(j_text.as_ref())]).map(|_| ()).map_err(|e| e.to_string())
+    })
+}
+
+/// A notice of the system, unless Koda is on screen.
+pub fn post_notice(id: &str, kind: &str, title: &str, text: &str) {
+    let _ = call_with_text(jni_str!("postNotice"), &serde_json::json!({"id": id, "kind": kind, "title": title, "text": text}).to_string());
+}
+
+/// How the notices are, and whether to look for new versions once a day with Koda closed.
+pub fn notice_settings(watch: bool, sound: bool, hide: bool, (from, to): (i32, i32)) {
+    let _ = call_with_text(jni_str!("noticeSettings"), &serde_json::json!({"watch": watch, "sound": sound, "hide": hide, "from": from, "to": to}).to_string());
+}
+
+/// Before the id of a notice that was pressed.
+const NOTICE: &str = "notice:";
+
 /// Before what the reader found: whoever scans it already means to go in.
 const SCANNED: &str = "scan:";
 
@@ -720,6 +740,9 @@ static LINK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 pub fn open_waiting_link() {
     with_app(|app| {
         if let Some(link) = LINK.lock().ok().and_then(|mut l| l.take()) {
+            if let Some(id) = link.strip_prefix(NOTICE) {
+                return app.mail_answered(id, "open");
+            }
             match link.strip_prefix(SCANNED) {
                 Some(code) => app.jam_join(code),
                 None if app.jam_invited(&link) => {}

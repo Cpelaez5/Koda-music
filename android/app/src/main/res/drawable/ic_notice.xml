@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Koda's K in one colour: the system paints it. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="256"
+    android:viewportHeight="256">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M113,58a13,13 0,0 1,13 13v92a13,13 0,0 1,-26 0v-92a13,13 0,0 1,13 -13z" />
+    <group
+        android:pivotX="84"
+        android:pivotY="178"
+        android:rotation="-24">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M50,178a34,26 0,1 1,68 0a34,26 0,1 1,-68 0z" />
+    </group>
+    <path
+        android:pathData="M122,136L184,70M134,126L188,188"
+        android:strokeWidth="26"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+</vector>

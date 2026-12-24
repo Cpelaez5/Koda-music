@@ -23,6 +23,10 @@ export struct Entry {
     stats: string,
     /// YouTube took it down: it stays in the list, dimmed.
     unavailable: bool,
+    /// Waiting in a room that goes by votes: how many it has, and whether one is mine.
+    votable: bool,
+    votes: int,
+    voted: bool,
 }
 
 export struct Card {
@@ -94,6 +98,19 @@ export struct Param {
 }
 
 /// One of the YouTube Music account's lists, with whether it comes into Koda.
+/// Something Koda has to tell (a new version, a new record).
+export struct Mail {
+    id: string,
+    /// "update" or "album".
+    kind: string,
+    title: string,
+    text: string,
+    when: string,
+    cover: image,
+    has-cover: bool,
+    unread: bool,
+}
+
 export struct YtmList {
     id: string,
     name: string,
@@ -1448,6 +1465,30 @@ component HeartButton inherits Rectangle {
     }
 }
 
+/// A waiting song's votes in a room: one press votes, another takes it back.
+component VoteButton inherits Rectangle {
+    in property <int> votes;
+    in property <bool> voted;
+    callback toggled();
+    width: Device.touch ? 48px : 44px;
+    height: Device.touch ? 36px : 30px;
+    border-radius: self.height / 2;
+    background: root.voted ? Theme.accent.with-alpha(touch.has-hover ? 0.28 : 0.18) : touch.pressed ? Theme.line : touch.has-hover ? Theme.hover : Theme.raised;
+    animate background { duration: Motion.fast; easing: Motion.ease-out; }
+    transform-scale-x: touch.pressed ? 0.94 : 1;
+    transform-scale-y: touch.pressed ? 0.94 : 1;
+    animate transform-scale-x, transform-scale-y { duration: Motion.instant; easing: Motion.ease-out; }
+    accessible-role: button;
+    accessible-label: (root.voted ? "Quitar tu voto, " : "Votar, ") + root.votes + (root.votes == 1 ? " voto" : " votos");
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.toggled(); } }
+    HorizontalLayout {
+        alignment: center;
+        spacing: 3px;
+        VerticalLayout { alignment: center; Icon { source: @image-url("icons/arrow-up.svg"); width: 14px; height: 14px; tint: root.voted ? Theme.accent : Theme.muted; } }
+        Text { text: root.votes; color: root.voted ? Theme.accent : Theme.muted; font-size: Font.small; font-weight: 600; vertical-alignment: center; }
+    }
+}
+
 /// One option of an `ActionSheet`. `id` is what `pick` reports; "playlists" opens the list picker.
 export struct SheetItem {
     id: string,
@@ -1964,6 +2005,10 @@ component TrackList inherits ListView {
                     animate opacity { duration: Motion.fast; easing: Motion.ease-out; }
                     toggled => { root.action(i, "favorite"); }
                 }
+            }
+            if root.in-queue && entry.votable: VerticalLayout {
+                alignment: center;
+                VoteButton { votes: entry.votes; voted: entry.voted; toggled => { root.action(i, "vote"); } }
             }
             if !root.touch && root.width > 320px: Text { text: entry.duration; color: Theme.faint; vertical-alignment: center; font-size: Font.small; width: 40px; horizontal-alignment: right; }
             // Centred like the heart (a layout ignores y).
@@ -3451,6 +3496,62 @@ component LyricsView inherits Rectangle {
     }
 }
 
+component SettingsTab inherits Pill {
+    callback reveal(length, length);
+    // A moment later: when the page opens nothing has its place yet.
+    property <bool> due: self.selected;
+    changed selected => { root.due = root.selected; }
+    Timer {
+        interval: 120ms;
+        running: root.due;
+        triggered => { root.due = false; root.reveal(root.x, root.x + root.width); }
+    }
+}
+
+/// One notice: a press goes to what it is about; a record also plays from here.
+component MailRow inherits Rectangle {
+    in property <Mail> note;
+    callback act(string);
+    height: box.preferred-height + Space.sm;
+    Rectangle {
+        y: 0;
+        height: box.preferred-height;
+        border-radius: Radius.md;
+        background: area.pressed ? Theme.line : area.has-hover ? Theme.hover : Theme.surface;
+        animate background { duration: Motion.fast; easing: Motion.ease-out; }
+        area := TouchArea { mouse-cursor: pointer; clicked => { root.act("open"); } }
+        box := HorizontalLayout {
+            padding: Space.md;
+            spacing: Space.md;
+            VerticalLayout {
+                alignment: start;
+                if root.note.kind == "update": Image { source: @image-url("icons/koda-256.png"); width: 44px; height: 44px; }
+                if root.note.kind != "update": Cover { width: 44px; height: 44px; source: root.note.cover; has-image: root.note.has-cover; }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: root.note.title; color: Theme.text; font-weight: 600; wrap: word-wrap; horizontal-stretch: 1; }
+                    if root.note.unread: VerticalLayout { padding-top: 6px; alignment: start; Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.accent; } }
+                }
+                if root.note.text != "": Text { text: root.note.text; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                Text { text: root.note.when; color: Theme.faint; font-size: Font.small; }
+                HorizontalLayout {
+                    padding-top: 6px;
+                    spacing: 6px;
+                    alignment: start;
+                    if root.note.kind == "update": Button { label: "Ver novedades"; clicked => { root.act("open"); } }
+                    if root.note.kind == "album": Button { label: "Reproducir"; clicked => { root.act("play"); } }
+                    if root.note.kind == "album": IconButton { icon: @image-url("icons/queue.svg"); size: Device.touch ? 40px : 36px; accessible-role: button; accessible-label: "Añadir a la cola"; clicked => { root.act("enqueue"); } }
+                    IconButton { icon: @image-url("icons/x.svg"); size: Device.touch ? 40px : 36px; glyph: 16px; accessible-role: button; accessible-label: "Quitar aviso"; clicked => { root.act("remove"); } }
+                }
+            }
+        }
+    }
+}
+
 component SettingRow inherits HorizontalLayout {
     in property <string> title;
     in property <string> hint;
@@ -3743,6 +3844,14 @@ component SettingsView inherits PageScroll {
     in property <float> update-progress: -1;
     in property <string> update-error;
     in property <bool> update-auto: true;
+    in property <bool> notices: true;
+    in property <bool> notices-updates: true;
+    in property <bool> notices-albums: true;
+    in property <bool> notices-sound: true;
+    in property <bool> notices-hide;
+    in property <bool> notices-quiet;
+    in property <int> notices-from: 22;
+    in property <int> notices-to: 8;
     callback check-updates();
     callback download-update();
     callback install-update();
@@ -3784,7 +3893,12 @@ component SettingsView inherits PageScroll {
         padding-bottom: Device.touch ? 56px : Space.xxl;
         spacing: 22px;
         alignment: start;
-        Flickable {
+        strip := Flickable {
+            /// A tab opened from elsewhere is brought into view.
+            function reveal(from: length, to: length) {
+                if (from + self.content-x < 0px) { self.content-x = -max(0px, from - 24px); }
+                if (to + self.content-x > self.width) { self.content-x = -min(self.content-width - self.width, to + 24px - self.width); }
+            }
             width: 100%;
             height: 34px;
             content-width: max(self.width, tabs.preferred-width);
@@ -3798,17 +3912,18 @@ component SettingsView inherits PageScroll {
                 height: parent.height;
                 spacing: Space.sm;
                 alignment: start;
-                Pill { y: (parent.height - self.height) / 2; label: "General"; selected: root.tab == 0; clicked => { root.tab = 0; } }
-                Pill { y: (parent.height - self.height) / 2; label: "Cuentas"; selected: root.tab == 10; clicked => { root.tab = 10; } }
-                Pill { y: (parent.height - self.height) / 2; label: "Audio"; selected: root.tab == 9; clicked => { root.tab = 9; } }
-                Pill { y: (parent.height - self.height) / 2; label: "Apariencia"; selected: root.tab == 1; clicked => { root.tab = 1; } }
-                if root.desktop || root.visualizer-available: Pill { y: (parent.height - self.height) / 2; label: "Pantalla completa"; selected: root.tab == 5; clicked => { root.tab = 5; } }
-                Pill { y: (parent.height - self.height) / 2; label: "Biblioteca"; selected: root.tab == 4; clicked => { root.tab = 4; } }
-                Pill { y: (parent.height - self.height) / 2; label: "Almacenamiento"; selected: root.tab == 3; clicked => { root.tab = 3; } }
-                Pill { y: (parent.height - self.height) / 2; label: "Control remoto"; selected: root.tab == 8; clicked => { root.tab = 8; } }
-                if root.desktop: Pill { y: (parent.height - self.height) / 2; label: "Isla dinámica"; selected: root.tab == 2; clicked => { root.tab = 2; } }
-                if root.voice-available: Pill { y: (parent.height - self.height) / 2; label: "Asistente"; selected: root.tab == 6; clicked => { root.tab = 6; } }
-                Pill { y: (parent.height - self.height) / 2; label: "Actualizaciones"; selected: root.tab == 7; clicked => { root.tab = 7; } }
+                SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "General"; selected: root.tab == 0; clicked => { root.tab = 0; } }
+                SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Cuentas"; selected: root.tab == 10; clicked => { root.tab = 10; } }
+                SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Audio"; selected: root.tab == 9; clicked => { root.tab = 9; } }
+                SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Apariencia"; selected: root.tab == 1; clicked => { root.tab = 1; } }
+                if root.desktop || root.visualizer-available: SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Pantalla completa"; selected: root.tab == 5; clicked => { root.tab = 5; } }
+                SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Notificaciones"; selected: root.tab == 11; clicked => { root.tab = 11; } }
+                SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Biblioteca"; selected: root.tab == 4; clicked => { root.tab = 4; } }
+                SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Almacenamiento"; selected: root.tab == 3; clicked => { root.tab = 3; } }
+                SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Control remoto"; selected: root.tab == 8; clicked => { root.tab = 8; } }
+                if root.desktop: SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Isla dinámica"; selected: root.tab == 2; clicked => { root.tab = 2; } }
+                if root.voice-available: SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Asistente"; selected: root.tab == 6; clicked => { root.tab = 6; } }
+                SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Actualizaciones"; selected: root.tab == 7; clicked => { root.tab = 7; } }
             }
         }
         if root.tab == 8: VerticalLayout {
@@ -4218,8 +4333,48 @@ component SettingsView inherits PageScroll {
             }
             SettingRow {
                 title: "Buscar actualizaciones automáticamente";
-                hint: "Comprueba si hay versiones nuevas al iniciar Koda.";
+                hint: "Koda mira de vez en cuando si hay una versión nueva. Nunca se actualiza sin preguntarte.";
                 Switch { checked: root.update-auto; toggled(on) => { root.setting-bool("update-auto", on); } }
+            }
+        }
+        if root.tab == 11: VerticalLayout {
+            spacing: 20px;
+            SettingRow {
+                title: "Notificaciones del sistema";
+                hint: "Con Koda a la vista no salen: basta la campana de Inicio, que lo guarda todo.";
+                Switch { checked: root.notices; toggled(on) => { root.setting-bool("notices", on); } }
+            }
+            if root.notices: SettingRow {
+                title: "Versiones nuevas de Koda";
+                hint: !root.update-auto ? "Para recibirlas, enciende «Buscar actualizaciones automáticamente» en Actualizaciones." : root.desktop ? "Una por versión, con Koda abierta o en la bandeja." : "Una por versión, también con Koda cerrada.";
+                Switch { checked: root.notices-updates; toggled(on) => { root.setting-bool("notices-updates", on); } }
+            }
+            if root.notices: SettingRow {
+                title: "Discos nuevos de tus artistas";
+                hint: "De los artistas que sigues. Koda los busca una vez al día mientras está abierta.";
+                Switch { checked: root.notices-albums; toggled(on) => { root.setting-bool("notices-albums", on); } }
+            }
+            if root.notices: SettingRow {
+                title: "Sonido";
+                Switch { checked: root.notices-sound; toggled(on) => { root.setting-bool("notices-sound", on); } }
+            }
+            if root.notices && !root.desktop: SettingRow {
+                title: "Ocultar en la pantalla bloqueada";
+                hint: "Verás que hay un aviso, pero no de qué es.";
+                Switch { checked: root.notices-hide; toggled(on) => { root.setting-bool("notices-hide", on); } }
+            }
+            if root.notices: SettingRow {
+                title: "Horas de silencio";
+                hint: "Lo que llegue entonces te espera en la campana.";
+                Switch { checked: root.notices-quiet; toggled(on) => { root.setting-bool("notices-quiet", on); } }
+            }
+            if root.notices && root.notices-quiet: HorizontalLayout {
+                spacing: Space.sm;
+                alignment: start;
+                Text { text: "De"; color: Theme.muted; vertical-alignment: center; }
+                Picker { width: 100px; model: ["00:00", "01:00", "02:00", "03:00", "04:00", "05:00", "06:00", "07:00", "08:00", "09:00", "10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00", "17:00", "18:00", "19:00", "20:00", "21:00", "22:00", "23:00"]; current-index: root.notices-from; selected => { root.setting-int("notices-from", self.current-index); } }
+                Text { text: "a"; color: Theme.muted; vertical-alignment: center; }
+                Picker { width: 100px; model: ["00:00", "01:00", "02:00", "03:00", "04:00", "05:00", "06:00", "07:00", "08:00", "09:00", "10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00", "17:00", "18:00", "19:00", "20:00", "21:00", "22:00", "23:00"]; current-index: root.notices-to; selected => { root.setting-int("notices-to", self.current-index); } }
             }
         }
         if root.tab == 6: VoiceSettings {
@@ -5521,6 +5676,20 @@ export component AppWindow inherits Window {
     in property <float> update-progress: -1;
     in property <string> update-error;
     in property <bool> set-update-auto: true;
+    in property <bool> notices: true;
+    in property <bool> notices-updates: true;
+    in property <bool> notices-albums: true;
+    in property <bool> notices-sound: true;
+    in property <bool> notices-hide;
+    in property <bool> notices-quiet;
+    in property <int> notices-from: 22;
+    in property <int> notices-to: 8;
+    in property <[Mail]> mail;
+    in property <int> mail-unread;
+    in-out property <bool> mail-open: false;
+    callback mail-action(string, string);
+    callback mail-seen();
+    callback mail-clear();
     callback check-updates();
     callback download-update();
     callback install-update();
@@ -5629,7 +5798,8 @@ export component AppWindow inherits Window {
     // «Escuchar juntos»: the room this Koda is in.
     in property <bool> jam-on;
     in property <bool> jam-leads;
-    in property <bool> jam-all-control;
+    /// Who decides what plays: 0 whoever leads, 1 the votes, 2 everyone.
+    in property <int> jam-mode;
     in property <string> jam-status;
     in property <string> jam-people;
     in property <string> jam-name;
@@ -5648,7 +5818,7 @@ export component AppWindow inherits Window {
     in property <image> jam-qr;
     callback jam-show-qr();
     callback jam-rename(string);
-    callback jam-control-toggled(bool);
+    callback jam-decides(int);
     in property <string> library-roots;
     in property <color> app-color: #2dd4bf;
     in property <bool> set-windows-accent;
@@ -5843,7 +6013,7 @@ export component AppWindow inherits Window {
     property <bool> small-head: root.tiny || root.bar-cramped || Device.win-height < 640px;
     // The two sides move as one: the sidebar folds while a panel comes in. What a panel shows
     // stays until it is out of sight.
-    /// 0 none, 1 queue, 2 effects, 3 lyrics.
+    /// 0 none, 1 queue, 2 effects, 3 lyrics, 4 notices.
     property <int> side-kind: 0;
     /// The panel's own width, and the room it has right now.
     property <length> side-width: 340px;
@@ -5871,9 +6041,9 @@ export component AppWindow inherits Window {
         let filled = root.panel-fills;
         root.tiny = root.width < Breakpoint.phone;
         root.compact = root.width < Breakpoint.tablet
-            || (!root.tiny && (root.queue-open || root.effects-open || root.lyrics-open) && !(root.queue-open && root.queue-compact && !root.effects-open) && root.width < Breakpoint.wide-with-panel);
+            || (!root.tiny && (root.queue-open || root.effects-open || root.lyrics-open || root.mail-open) && !(root.queue-open && root.queue-compact && !root.effects-open) && root.width < Breakpoint.wide-with-panel);
         let sidebar = root.tiny ? 0px : root.compact ? 64px : 228px;
-        let panel-open = root.queue-open || root.effects-open || root.lyrics-open;
+        let panel-open = root.queue-open || root.effects-open || root.lyrics-open || root.mail-open;
         // The queue folded to its rail of covers is narrow: no need to shrink anything for it.
         let rail = root.queue-open && !root.effects-open && root.queue-compact && !root.tiny;
         // Too narrow for the list and a side panel together: the panel takes the content's place
@@ -5884,7 +6054,7 @@ export component AppWindow inherits Window {
         if (panel-open) {
             side-out.running = false;
             root.side-width = panel;
-            root.side-kind = root.effects-open ? 2 : root.queue-open ? 1 : 3;
+            root.side-kind = root.effects-open ? 2 : root.queue-open ? 1 : root.lyrics-open ? 3 : 4;
         } else if (filled || root.side-time == 0ms) {
             root.side-kind = 0;
         } else if (root.side-kind > 0) {
@@ -5893,10 +6063,21 @@ export component AppWindow inherits Window {
         root.side-target = panel-open && !root.panel-fills ? panel : 0px;
     }
     changed width => { root.update-layout(); Device.win-width = self.width; }
-    changed queue-open => { root.update-layout(); }
-    changed lyrics-open => { root.update-layout(); }
+    changed queue-open => { if (root.queue-open) { root.mail-open = false; } root.update-layout(); }
+    changed lyrics-open => { if (root.lyrics-open) { root.mail-open = false; } root.update-layout(); }
+    changed mail-open => {
+        if (root.mail-open) {
+            root.queue-open = false;
+            root.effects-open = false;
+            if (root.lyrics-open) { root.lyrics-open = false; root.lyrics-toggled(false); }
+        } else {
+            // Unread marks stay while the panel is open: they say what is new.
+            root.mail-seen();
+        }
+        root.update-layout();
+    }
     changed queue-compact => { root.update-layout(); }
-    changed effects-open => { root.update-layout(); }
+    changed effects-open => { if (root.effects-open) { root.mail-open = false; } root.update-layout(); }
     init => {
         root.update-layout();
         Ticker.active = self.playing;
@@ -6148,7 +6329,7 @@ export component AppWindow inherits Window {
                             // rigid row caps the width of the whole column below it (the results
                             // took two thirds of the screen).
                             property <bool> fills-bar: root.tiny && root.page == "youtube";
-                            property <length> fixed: Device.win-width < 380px ? 136px : root.tiny ? 172px : root.bar-cramped ? 170px : root.bar-narrow ? 220px : 320px;
+                            property <length> fixed: Device.win-width < 380px ? 116px : root.tiny ? (root.page == "home" ? 140px : 172px) : root.bar-cramped ? 170px : root.bar-narrow ? 220px : 320px;
                             horizontal-stretch: self.fills-bar ? 1 : 0;
                             y: (parent.height - self.height) / 2;
                             min-width: self.fills-bar ? 120px : self.fixed;
@@ -6170,6 +6351,24 @@ export component AppWindow inherits Window {
                             accessible-role: button;
                             accessible-label: "¿Qué está sonando?";
                             clicked => { Hear.open(); }
+                        }
+                        if root.page == "home" && !root.connect-remote-active: IconButton {
+                            icon: @image-url("icons/bell.svg");
+                            size: root.touch ? 40px : 36px;
+                            y: (parent.height - self.height) / 2;
+                            active: root.mail-open;
+                            accessible-role: button;
+                            accessible-label: root.mail-unread > 0 ? "Avisos, " + root.mail-unread + " sin leer" : "Avisos";
+                            clicked => { root.mail-open = !root.mail-open; }
+                            if root.mail-unread > 0: Rectangle {
+                                x: parent.width / 2 + 2px;
+                                y: 4px;
+                                width: max(16px, count.preferred-width + 8px);
+                                height: 16px;
+                                border-radius: 8px;
+                                background: Theme.accent;
+                                count := Text { text: root.mail-unread > 9 ? "9+" : root.mail-unread; color: Theme.on-accent; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                            }
                         }
                         if root.action-label != "": Button {
                             // Icon only below desktop width, so the title keeps its room.
@@ -6472,6 +6671,14 @@ export component AppWindow inherits Window {
                         update-progress: root.update-progress;
                         update-error: root.update-error;
                         update-auto: root.set-update-auto;
+                        notices: root.notices;
+                        notices-updates: root.notices-updates;
+                        notices-albums: root.notices-albums;
+                        notices-sound: root.notices-sound;
+                        notices-hide: root.notices-hide;
+                        notices-quiet: root.notices-quiet;
+                        notices-from: root.notices-from;
+                        notices-to: root.notices-to;
                         check-updates => { root.check-updates(); }
                         download-update => { root.download-update(); }
                         install-update => { root.install-update(); }
@@ -6726,7 +6933,9 @@ export component AppWindow inherits Window {
                                                     { id: "share", label: "Compartir invitación", icon: @image-url("icons/menu/export.svg"), shown: true },
                                                     { id: "copy", label: "Copiar invitación", icon: @image-url("icons/menu/link.svg"), shown: true },
                                                     { id: "qr", label: "Mostrar código QR", icon: @image-url("icons/menu/qr-code.svg"), shown: !jam-box.qr },
-                                                    { id: "control", label: root.jam-all-control ? "Que solo yo pause y salte" : "Dejar que todos pausen y salten", icon: @image-url("icons/menu/users.svg"), shown: root.jam-leads },
+                                                    { id: "votes", label: "Decidir la cola por votos", icon: @image-url("icons/menu/arrow-up.svg"), shown: root.jam-leads && root.jam-mode != 1 },
+                                                    { id: "all", label: "Que todos ordenen, pausen y salten", icon: @image-url("icons/menu/users.svg"), shown: root.jam-leads && root.jam-mode != 2 },
+                                                    { id: "alone", label: "Decidir solo yo", icon: @image-url("icons/menu/push-pin.svg"), shown: root.jam-leads && root.jam-mode != 0 },
                                                     { id: "leave", label: "Salir de la sala", icon: @image-url("icons/menu/sign-out.svg"), shown: true },
                                                     { id: "end", label: "Terminar para todos", icon: @image-url("icons/menu/stop-circle.svg"), shown: root.jam-leads && root.jam-people != "" },
                                                 ];
@@ -6734,7 +6943,9 @@ export component AppWindow inherits Window {
                                                     if (id == "share") { root.jam-share(); }
                                                     if (id == "copy") { root.jam-invite(); }
                                                     if (id == "qr") { jam-box.qr = true; root.jam-show-qr(); }
-                                                    if (id == "control") { root.jam-control-toggled(!root.jam-all-control); }
+                                                    if (id == "votes") { root.jam-decides(1); }
+                                                    if (id == "all") { root.jam-decides(2); }
+                                                    if (id == "alone") { root.jam-decides(0); }
                                                     if (id == "leave") { jam-box.qr = false; root.jam-leave(); }
                                                     if (id == "end") { jam-box.qr = false; root.jam-end(); }
                                                 }
@@ -6914,6 +7125,38 @@ export component AppWindow inherits Window {
                         seek(t) => { root.seek(t); }
                     }
                     if root.lyrics-source != "": Text { text: "Letra: " + root.lyrics-source; color: Theme.faint; font-size: Font.small; }
+                }
+            }
+
+            // Notices: what happened while nobody was looking.
+            if root.side-kind == 4: Rectangle {
+                clip: true;
+                min-height: 0px;
+                min-width: root.panel-fills ? 0px : root.side-room;
+                max-width: root.panel-fills ? 100000px : root.side-room;
+                horizontal-stretch: root.panel-fills ? 1 : 0;
+                VerticalLayout {
+                    x: root.panel-fills ? 28px * (1 - root.side-arrived) : 0px;
+                    width: root.panel-fills ? parent.width : root.side-width;
+                    opacity: root.side-arrived;
+                    padding: Space.lg;
+                    spacing: 14px;
+                    HorizontalLayout {
+                        spacing: Space.xs;
+                        Text { text: "Avisos"; color: Theme.text; font-size: Font.headline; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                        if root.mail.length > 0: Button { label: "Vaciar"; y: (parent.height - self.height) / 2; clicked => { root.mail-clear(); } }
+                        IconButton { icon: @image-url("icons/gear-six.svg"); accessible-role: button; accessible-label: "Ajustes de notificaciones"; clicked => { root.settings-tab = 11; if (root.panel-fills) { root.go-tab("settings"); } else { root.navigate("settings"); } } }
+                        IconButton { icon: @image-url("icons/x.svg"); clicked => { root.mail-open = false; } }
+                    }
+                    if root.mail.length == 0: Text { text: "No hay avisos. Aquí verás las versiones nuevas de Koda y los discos nuevos de los artistas que sigues."; color: Theme.muted; wrap: word-wrap; }
+                    if root.mail.length > 0: ListView {
+                        vertical-stretch: 1;
+                        for note in root.mail: MailRow {
+                            note: note;
+                            act(what) => { root.mail-action(note.id, what); }
+                        }
+                    }
+                    if root.mail.length == 0: Rectangle { vertical-stretch: 1; }
                 }
             }
 
@@ -7417,14 +7660,14 @@ export component AppWindow inherits Window {
             HorizontalLayout {
                 padding-left: Space.xs;
                 padding-right: Space.xs;
-                TabItem { icon: @image-url("icons/house.svg"); label: "Inicio"; selected: !root.more-open && !root.panel-fills && (root.page == "home" || root.page == "youtube" || root.page == "mood"); clicked => { root.go-tab("home"); } }
+                TabItem { icon: @image-url("icons/house.svg"); label: "Inicio"; selected: !root.more-open && (!root.panel-fills || root.side-kind == 4) && (root.page == "home" || root.page == "youtube" || root.page == "mood"); clicked => { root.go-tab("home"); } }
                 TabItem { icon: @image-url("icons/music-notes.svg"); label: "Biblioteca"; selected: !root.more-open && !root.panel-fills && (root.in-library || root.library-detail); clicked => { root.go-tab(root.library-page); } }
                 TabItem { icon: @image-url("icons/playlist.svg"); label: "Listas"; selected: !root.more-open && !root.panel-fills && (root.page == "playlists" || root.page == "playlist" || root.page == "smart-list"); clicked => { root.go-tab("playlists"); } }
                 // (No YouTube tab: Inicio searches YouTube Music.)
                 TabItem {
                     icon: @image-url("icons/dots-three.svg");
                     label: "Más";
-                    selected: root.more-open || root.panel-fills || root.page == "stats" || root.page == "settings";
+                    selected: root.more-open || (root.panel-fills && root.side-kind != 4) || root.page == "stats" || root.page == "settings";
                     clicked => { root.more-open = !root.more-open; }
                 }
             }
@@ -7953,6 +8196,7 @@ export component AppWindow inherits Window {
     /// Phone navigation: a tab (or sheet entry) closes the sheet and any full-screen panel.
     function go-tab(page: string) {
         root.more-open = false;
+        root.mail-open = false;
         root.effects-open = false;
         root.queue-open = false;
         if (root.lyrics-open) { root.lyrics-open = false; root.lyrics-toggled(false); }

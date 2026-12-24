@@ -479,24 +479,21 @@ pub fn check_async(silent: bool, skipped: String, on_event: impl Fn(Event) + Sen
     std::thread::Builder::new()
         .name("koda-update-check".into())
         .spawn(move || {
+            // Every check ends in an event: without one no other could begin.
             if silent && manifest_url().is_none() {
-                return;
+                return on_event(Event::UpToDate);
             }
             match check_blocking() {
                 Ok(Some(info)) if is_newer(&info.version, VERSION) => {
                     if silent && !skipped.is_empty() && info.version == skipped {
-                        return;
+                        return on_event(Event::UpToDate);
                     }
                     on_event(Event::Available(info));
                 }
                 Ok(_) => {
                     on_event(Event::UpToDate);
                 }
-                Err(error) => {
-                    if !silent {
-                        on_event(Event::Error(error));
-                    }
-                }
+                Err(error) => on_event(if silent { Event::UpToDate } else { Event::Error(error) }),
             }
         })
         .ok();

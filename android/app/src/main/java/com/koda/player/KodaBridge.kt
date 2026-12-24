@@ -402,6 +402,25 @@ object KodaBridge {
         return true
     }
 
+    /** With Koda on screen its own bell is enough. */
+    fun inView() = activityRef?.get()?.onScreen == true
+
+    @JvmStatic
+    fun postNotice(json: String) {
+        val ctx = appContext ?: return
+        if (inView()) return
+        runCatching {
+            val notice = org.json.JSONObject(json)
+            Notices.show(ctx, notice.getString("id"), notice.getString("kind"), notice.getString("title"), notice.getString("text"))
+        }
+    }
+
+    @JvmStatic
+    fun noticeSettings(json: String) {
+        val ctx = appContext ?: return
+        runCatching { Notices.settings(ctx, org.json.JSONObject(json)) }
+    }
+
     /** Koda's QR reader, for invitations. */
     @JvmStatic
     fun scanQr(): Boolean {

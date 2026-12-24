@@ -282,6 +282,7 @@ impl App {
                     jam.people.push(who.clone());
                 }
                 self.jam_show_face(Some(&who));
+                self.jam_settle();
             }
             E::Left(who) => {
                 jam.people.retain(|p| *p != who);
@@ -289,6 +290,7 @@ impl App {
                 jam.paces.remove(&who);
                 let name = jam.name(&who);
                 self.notify(format!("{name} salió de la sala"));
+                self.jam_settle();
             }
             E::Leader(who) => {
                 let before = std::mem::replace(&mut jam.leader, who);
@@ -314,6 +316,7 @@ impl App {
                 let (Some(ask), Some(time)) = (Ask::received(&text), jam.relay.time()) else { return };
                 let new_name = matches!(ask, Ask::Name(_)) && jam.room.name(&from).is_none();
                 if jam.room.apply(ask, &from, false, time) {
+                    jam.room.settle(&jam.people, time);
                     let name = jam.name(&from);
                     self.jam_keep();
                     self.jam_show();
@@ -396,21 +399,62 @@ impl App {
         }
     }
 
+    /// Who is here changed: maybe the votes to skip are enough now.
+    fn jam_settle(&mut self) {
+        self.render_queue();
+        let Some(jam) = self.jam.as_mut().filter(|j| j.leads()) else { return };
+        let Some(time) = jam.relay.time() else { return };
+        if jam.room.settle(&jam.people, time) {
+            self.jam_keep();
+            self.jam_show();
+        }
+    }
+
+    /// Votes of the song in a place of the queue, and whether one is mine, if it can be voted.
+    /// Alone there is nobody to agree with.
+    pub(crate) fn jam_votes_of(&self, place: usize) -> Option<(i32, bool)> {
+        let jam = self.jam.as_ref().filter(|j| j.room.rules.by_votes && j.people.len() > 1)?;
+        let song = jam.room.songs.get(place)?;
+        jam.room.waits(song.id)?;
+        Some((song.votes.len() as i32, song.votes.contains(&jam.me)))
+    }
+
+    /// The arrow of a waiting song: votes for it, or takes the vote back.
+    pub(crate) fn jam_votes(&mut self, row: usize) {
+        let Some(jam) = &self.jam else { return };
+        if let Some(song) = jam.room.songs.get(row) {
+            let (id, up) = (song.id, !song.votes.contains(&jam.me));
+            self.jam_ask(Ask::Vote { id, up });
+        }
+    }
+
     /// The same, for what only some may do.
     fn jam_control(&mut self, ask: Ask) {
         let Some(jam) = &self.jam else { return };
         if !jam.leads() && !jam.room.rules.all_control {
             let name = jam.name(&jam.leader);
-            return self.notify(format!("La sala la dirige {name}"));
+            let votes = jam.room.rules.by_votes && matches!(ask, Ask::Move { .. } | Ask::Play(_));
+            return self.notify(if votes { "La cola va por votos: usa la flecha de la canción".into() } else { format!("La sala la dirige {name}") });
         }
         self.jam_ask(ask);
     }
 
-    pub(crate) fn jam_rules(&mut self, all_control: bool) {
+    /// Who decides what plays: 0 whoever leads, 1 the votes, 2 everyone.
+    pub(crate) fn jam_rules(&mut self, mode: i32) {
         let Some(jam) = self.jam.as_mut().filter(|j| j.leads()) else { return };
-        jam.room.rules.all_control = all_control;
+        jam.room.rules.all_control = mode == 2;
+        jam.room.rules.by_votes = mode == 1;
+        jam.room.skip_votes.clear();
         self.jam_keep();
-        self.push_jam();
+        self.jam_show();
+        self.notify(
+            match mode {
+                1 => "La cola va por votos",
+                2 => "Todos pueden ordenar, pausar y saltar",
+                _ => "Solo tú ordenas, pausas y saltas",
+            }
+            .into(),
+        );
     }
 
     // ---- what the user presses. Each says whether a room took it --------------------------------
@@ -422,9 +466,10 @@ impl App {
             return true;
         }
         let songs: Vec<_> = tracks.iter().take(25).map(|t| self.track_to_remote_spec(t)).collect();
-        let n = songs.len();
+        let jumps = next && (jam.leads() || jam.room.rules.all_control);
+        let n = if jam.room.rules.by_votes && !jumps { songs.iter().filter(|s| jam.room.waiting_like(s).is_none()).count() } else { songs.len() };
         self.jam_ask(Ask::Add { songs, next });
-        self.notify(format!("{} en la sala", count(n, "canción añadida", "canciones añadidas")));
+        self.notify(if n == 0 { "Ya estaba en la cola: tiene tu voto".into() } else { format!("{} en la sala", count(n, "canción añadida", "canciones añadidas")) });
         true
     }
 
@@ -455,8 +500,14 @@ impl App {
     }
 
     pub(crate) fn jam_skips(&mut self) -> bool {
-        let Some(current) = self.jam.as_ref().map(|j| j.room.current) else { return false };
-        if let Some(id) = current {
+        let Some(jam) = &self.jam else { return false };
+        if let Some(id) = jam.room.current {
+            if jam.room.rules.by_votes && !jam.leads() {
+                let up = !jam.room.skip_votes.contains(&jam.me);
+                self.jam_ask(Ask::VoteSkip { id, up });
+                self.notify(if up { "Votaste por saltar esta canción" } else { "Quitaste tu voto para saltar" }.into());
+                return true;
+            }
             self.jam_control(Ask::Skip(id));
         }
         true
@@ -785,10 +836,13 @@ impl App {
         ui.set_jam_on(true);
         ui.global::<Live>().set_on(jam.inside);
         ui.set_jam_leads(jam.leads());
-        ui.set_jam_all_control(jam.room.rules.all_control);
+        ui.set_jam_mode(if jam.room.rules.all_control { 2 } else { jam.room.rules.by_votes as i32 });
         let status = match (jam.inside, jam.lost) {
             (false, _) => "Entrando…".to_string(),
             (true, true) => "Sin conexión. Reintentando…".into(),
+            (true, false) if !jam.room.skip_votes.is_empty() => {
+                format!("Saltar: {} de {} votos", jam.room.skip_votes.len(), Room::enough(jam.people.len()))
+            }
             (true, false) if jam.held => "En pausa solo para ti".into(),
             (true, false) => {
                 let others: Vec<String> = jam.people.iter().filter(|p| **p != jam.me).map(|p| jam.name(p)).collect();

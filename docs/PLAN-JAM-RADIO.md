@@ -301,7 +301,8 @@ de quien dirige, o de todos si lo permite. Falta el punto medio: que el grupo de
 - **Compatibilidad:** una Koda anterior no entiende los votos; en una sala mixta ve el orden que resulta,
   pero no puede votar.
 
-Orden: votos en la cola y para saltar primero (sala); las peticiones, junto con la Radio.
+Hecho en la 0.4.4: votos en la cola y para saltar, en la sala (`room.rs`). Con dos personas basta un voto
+para saltar (la mitad). Las peticiones llegan junto con la Radio.
 
 ### Listas de la comunidad (pedido y aprobado el 23 de diciembre de 2026)
 

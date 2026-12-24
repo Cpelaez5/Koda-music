@@ -756,6 +756,56 @@ pub fn share(_window: &slint::Window, _title: &str, _text: &str, _link: &str) ->
     Err("no share menu here".into())
 }
 
+/// A notice of the system. `answered` gets the notice's id and what was pressed: "open" or "later".
+/// It works while Koda runs, in the tray too; afterwards Windows only opens Koda.
+#[cfg(windows)]
+pub fn toast(id: &str, title: &str, text: &str, update: bool, sound: bool, answered: impl Fn(String, String) + Send + 'static) {
+    use windows::core::{IInspectable, Interface, Ref, HSTRING};
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::{ToastActivatedEventArgs, ToastNotification, ToastNotificationManager};
+    thread_local! {
+        // Dropped, it would no longer say that it was pressed.
+        static SHOWN: std::cell::RefCell<Vec<ToastNotification>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let xml = toast_xml(title, text, update, sound);
+    let id = id.to_string();
+    let show = || -> windows::core::Result<()> {
+        let document = XmlDocument::new()?;
+        document.LoadXml(&HSTRING::from(xml))?;
+        let toast = ToastNotification::CreateToastNotification(&document)?;
+        toast.Activated(&TypedEventHandler::new(move |_, args: Ref<IInspectable>| {
+            let pressed = args.ok()?.cast::<ToastActivatedEventArgs>()?.Arguments()?.to_string();
+            answered(id.clone(), pressed);
+            Ok(())
+        }))?;
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?.Show(&toast)?;
+        SHOWN.with_borrow_mut(|shown| {
+            shown.push(toast);
+            if shown.len() > 20 {
+                shown.remove(0);
+            }
+        });
+        Ok(())
+    };
+    if let Err(error) = show() {
+        eprintln!("notice: {error}");
+    }
+}
+
+/// Titles come from outside (a record's name): as text, never as part of the document.
+#[cfg(windows)]
+fn toast_xml(title: &str, text: &str, update: bool, sound: bool) -> String {
+    let plain = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let buttons = if update { "<action content=\"Ver novedades\" arguments=\"open\"/><action content=\"Más tarde\" arguments=\"later\"/>" } else { "<action content=\"Ver\" arguments=\"open\"/>" };
+    let audio = if sound { "" } else { "<audio silent=\"true\"/>" };
+    format!(
+        "<toast launch=\"open\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual><actions>{buttons}</actions>{audio}</toast>",
+        plain(title),
+        plain(text)
+    )
+}
+
 /// Receives what later launches send (see `first_instance`), on a thread of its own.
 #[cfg(windows)]
 pub fn listen_for_instances(received: impl Fn(String) + Send + 'static) {

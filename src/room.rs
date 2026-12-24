@@ -20,6 +20,9 @@ pub struct Song {
     /// Who added it (their fingerprint in the room).
     pub by: String,
     pub song: RemoteTrackSpec,
+    /// Who wants to hear it soon, whoever added it among them.
+    #[serde(default)]
+    pub votes: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -30,11 +33,15 @@ pub struct Rules {
     pub all_control: bool,
     /// One song of each person at a time, instead of by order of arrival.
     pub turns: bool,
+    /// The waiting songs go by votes, and half of those present skip one. A Koda from before this
+    /// does not say it: there, nobody would count them.
+    #[serde(default)]
+    pub by_votes: bool,
 }
 
 impl Default for Rules {
     fn default() -> Self {
-        Self { all_add: true, all_control: false, turns: true }
+        Self { all_add: true, all_control: false, turns: true, by_votes: true }
     }
 }
 
@@ -51,6 +58,8 @@ pub struct Room {
     pub rules: Rules,
     /// (fingerprint, name) of everyone who has been here.
     pub names: Vec<(String, String)>,
+    /// Who wants the current song over.
+    pub skip_votes: Vec<String>,
     next_id: u64,
 }
 
@@ -68,6 +77,9 @@ pub enum Ask {
     Skip(u64),
     Pause(bool),
     Seek(f64),
+    Vote { id: u64, up: bool },
+    /// Enough is enough with the song that has this id.
+    VoteSkip { id: u64, up: bool },
 }
 
 impl Ask {
@@ -93,6 +105,28 @@ fn clean_song(song: RemoteTrackSpec) -> Option<RemoteTrackSpec> {
     Some(song)
 }
 
+fn voters(who: Vec<String>) -> Vec<String> {
+    who.into_iter().take(MAX_PEOPLE).map(|w| sanitize_str(&w, 16)).collect()
+}
+
+/// Adds or takes away a person's vote. Says whether it changed.
+fn cast(votes: &mut Vec<String>, who: &str, up: bool) -> bool {
+    let place = votes.iter().position(|v| v == who);
+    match place {
+        None if up => votes.push(who.into()),
+        Some(place) if !up => drop(votes.remove(place)),
+        _ => return false,
+    }
+    true
+}
+
+pub fn same_song(a: &RemoteTrackSpec, b: &RemoteTrackSpec) -> bool {
+    match (&a.yt_id, &b.yt_id) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.title.to_lowercase() == b.title.to_lowercase() && a.artist.to_lowercase() == b.artist.to_lowercase(),
+    }
+}
+
 fn known_picture(url: &str) -> bool {
     let Some((host, _)) = url.strip_prefix("https://").and_then(|rest| rest.split_once('/')) else { return false };
     host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
@@ -106,7 +140,8 @@ impl Room {
             return None;
         }
         room.songs.truncate(MAX_SONGS);
-        room.songs = room.songs.into_iter().filter_map(|s| Some(Song { song: clean_song(s.song)?, by: sanitize_str(&s.by, 16), id: s.id })).collect();
+        room.songs = room.songs.into_iter().filter_map(|s| Some(Song { song: clean_song(s.song)?, by: sanitize_str(&s.by, 16), id: s.id, votes: voters(s.votes) })).collect();
+        room.skip_votes = voters(room.skip_votes);
         room.names.truncate(MAX_PEOPLE);
         for (who, name) in &mut room.names {
             *who = sanitize_str(who, 16);
@@ -138,6 +173,63 @@ impl Room {
         self.position = 0.0;
         self.at = time + LEAD_TIME;
         self.playing = self.current.is_some();
+        self.skip_votes.clear();
+    }
+
+    fn skip(&mut self, place: usize, time: f64) {
+        if place + 1 < self.songs.len() {
+            self.start(place + 1, time);
+        } else {
+            // The end of the list: silent until someone adds more.
+            self.current = None;
+            self.playing = false;
+            self.skip_votes.clear();
+        }
+    }
+
+    /// The song's place among the waiting ones, if it is one of them.
+    pub fn waits(&self, id: u64) -> Option<usize> {
+        self.place(id)?.checked_sub(self.waiting())
+    }
+
+    pub fn waiting_like(&self, song: &RemoteTrackSpec) -> Option<u64> {
+        self.songs[self.waiting()..].iter().find(|s| same_song(&s.song, song)).map(|s| s.id)
+    }
+
+    /// Votes that make a song be over, with so many people here: half of them.
+    pub fn enough(people: usize) -> usize {
+        people.div_ceil(2).max(1)
+    }
+
+    /// Counts the votes to skip of those who are here. Says whether anything changed.
+    pub fn settle(&mut self, present: &[String], time: f64) -> bool {
+        let before = self.skip_votes.len();
+        self.skip_votes.retain(|v| present.contains(v));
+        if self.rules.by_votes && !self.skip_votes.is_empty() && self.skip_votes.len() >= Self::enough(present.len()) {
+            if let Some(now) = self.now() {
+                self.skip(now, time);
+                return true;
+            }
+        }
+        self.skip_votes.len() != before
+    }
+
+    /// After a vote the song goes past those with fewer (or lets those with more go by). The others
+    /// keep the order they had, and the next one stays: it is already being prepared.
+    fn resettle(&mut self, mut place: usize) {
+        let first = self.waiting() + 1;
+        if place < first {
+            return;
+        }
+        let votes = |room: &Self, i: usize| room.songs[i].votes.len();
+        while place > first && votes(self, place - 1) < votes(self, place) {
+            self.songs.swap(place - 1, place);
+            place -= 1;
+        }
+        while place + 1 < self.songs.len() && votes(self, place + 1) > votes(self, place) {
+            self.songs.swap(place, place + 1);
+            place += 1;
+        }
     }
 
     /// Where the waiting songs begin. With none playing, all of them have played.
@@ -181,23 +273,41 @@ impl Room {
                 let first = self.waiting();
                 let waiting = self.songs[first..].iter().filter(|s| s.by == from).count();
                 let room = MAX_SONGS.saturating_sub(self.songs.len());
+                // Asking for what already waits is a vote for it.
+                let votes = self.rules.by_votes && !(next && control);
+                let mut voted = false;
+                let mut songs = songs;
+                if votes {
+                    songs.retain(|song| {
+                        let Some(place) = self.waiting_like(song).and_then(|id| self.place(id)) else { return true };
+                        if cast(&mut self.songs[place].votes, from, true) {
+                            self.resettle(place);
+                            voted = true;
+                        }
+                        false
+                    });
+                }
                 let most = if leads { room } else { room.min(MAX_WAITING.saturating_sub(waiting)) };
                 let new: Vec<Song> = songs
                     .into_iter()
                     .take(most)
                     .map(|song| {
                         self.next_id += 1;
-                        Song { id: self.next_id, by: from.into(), song }
+                        Song { id: self.next_id, by: from.into(), song, votes: vec![from.into()] }
                     })
                     .collect();
                 if new.is_empty() {
-                    return false;
+                    return voted;
                 }
                 if next && control {
                     self.songs.splice(first..first, new);
                 } else {
+                    let had_next = votes && self.current.is_some() && first < self.songs.len();
                     self.songs.extend(new);
-                    self.take_turns(first);
+                    self.take_turns(first + usize::from(had_next));
+                    if votes {
+                        self.songs[first + usize::from(had_next)..].sort_by_key(|s| std::cmp::Reverse(s.votes.len()));
+                    }
                 }
                 // Nothing was playing (or everything had played): it starts.
                 if self.current.is_none() {
@@ -223,12 +333,18 @@ impl Room {
             }
             Ask::Skip(id) => {
                 let Some(place) = self.now().filter(|_| control && self.current == Some(id)) else { return false };
-                if place + 1 < self.songs.len() {
-                    self.start(place + 1, time);
-                } else {
-                    // The end of the list: silent until someone adds more.
-                    self.current = None;
-                    self.playing = false;
+                self.skip(place, time);
+            }
+            Ask::Vote { id, up } => {
+                let Some(place) = self.waits(id).and_then(|_| self.place(id)).filter(|_| self.rules.by_votes) else { return false };
+                if !cast(&mut self.songs[place].votes, from, up) {
+                    return false;
+                }
+                self.resettle(place);
+            }
+            Ask::VoteSkip { id, up } => {
+                if !self.rules.by_votes || self.current != Some(id) || !cast(&mut self.skip_votes, from, up) {
+                    return false;
                 }
             }
             Ask::Pause(pause) => {
@@ -274,9 +390,77 @@ mod tests {
         room.songs.iter().map(|s| s.song.title.as_str()).collect()
     }
 
+    fn by_turns() -> Room {
+        Room { rules: Rules { by_votes: false, ..Rules::default() }, ..Room::default() }
+    }
+    fn id(room: &Room, title: &str) -> u64 {
+        room.songs.iter().find(|s| s.song.title == title).unwrap().id
+    }
+
+    #[test]
+    fn votes_bring_a_song_forward_but_never_before_the_next() {
+        let mut room = Room::default();
+        room.apply(add(&["1", "2", "3", "4", "5"]), "ana", true, 0.0);
+        let (one, two, five) = (id(&room, "1"), id(&room, "2"), id(&room, "5"));
+        assert!(room.apply(Ask::Vote { id: five, up: true }, "luis", false, 1.0));
+        assert_eq!(titles(&room), ["1", "2", "5", "3", "4"]);
+        assert!(!room.apply(Ask::Vote { id: five, up: true }, "luis", false, 1.0), "one vote each");
+        assert!(!room.apply(Ask::Vote { id: one, up: true }, "luis", false, 1.0), "it is playing");
+        // The next one can be voted, and stays where it is.
+        assert!(room.apply(Ask::Vote { id: two, up: true }, "luis", false, 1.0));
+        assert_eq!(titles(&room), ["1", "2", "5", "3", "4"]);
+        // What whoever leads put by hand stays when another song is voted.
+        room.apply(Ask::Move { id: id(&room, "4"), after: Some(five) }, "ana", true, 1.0);
+        assert!(room.apply(Ask::Vote { id: five, up: false }, "luis", false, 1.0));
+        assert_eq!(titles(&room), ["1", "2", "5", "4", "3"]);
+        room.rules.by_votes = false;
+        assert!(!room.apply(Ask::Vote { id: five, up: true }, "luis", false, 1.0));
+    }
+
+    #[test]
+    fn asking_for_a_song_that_waits_votes_for_it() {
+        let mut room = Room::default();
+        room.apply(add(&["1", "2", "3", "4"]), "ana", true, 0.0);
+        assert!(room.apply(add(&["4"]), "luis", false, 1.0));
+        assert_eq!(titles(&room), ["1", "2", "4", "3"]);
+        assert!(!room.apply(add(&["4"]), "luis", false, 1.0));
+        // The one playing can be asked for again, and a new one goes behind those with more votes.
+        assert!(room.apply(add(&["1", "l"]), "luis", false, 1.0));
+        assert_eq!(titles(&room)[..3], ["1", "2", "4"]);
+        assert_eq!(room.songs.len(), 6);
+    }
+
+    #[test]
+    fn half_of_those_present_skip_a_song() {
+        let people = |who: &[&str]| who.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let mut room = Room::default();
+        room.apply(add(&["1", "2"]), "ana", true, 0.0);
+        let one = room.current.unwrap();
+        let skip = Ask::VoteSkip { id: one, up: true };
+        assert!(room.apply(skip.clone(), "luis", false, 1.0));
+        assert!(!room.settle(&people(&["ana", "luis", "eva"]), 1.0));
+        assert_eq!(room.current, Some(one));
+        // Whoever votes and leaves no longer counts.
+        assert!(room.settle(&people(&["ana", "eva", "leo"]), 1.0) && room.skip_votes.is_empty());
+        room.apply(skip.clone(), "luis", false, 1.0);
+        room.apply(skip, "eva", false, 1.0);
+        assert!(room.settle(&people(&["ana", "luis", "eva"]), 2.0));
+        assert_eq!((room.now(), room.skip_votes.len()), (Some(1), 0));
+        // A late vote for the song before does nothing.
+        assert!(!room.apply(Ask::VoteSkip { id: one, up: true }, "luis", false, 2.0));
+    }
+
+    #[test]
+    fn a_room_led_by_an_older_koda_has_no_votes() {
+        let mut json = serde_json::to_value(Room::default()).unwrap();
+        json["rules"].as_object_mut().unwrap().remove("by_votes");
+        json.as_object_mut().unwrap().remove("skip_votes");
+        assert!(!Room::received(&serde_json::to_vec(&json).unwrap()).unwrap().rules.by_votes);
+    }
+
     #[test]
     fn the_first_song_starts_and_people_take_turns() {
-        let mut room = Room::default();
+        let mut room = by_turns();
         assert!(room.apply(add(&["a1", "a2", "a3"]), "ana", true, 100.0));
         assert_eq!((room.now(), room.playing, room.at), (Some(0), true, 100.0 + LEAD_TIME));
         assert!(room.apply(add(&["l1"]), "luis", false, 110.0));
@@ -287,7 +471,7 @@ mod tests {
 
     #[test]
     fn guests_ask_only_for_what_they_may() {
-        let mut room = Room::default();
+        let mut room = by_turns();
         room.apply(add(&["a1", "a2"]), "ana", true, 0.0);
         room.apply(add(&["l1"]), "luis", false, 0.0);
         let (a2, l1) = (room.songs[2].id, room.songs[1].id);

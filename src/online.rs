@@ -224,6 +224,11 @@ pub fn artist(id: String, done: impl FnOnce(Result<ArtistPage, String>) + Send +
     if let Some(page) = cached_artist(&id) {
         return done(Ok(page));
     }
+    artist_now(id, done)
+}
+
+/// The same, asked to YouTube Music whatever is saved.
+pub fn artist_now(id: String, done: impl FnOnce(Result<ArtistPage, String>) + Send + 'static) {
     run(
         async move {
             let yt = youtube::get()?;

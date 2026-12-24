@@ -29,6 +29,10 @@ class MainActivity : NativeActivity() {
     private var backCallback: OnBackInvokedCallback? = null
     private var hadAudioPermission: Boolean = false
 
+    @Volatile
+    var onScreen = false
+        private set
+
     override fun onCreate(savedInstanceState: Bundle?) {
         KodaBridge.attachActivity(this)
         hadAudioPermission = KodaBridge.hasAudioPermission()
@@ -75,6 +79,11 @@ class MainActivity : NativeActivity() {
 
     /** An invitation («koda://jam#…») opened from the web page or a QR code. Koda asks before going in. */
     private fun openLink(from: Intent?) {
+        from?.getStringExtra(Notices.EXTRA)?.let { id ->
+            from.removeExtra(Notices.EXTRA)
+            if (from.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) KodaBridge.safeOpenLink("notice:$id")
+            return
+        }
         val link = from?.data ?: return
         val old = from.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
         from.data = null
@@ -90,6 +99,7 @@ class MainActivity : NativeActivity() {
 
     override fun onResume() {
         super.onResume()
+        onScreen = true
         KodaBridge.attachActivity(this)
         ViewCompat.requestApplyInsets(window.decorView)
         KodaBridge.safeOnResume()
@@ -102,6 +112,7 @@ class MainActivity : NativeActivity() {
 
     override fun onStop() {
         super.onStop()
+        onScreen = false
         // Release decoded UI cover textures & sleep spectrum/shaders when Koda goes to background.
         KodaBridge.safeOnTrimMemory(20)
     }
