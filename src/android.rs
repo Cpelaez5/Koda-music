@@ -807,7 +807,7 @@ pub fn open_waiting_link() {
                 return app.mail_answered(id, "open");
             }
             match link.strip_prefix(SCANNED) {
-                Some(code) => app.jam_join(code),
+                Some(code) => app.scanned(code),
                 None if app.jam_invited(&link) => {}
                 None => app.notify("Esta invitación no está completa. Pide que te la manden otra vez".into()),
             }

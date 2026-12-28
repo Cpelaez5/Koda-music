@@ -2,10 +2,11 @@
 mod android;
 mod art;
 mod audio_out;
-#[cfg(feature = "desktop")]
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 mod backup;
 mod brand;
 mod connect;
+mod copy;
 mod dsp;
 mod engine;
 mod follow;
@@ -1213,6 +1214,7 @@ struct App {
     jam_pending: Option<relay::Invite>,
     mail: mail::Mailbox,
     pals: friends_ui::Pals,
+    copies: copy_ui::Copies,
     /// Artists still to ask about in this round: name and channel.
     mail_asking: Vec<(String, String)>,
     /// The user's picture, and the small copy the others get.
@@ -1365,6 +1367,7 @@ macro_rules! trace {
 mod jam_ui;
 mod mail_ui;
 mod friends_ui;
+mod copy_ui;
 
 /// The id the remote control uses for a PC-local cover: a hash of its art key, so the song's path
 /// never leaves the PC.
@@ -3293,6 +3296,7 @@ impl App {
         ui.set_mail_open(false);
         ui.set_friends_open(false);
         ui.set_more_open(false);
+        ui.set_link_open(false);
         if self.big_picture {
             self.set_big_picture(false);
         }
@@ -3324,6 +3328,14 @@ impl App {
             }
             if ui.get_tools_open() {
                 ui.set_tools_open(false);
+                return true;
+            }
+            if ui.get_link_open() {
+                match ui.get_link_step() {
+                    0 => ui.set_link_open(false),
+                    2 => ui.set_link_step(1),
+                    _ => ui.set_link_step(0),
+                }
                 return true;
             }
             if self.big_picture && ui.get_effects_open() && ui.get_effects_page() >= 0 {
@@ -8560,9 +8572,9 @@ impl App {
         ui.set_set_connect_enabled(self.settings.connect_enabled);
         ui.set_set_connect_usb(self.settings.connect_usb);
         let port = self.connect_server.as_ref().map_or(connect::DEFAULT_TCP_PORT, |s| s.port());
-        let ip = connect::local_lan_ip()
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "127.0.0.1".into());
+        let lan = connect::local_lan_ip();
+        self.push_pair_code(&ui, lan.map(|ip| format!("{ip}:{port}")), &store.pin);
+        let ip = lan.map(|v| v.to_string()).unwrap_or_else(|| "127.0.0.1".into());
         #[allow(unused_mut)]
         let mut where_ = format!("{ip}:{port}");
         #[cfg(feature = "desktop")]
@@ -9134,7 +9146,9 @@ impl App {
                     let n = rows.len();
                     app.connect_hosts.set_vec(rows);
                     app.push_connect();
-                    if n == 0 {
+                    // The sheet says it in its place, and a notice would cover its main button.
+                    if app.ui().is_some_and(|ui| ui.get_link_open()) {
+                    } else if n == 0 {
                         app.notify("No encontré ningún equipo. Comprueba que Koda esté abierto allí con el control remoto activado, y en la misma red".into());
                     } else {
                         app.notify(count(n, "equipo encontrado", "equipos encontrados"));
@@ -10378,7 +10392,6 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     let mini = MiniPlayer::new()?;
     #[cfg(feature = "desktop")]
     let tray = Tray::new()?;
-    #[cfg(feature = "desktop")]
     backup::apply(&paths::config());
     let mut settings = Settings::load();
     // Same values the engine will use (old saved values are migrated by clamped()).
@@ -10660,6 +10673,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             jam_pending: None,
             mail: mail::Mailbox::load(),
             pals: Default::default(),
+            copies: Default::default(),
             mail_asking: Vec::new(),
             photo: None,
             face: String::new(),
@@ -10849,6 +10863,16 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     pals.on_copy(|password| with_app(|app| app.pals_copy(&password)));
     pals.on_restore(|text, password| with_app(|app| app.pals_restore(&text, &password)));
     ui.on_jam_ask_friend(|| with_app(App::give_room));
+    let safe = ui.global::<Safe>();
+    safe.on_start(|| with_app(App::copy_start));
+    safe.on_show(|on| with_app(|app| app.copy_show(on)));
+    safe.on_safe(|| with_app(App::copy_safe));
+    safe.on_send(|take| with_app(|app| app.copy_send(true, take)));
+    safe.on_stop(|| with_app(App::copy_stop));
+    safe.on_find(|text| with_app(|app| app.copy_find(&text)));
+    safe.on_forget_found(|| with_app(App::copy_forget_found));
+    safe.on_restore(|i| with_app(|app| app.copy_restore(i as usize)));
+    Timer::single_shot(Duration::from_millis(1800), || with_app(App::copy_load));
     Timer::single_shot(Duration::from_millis(1500), || with_app(App::pals_load));
     ui.on_jam_rename(|name| with_app(|app| app.jam_rename(&name)));
     ui.on_jam_decides(|mode| with_app(|app| app.jam_rules(mode)));

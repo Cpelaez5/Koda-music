@@ -11,6 +11,7 @@ Runs on Cloudflare's free plan (one Durable Object per room or mailbox). Koda le
     npx wrangler dev            # on this computer, port 8787
     node test/room.mjs          # the tests, against it
     node test/box.mjs
+    node test/copy.mjs
     node test/push.mjs          # starts its own
     npx wrangler deploy
 
@@ -85,3 +86,25 @@ looks in the mailbox and opens it there. It is woken once, until it comes back.
 `GET /push` is the public half of the key (VAPID, RFC 8292). The relay makes the pair by itself the
 first time and keeps it: there is nothing to set up, and no account with Google. Turning the notices
 off, or taking Koda off the phone, forgets the address.
+
+## Copies
+
+«Tu Koda» (`src/copy.js`, and `src/copy.rs` in the app): a person's lists, history, followed artists,
+settings and friends, to have them back on another device.
+
+- The app makes a key of 128 random bits and shows it as twelve words (BIP-39, Spanish) or as a code
+  to scan. It never leaves the user's devices. Three things come from it, each by its own HMAC-SHA256:
+  the key that seals the copy (ChaCha20-Poly1305), the secret that opens its place here, and from that
+  secret its address (SHA-256). None of them gives away another, nor the key.
+- `GET /copy/<address>`: the copies there are, `[{n, at, device}]`. `GET …?n=<n>`: one of them.
+  `PUT`: a new one, base64, up to 6 MB. `DELETE`: all of them. Always with `X-Koda-Copy: <secret>`.
+- `PUT` names its device with `X-Koda-Device`, a number that only tells this person's devices apart.
+  Only one device keeps the copy; another gets `409` until it says `X-Koda-Take: 1`.
+- The last copy of each day and device is kept, up to four, so a mistake can be undone and a device
+  that takes over does not erase what the one before left. A copy
+  that nobody renews nor reads in 400 days is erased.
+- What this server can know: that someone has a copy, its size (rounded up to 32 KB by the app) and
+  when it is renewed. Not what is in it, nor whose it is. It keeps no address of anyone.
+- It could refuse to answer, or answer with an older copy. It cannot make one up or change one: the
+  app would not open it.
+- There is no way to recover a lost key. That is the price of nobody else being able to open it.

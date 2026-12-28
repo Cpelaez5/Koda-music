@@ -35,19 +35,26 @@ fn without_device(settings: &str) -> Option<String> {
 
 /// Writes the copy to `to`.
 pub fn save(config: &Path, to: &Path) -> Result<(), String> {
+    std::fs::write(to, text(config)?).map_err(|e| e.to_string())
+}
+
+/// The copy itself.
+pub fn text(config: &Path) -> Result<String, String> {
     let mut files = std::collections::BTreeMap::new();
     for name in FILES {
         let Ok(text) = std::fs::read_to_string(config.join(name)) else { continue };
         let text = if name == "settings.json" { without_device(&text).unwrap_or_default() } else { text };
         files.insert(name.to_string(), text);
     }
-    let json = serde_json::to_vec(&Copy { koda: VERSION, files }).map_err(|e| e.to_string())?;
-    std::fs::write(to, json).map_err(|e| e.to_string())
+    serde_json::to_string(&Copy { koda: VERSION, files }).map_err(|e| e.to_string())
 }
 
 fn read(from: &Path) -> Result<Copy, String> {
-    let bytes = std::fs::read(from).map_err(|e| e.to_string())?;
-    let copy: Copy = serde_json::from_slice(&bytes).map_err(|_| "ese archivo no es una copia de Koda".to_string())?;
+    parse(&std::fs::read(from).map_err(|e| e.to_string())?)
+}
+
+fn parse(bytes: &[u8]) -> Result<Copy, String> {
+    let copy: Copy = serde_json::from_slice(bytes).map_err(|_| "ese archivo no es una copia de Koda".to_string())?;
     if copy.koda > VERSION {
         return Err("esa copia es de un Koda más nuevo; actualiza primero".into());
     }
@@ -58,6 +65,26 @@ fn read(from: &Path) -> Result<Copy, String> {
         }
     }
     Ok(copy)
+}
+
+/// One of the files of a copy.
+pub fn part(text: &str, name: &str) -> Option<String> {
+    parse(text.as_bytes()).ok()?.files.remove(name)
+}
+
+/// Leaves only the settings of a copy ready for the next start. `false`: it has none. The volume
+/// stays as it is here: another device's could leave this one silent.
+pub fn prepare_settings(config: &Path, text: &str) -> bool {
+    let map = |text: String| serde_json::from_str::<Map<String, Value>>(&text).ok();
+    let Some(mut settings) = part(text, "settings.json").and_then(map) else { return false };
+    let here = std::fs::read_to_string(config.join("settings.json")).ok().and_then(map).unwrap_or_default();
+    match here.get("volume") {
+        Some(volume) => drop(settings.insert("volume".into(), volume.clone())),
+        None => drop(settings.remove("volume")),
+    }
+    let Ok(settings) = serde_json::to_string(&settings) else { return false };
+    let only = Copy { koda: VERSION, files: [("settings.json".to_string(), settings)].into() };
+    serde_json::to_vec(&only).is_ok_and(|json| std::fs::write(waiting(config), json).is_ok())
 }
 
 /// Checks a copy and leaves it ready for the next start.
@@ -137,6 +164,15 @@ mod tests {
         prepare(&b, &b.join("antes-de-restaurar.koda")).unwrap();
         apply(&b);
         assert_eq!(std::fs::read_to_string(b.join("playlists.json")).unwrap(), "[]");
+
+        // Only the settings, and not the volume.
+        std::fs::write(b.join("settings.json"), r#"{"volume":70.0,"theme":"b"}"#).unwrap();
+        assert!(prepare_settings(&b, r#"{"koda":1,"files":{"settings.json":"{\"volume\":0.0,\"theme\":\"a\"}","playlists.json":"[1]"}}"#));
+        apply(&b);
+        let settings: Value = serde_json::from_str(&std::fs::read_to_string(b.join("settings.json")).unwrap()).unwrap();
+        assert_eq!((settings["volume"].as_f64(), settings["theme"].as_str()), (Some(70.0), Some("a")));
+        assert_eq!(std::fs::read_to_string(b.join("playlists.json")).unwrap(), "[]");
+        assert!(!prepare_settings(&b, r#"{"koda":1,"files":{}}"#));
 
         std::fs::write(&file, "not a copy").unwrap();
         assert!(prepare(&b, &file).is_err());

@@ -44,7 +44,8 @@ Tu música y la música en línea en un solo lugar, gratis, sin cuenta obligator
 Koda combina la inmediatez y ligereza de un reproductor de escritorio nativo (sin Electron, sin WebView y sin telemetría) con exploración musical online y una **aplicación nativa para Android** que comparte el mismo núcleo en Rust:
 
 - **Arranque instantáneo y consumo mínimo**: interfaz nativa renderizada con **Slint 1.18** a altos fotogramas por segundo y binario portable en Windows con el runtime de C++ enlazado estáticamente (sin instalador).
-- **Privacidad *local-first* sin cuentas obligatorias**: cero telemetría, cero rastreadores ocultos; tu biblioteca, favoritos, listas e historial se guardan únicamente en tus dispositivos.
+- **Privacidad *local-first* sin cuentas obligatorias**: cero telemetría, cero rastreadores ocultos; tu biblioteca, favoritos, listas e historial se guardan únicamente en tus dispositivos, salvo que actives «Tu Koda».
+- **Tu Koda, para no perder nada**: si quieres, Koda guarda una copia de tus listas, estadísticas, artistas, ajustes y amigos para recuperarla en otro equipo. Se cifra antes de salir con una clave de 12 palabras que solo tienes tú: ni el servidor ni nadie más puede abrirla.
 - **Escuchar juntos por internet**: una sala que se abre con un enlace o un código QR, sin registrarse, con reacciones y mensajes que flotan mientras suena la música. Todos oyen lo mismo a la vez y lo que viaja va cifrado de extremo a extremo.
 - **Amigos, sin cuentas**: agrégalos con un enlace o un código QR, recomiéndales canciones, discos y listas, respóndeles con una reacción o unas palabras, e invítalos a tu sala. Lo que se mandan va cifrado de extremo a extremo y el servidor lo borra al entregarlo, o a los 30 días.
 - **Votos en la sala**: una flecha adelanta la canción que la gente quiere oír y la mitad de los presentes puede saltar la que suena. Quien dirige elige si decide solo, por votos o entre todos.
@@ -113,7 +114,7 @@ Koda combina la inmediatez y ligereza de un reproductor de escritorio nativo (si
   <img src="docs/screenshots/juntos.webp" width="100%" alt="Una sala de Koda con dos personas" />
 </p>
 
-- **Crea una sala desde la cola** e invita con el menú de compartir del sistema, copiando el enlace o con un código QR. Quien entra no necesita cuenta.
+- **Crea una sala desde la cola**, o en el móvil desde el botón junto a reproducir, e invita con el menú de compartir del sistema, copiando el enlace o con un código QR. Quien entra no necesita cuenta.
 - **Todos oyen lo mismo a la vez**, aunque estén en países distintos: cada Koda reproduce la canción por su cuenta y solo viajan la cola y el reloj. Koda no emite ni guarda audio.
 - **Cada uno añade canciones**, y quien dirige decide si los demás pueden pausar y saltar. Al salir, tu cola te espera como estaba.
 - **Cifrado de extremo a extremo** con `ChaCha20-Poly1305`: la clave viaja en la parte del enlace que nunca llega al servidor, que no puede leer nombres, canciones ni mensajes. Sí ve, como cualquier servidor, las direcciones IP que se conectan.
@@ -139,7 +140,7 @@ Koda combina la inmediatez y ligereza de un reproductor de escritorio nativo (si
 </p>
 
 - **Koda Connect, control remoto y sincronización bidireccional por Wi-Fi**:
-  - **Descubrimiento automático** en red local (`UDP multicast 239.255.75.79:41871`) o conexión directa por IP:puerto.
+  - **Descubrimiento automático** en red local (`UDP multicast 239.255.75.79:41871`), escaneando el código QR del otro equipo o conexión directa por IP:puerto.
   - **Modo Control Remoto**: maneja desde Android la reproducción, pausa, salto de pista, posición, volumen, aleatorio y repetición de Koda en Windows con estado y carátula en vivo.
   - **Sincronización sin pérdidas**: fusiona de forma idempotente **Mis favoritos**, **listas de reproducción**, **artistas seguidos** e **historial/estadísticas de escucha** entre PC y móvil (eliminando rutas locales privadas para que cada dispositivo resuelva las pistas por huella de metadatos o identificador).
   - **Criptografía de extremo a extremo**: emparejamiento por **PIN aleatorio de 6 dígitos** + **`X25519` ECDH** + **`PBKDF2-HMAC-SHA256` (`210 000` iteraciones)** + **`HKDF-SHA256`** + **`ChaCha20-Poly1305` AEAD**, protección anti-replay y restricción estricta a redes privadas RFC1918/LAN. Documentado en [`docs/SECURITY-CONNECT.md`](docs/SECURITY-CONNECT.md).
@@ -292,6 +293,7 @@ Koda es posible gracias al trabajo de los siguientes proyectos y comunidades de 
   - [yt-dlp](https://github.com/yt-dlp/yt-dlp) — resolución de flujos multimedia en escritorio (`Unlicense`).
 - **Criptografía, red e integración del sistema**
   - [ring](https://github.com/briansmith/ring) — primitivas criptográficas `X25519`, `PBKDF2`, `HKDF` y `ChaCha20-Poly1305` para *Koda Connect* (`Apache-2.0 / ISC`).
+  - [bip39](https://github.com/rust-bitcoin/rust-bip39) (`CC0-1.0`) y [flate2](https://github.com/rust-lang/flate2-rs) (`MIT` / `Apache-2.0`) — las palabras de la clave y la compresión de «Tu Koda».
   - [souvlaki](https://github.com/Sinono3/souvlaki), [Tokio](https://tokio.rs/), [ureq](https://github.com/algesten/ureq), [OkHttp](https://square.github.io/okhttp/) y [AndroidX Media](https://developer.android.com/jetpack/androidx/releases/media) — controles multimedia del sistema y transporte asíncrono (`MIT` / `Apache-2.0`).
 
 ---

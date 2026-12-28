@@ -20,13 +20,42 @@ impl App {
         self.persist_soon();
     }
 
+    /// The code another phone reads instead of typing the address and the PIN. It says nothing that
+    /// is not written next to it, and is only shown where the PIN is.
+    pub(crate) fn push_pair_code(&self, ui: &AppWindow, addr: Option<String>, pin: &str) {
+        thread_local!(static SHOWN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+        let text = addr.filter(|_| self.settings.connect_enabled).map(|addr| pair_code(&addr, pin)).unwrap_or_default();
+        SHOWN.with_borrow_mut(|shown| {
+            if *shown != text {
+                let image = if text.is_empty() { None } else { jam_ui::qr(&text) };
+                ui.set_connect_has_code(image.is_some());
+                ui.set_connect_code(image.unwrap_or_default());
+                *shown = text;
+            }
+        });
+    }
+
+    /// What Koda's own camera read: a device to control or an invitation. A device is only taken
+    /// from here, never from a link: no web page may choose who this phone obeys.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn scanned(&mut self, text: &str) {
+        match read_pair_code(text) {
+            Some((addr, pin)) => self.connect_pair(addr, pin),
+            None if self.copy_scanned(text) => {}
+            None => self.jam_join(text),
+        }
+    }
+
     /// Whether a new device may pair now. A PC stays at home; a phone goes to cafés: only while its
     /// PIN is on screen.
     pub(crate) fn pin_on_screen(&self) -> bool {
         if cfg!(not(target_os = "android")) {
             return true;
         }
-        self.in_front && self.view == View::Settings && self.ui().is_some_and(|ui| ui.get_settings_tab() == 8)
+        self.in_front
+            && self.ui().is_some_and(|ui| {
+                self.view == View::Settings && ui.get_settings_tab() == 8 || ui.get_link_open() && ui.get_link_step() == 5
+            })
     }
 
     /// Someone is using this phone from another one (or it plays, or it is in front): it stays
@@ -76,5 +105,38 @@ impl App {
                 })
             });
         });
+    }
+}
+
+const PAIR: &str = "koda-equipo:";
+
+fn pair_code(addr: &str, pin: &str) -> String {
+    format!("{PAIR}{addr}/{pin}")
+}
+
+/// The address (only one of a home network) and the PIN.
+fn read_pair_code(text: &str) -> Option<(String, String)> {
+    let (addr, pin) = text.trim().strip_prefix(PAIR)?.split_once('/')?;
+    let addr = connect::normalize_addr(addr).ok()?;
+    (pin.len() == 6 && pin.bytes().all(|b| b.is_ascii_digit())).then(|| (addr.to_string(), pin.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pair_code_is_read_back_and_nothing_else_is() {
+        let code = pair_code("192.168.1.50:8976", "012345");
+        assert_eq!(read_pair_code(&code), Some(("192.168.1.50:8976".into(), "012345".into())));
+        for bad in [
+            "", "koda-equipo:", "koda-equipo:192.168.1.50:8976", "192.168.1.50:8976/012345",
+            "koda-equipo:8.8.8.8:8976/012345", "koda-equipo:example.com:80/012345",
+            "koda-equipo:192.168.1.50:8976/01234", "koda-equipo:192.168.1.50:8976/01234a",
+            "koda-equipo:192.168.1.50:8976/0123456", "koda-equipo:192.168.1.50:99999/012345",
+            "https://koda-player.pages.dev/jam#koda-equipo:192.168.1.50:8976/012345",
+        ] {
+            assert_eq!(read_pair_code(bad), None, "{bad}");
+        }
     }
 }

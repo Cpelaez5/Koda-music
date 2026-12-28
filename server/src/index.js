@@ -1,13 +1,16 @@
 // Koda's relay: passes messages between the people of a room and keeps the last state of the room
 // for whoever arrives late. Everything inside a message is encrypted by the apps with a key that
 // is only in the invitation link, so this server cannot read it. It also keeps a mailbox for each
-// person who has friends: sealed messages wait there until they are fetched. The protocol is in
+// person who has friends: sealed messages wait there until they are fetched. And the copy of their
+// Koda for whoever wants one (copy.js). The protocol is in
 // README.md.
 
 import { DurableObject } from "cloudflare:workers";
+import { toCopy } from "./copy.js";
 import { signer, wake } from "./push.js";
 
 export { Signer } from "./push.js";
+export { Copy } from "./copy.js";
 
 const MAX_PEOPLE = 32;
 const MAX_MESSAGE = 64 * 1024;
@@ -37,6 +40,8 @@ export default {
 		const path = new URL(request.url).pathname;
 		const box = path.match(/^\/box\/([0-9a-f]{32})$/)?.[1];
 		if (box) return toBox(request, env, box);
+		const copy = path.match(/^\/copy\/([0-9a-f]{64})$/)?.[1];
+		if (copy) return toCopy(request, env, copy);
 		// The key with which the phones ask to be woken by this relay and by nobody else.
 		if (path === "/push") return new Response(await signer(env).key());
 		const room = path.match(/^\/room\/([0-9a-f]{64})$/)?.[1];

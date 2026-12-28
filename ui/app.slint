@@ -2950,6 +2950,9 @@ component StatsView inherits PageScroll {
 // Inicio: titled rows of cards, one under the other (recently played, followed artists,
 // "Porque te gusta…", discoveries, favourites). Each row scrolls sideways on its own.
 component HomeView inherits PageScroll {
+    /// Nothing here yet and no copy being kept: what the user had elsewhere can be brought.
+    in property <bool> can-recover;
+    callback recover();
     /// Shelves whose cards exist: the first ones with the page, the rest one per frame or so.
     /// All at once, opening Inicio stopped everything for half a second.
     property <int> built: 2;
@@ -3043,6 +3046,12 @@ component HomeView inherits PageScroll {
                 spacing: 6px;
                 Text { text: "Tu inicio se arma con lo que escuchas"; color: Theme.text; font-size: Font.headline; font-weight: 700; }
                 Text { text: root.hint; color: Theme.muted; wrap: word-wrap; }
+                // Someone who comes from another device should not have to look for it.
+                if root.can-recover: HorizontalLayout {
+                    padding-top: Space.sm;
+                    alignment: start;
+                    Button { label: "Recuperar mi Koda"; ground: Theme.surface; clicked => { root.recover(); } }
+                }
             }
         }
         for shelf[s] in root.shelves: VerticalLayout {
@@ -3746,6 +3755,519 @@ component AskCard inherits Rectangle {
     }
 }
 
+/// One line of `LinkSheet`: what it is, what happens when it is pressed, and whether it is the one in use.
+component LinkRow inherits Rectangle {
+    in property <image> icon;
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> selected;
+    in property <bool> chevron;
+    in property <bool> enabled: true;
+    callback clicked();
+    height: 60px;
+    border-radius: Radius.md;
+    background: area.pressed ? Theme.hover : root.selected ? Theme.accent.with-alpha(0.12) : Theme.surface;
+    animate background { duration: Motion.fast; easing: Motion.ease-out; }
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-action-default => { root.clicked(); }
+    area := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: Space.md;
+        padding-right: Space.md;
+        spacing: Space.md;
+        VerticalLayout {
+            alignment: center;
+            Image { source: root.icon; width: 24px; height: 24px; colorize: root.selected ? Theme.accent : Theme.text; }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+            Text { text: root.title; color: Theme.text; font-weight: 600; overflow: elide; }
+            if root.detail != "": Text { text: root.detail; color: Theme.muted; font-size: Font.small; overflow: elide; }
+        }
+        if root.selected || root.chevron: VerticalLayout {
+            alignment: center;
+            Image { source: root.selected ? @image-url("icons/check.svg") : @image-url("icons/caret-right.svg"); width: root.selected ? 20px : 16px; height: self.width; colorize: root.selected ? Theme.accent : Theme.muted; }
+        }
+    }
+}
+
+/// What each step of `LinkSheet` is written in: it comes in from the side it was asked for.
+component LinkStep inherits VerticalLayout {
+    property <bool> here: Perf.low;
+    spacing: Space.md;
+    opacity: self.here ? 1 : 0;
+    animate opacity { duration: Motion.base; easing: Motion.ease-out; }
+    Timer { interval: 16ms; running: !root.here; triggered => { root.here = true; } }
+}
+
+/// Where it sounds, at a glance: this phone, another device or a room. It opens `LinkSheet`.
+component LinkButton inherits VerticalLayout {
+    in property <bool> room;
+    in property <bool> remote;
+    in property <bool> there-phone;
+    in property <color> tint: Theme.muted;
+    callback clicked();
+    alignment: center;
+    IconButton {
+        icon: root.room ? @image-url("icons/users.svg") : root.remote && !root.there-phone ? @image-url("icons/desktop.svg") : @image-url("icons/device-mobile.svg");
+        size: 40px;
+        tint: root.tint;
+        active: root.room || root.remote;
+        accessible-role: button;
+        accessible-label: "Escuchar juntos y dispositivos";
+        clicked => { root.clicked(); }
+    }
+}
+
+component LinkHead inherits HorizontalLayout {
+    in property <string> title;
+    in property <bool> back;
+    callback go-back();
+    callback close();
+    spacing: Space.sm;
+    if root.back: IconButton { icon: @image-url("icons/caret-left.svg"); size: 40px; accessible-role: button; accessible-label: "Volver"; clicked => { root.go-back(); } }
+    Text { text: root.title; color: Theme.text; font-size: Font.headline; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+    IconButton { icon: @image-url("icons/x.svg"); size: 40px; accessible-role: button; accessible-label: "Cerrar"; clicked => { root.close(); } }
+}
+
+/// A code to be read by another phone. Always on white, with room around it.
+component CodeCard inherits HorizontalLayout {
+    in property <image> code;
+    alignment: center;
+    Rectangle {
+        width: 208px;
+        height: 208px;
+        border-radius: Radius.md;
+        background: #ffffff;
+        Image { x: 6px; y: 6px; width: 196px; height: 196px; source: root.code; image-rendering: pixelated; }
+    }
+}
+
+/// «Tu Koda»: the sealed copy that comes back on another device (answered by copy_ui.rs).
+export global Safe {
+    in property <bool> on;
+    /// Another device keeps the copy now.
+    in property <bool> other;
+    /// The user said that the key is somewhere safe.
+    in property <bool> kept;
+    in property <bool> busy;
+    in property <string> status;
+    in property <string> trouble;
+    in property <bool> shown;
+    in property <[string]> words;
+    in property <image> code;
+    /// When each copy of the key just given is from.
+    in property <[string]> found;
+    /// The user is bringing a copy back: only then a key is accepted.
+    in-out property <bool> bringing;
+    callback start();
+    callback show(bool);
+    callback safe();
+    callback send(bool);
+    callback stop();
+    callback find(string);
+    callback forget-found();
+    callback restore(int);
+}
+
+/// «Tu Koda» in Ajustes › Cuentas.
+component SafeCard inherits Rectangle {
+    in property <bool> phone;
+    callback scan();
+    property <length> inner: self.width - 2 * Space.lg;
+    property <bool> bringing <=> Safe.bringing;
+    property <bool> stopping;
+    border-radius: Radius.lg;
+    background: Theme.raised;
+    changed bringing => { if (!root.bringing) { Safe.forget-found(); } }
+    VerticalLayout {
+        padding: Space.lg;
+        spacing: Space.md;
+        Text { text: "Tu Koda"; color: Theme.text; font-size: Font.headline; font-weight: 700; }
+        if !Safe.on && !root.bringing: Text {
+            width: root.inner;
+            text: "Si pierdes o cambias de teléfono, recupera tus listas, estadísticas, artistas, ajustes y amigos con una clave que solo tienes tú. Sin cuentas ni contraseñas.";
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
+        // One under the other on the phone, side by side on a wide window.
+        if !Safe.on && !root.bringing: GridLayout {
+            spacing: Space.sm;
+            Button { row: 0; col: 0; label: "Guardar mi Koda"; primary: true; enabled: !Safe.busy; clicked => { Safe.start(); } }
+            Button { row: root.phone ? 1 : 0; col: root.phone ? 0 : 1; label: "Recuperar mi Koda"; ground: Theme.surface; clicked => { root.bringing = true; } }
+        }
+
+        // Bringing it back.
+        if root.bringing && Safe.found.length == 0: VerticalLayout {
+            spacing: Space.md;
+            Text {
+                width: root.inner;
+                text: "Escribe las 12 palabras de tu clave, en su orden. Los acentos y las mayúsculas dan igual.";
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+            typed := Field { touch: root.phone; ground: Theme.surface; placeholder-text: "Las 12 palabras"; accepted(text) => { Safe.find(text); } }
+            if Safe.trouble != "": Text { width: root.inner; text: Safe.trouble; color: Theme.danger; wrap: word-wrap; }
+            GridLayout {
+                spacing: Space.sm;
+                Button { row: 0; col: 0; label: Safe.busy ? "Buscando…" : "Buscar mi copia"; primary: true; enabled: !Safe.busy && typed.text != ""; clicked => { Safe.find(typed.text); } }
+                if root.phone: Button { row: 1; col: 0; label: "Escanear el código"; icon: @image-url("icons/menu/qr-code.svg"); has-icon: true; ground: Theme.surface; enabled: !Safe.busy; clicked => { root.scan(); } }
+                Button { row: root.phone ? 2 : 0; col: root.phone ? 0 : 1; label: "Cancelar"; ground: Theme.surface; clicked => { root.bringing = false; } }
+            }
+        }
+        if root.bringing && Safe.found.length > 0: VerticalLayout {
+            spacing: Space.sm;
+            Text { width: root.inner; text: "Se suma a lo que ya hay aquí, sin borrar nada. Este equipo seguirá guardando su copia con esta clave, así que usa solo la tuya."; color: Theme.muted; wrap: word-wrap; }
+            for when[i] in Safe.found: LinkRow {
+                icon: @image-url("icons/download-simple.svg");
+                title: i == 0 ? "La copia más reciente" : "Una copia anterior";
+                detail: "De " + when;
+                chevron: true;
+                enabled: !Safe.busy;
+                clicked => { Safe.restore(i); }
+            }
+            Button { label: Safe.busy ? "Recuperando…" : "Cancelar"; enabled: !Safe.busy; ground: Theme.surface; clicked => { root.bringing = false; } }
+        }
+
+        // The key.
+        if Safe.on && Safe.shown: VerticalLayout {
+            spacing: Space.md;
+            Text {
+                width: root.inner;
+                text: "Esta es tu clave. Apúntala en papel o guárdala en tu gestor de contraseñas. Quien la tenga puede abrir tu copia, y si la pierdes nadie puede recuperarla, tampoco nosotros.";
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+            for row in 4: HorizontalLayout {
+                spacing: Space.sm;
+                for column in 3: word := Rectangle {
+                    property <int> at: row * 3 + column;
+                    height: 40px;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    preferred-width: 1px;
+                    border-radius: Radius.sm;
+                    background: Theme.surface;
+                    clip: true;
+                    HorizontalLayout {
+                        padding-left: Space.sm;
+                        spacing: 6px;
+                        Text { text: word.at + 1; color: Theme.muted; font-size: Font.small; vertical-alignment: center; }
+                        Text { text: Safe.words[word.at]; color: Theme.text; font-size: Font.small; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    }
+                }
+            }
+            CodeCard { code: Safe.code; }
+            Text { width: root.inner; text: "O escanéala con tu teléfono nuevo, en Recuperar mi Koda."; color: Theme.muted; font-size: Font.small; horizontal-alignment: center; wrap: word-wrap; }
+            Button { label: Safe.kept ? "Ocultar" : "Ya la guardé"; primary: true; clicked => { Safe.safe(); } }
+        }
+        if Safe.on && !Safe.shown && !root.bringing: VerticalLayout {
+            spacing: Space.md;
+            Text {
+                width: root.inner;
+                text: Safe.other ? "Otro de tus equipos guarda ahora esta copia. Este dejó de hacerlo para no pisarla."
+                    : !Safe.kept ? "Te falta guardar la clave. Sin ella no podrás recuperar la copia."
+                    : Safe.busy ? "Guardando…" : Safe.status + ". Se renueva sola y va cifrada: solo tu clave la abre.";
+                color: Safe.other || !Safe.kept ? Theme.text : Theme.muted;
+                wrap: word-wrap;
+            }
+            if !root.stopping: GridLayout {
+                spacing: Space.sm;
+                Button { row: 0; col: 0; label: "Ver mi clave"; primary: !Safe.kept; ground: Theme.surface; clicked => { Safe.show(true); } }
+                Button { row: root.phone ? 1 : 0; col: root.phone ? 0 : 1; label: Safe.other ? "Guardar desde aquí" : "Guardar ahora"; ground: Theme.surface; enabled: !Safe.busy; clicked => { Safe.send(Safe.other); } }
+                Button { row: root.phone ? 2 : 0; col: root.phone ? 0 : 2; label: Safe.other ? "Olvidar la clave" : "Dejar de guardar"; ground: Theme.surface; clicked => { root.stopping = true; } }
+            }
+            if root.stopping: VerticalLayout {
+                spacing: Space.sm;
+                Text { width: root.inner; text: Safe.other ? "Este equipo olvidará la clave. La copia sigue donde está." : "Se borra la copia del servidor y la clave deja de servir. Lo que tienes en este equipo se queda igual."; color: Theme.text; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: Space.sm;
+                    Button { label: Safe.other ? "Olvidar la clave" : "Borrar la copia"; ground: Theme.surface; horizontal-stretch: 1; enabled: !Safe.busy; clicked => { root.stopping = false; Safe.stop(); } }
+                    Button { label: "Cancelar"; ground: Theme.surface; horizontal-stretch: 1; clicked => { root.stopping = false; } }
+                }
+            }
+        }
+        if Safe.trouble != "" && (!root.bringing || Safe.found.length > 0): Text { width: root.inner; text: Safe.trouble; color: Theme.danger; wrap: word-wrap; }
+    }
+    // It came back: nothing more to ask.
+    property <bool> on: Safe.on;
+    changed on => { root.bringing = false; root.stopping = false; }
+}
+
+/// «Escuchar juntos y dispositivos» (phone): where the music sounds and with whom. It gathers what
+/// also lives in the queue (rooms) and in Ajustes (remote control), and does nothing of its own.
+component LinkSheet inherits Rectangle {
+    in-out property <bool> open;
+    /// 0 all, 1 choosing a device, 2 its PIN, 3 inviting to the room, 4 entering one, 5 letting others control this phone.
+    in-out property <int> step;
+    in property <length> bottom;
+    in property <bool> remote;
+    in property <string> paired;
+    in property <bool> paired-phone;
+    in property <bool> busy;
+    in property <[ConnectHost]> hosts;
+    in-out property <string> addr;
+    in-out property <string> pin;
+    in property <bool> hosting;
+    in property <string> own-pin;
+    in property <image> own-code;
+    in property <bool> has-code;
+    in property <string> peers;
+    in property <bool> room;
+    in property <string> room-status;
+    /// Nobody else came yet.
+    in property <bool> room-alone;
+    in property <image> room-code;
+    in property <string> name;
+    callback set-remote(bool);
+    callback discover();
+    callback pair(string, string);
+    callback host(bool);
+    callback scan();
+    callback room-start();
+    callback room-show-code();
+    callback room-join(string);
+    callback room-share();
+    callback room-friend();
+    callback room-leave();
+    callback room-open();
+    callback renamed(string);
+    callback settings();
+    property <string> picked;
+    /// Whether to ask for a name in this step: decided on entering it, not while it is typed.
+    property <bool> nameless;
+    property <length> inner: self.width - 2 * Space.lg;
+
+    function try-pair() { if (!root.busy && root.addr != "" && root.pin.character-count == 6) { root.pair(root.addr, root.pin); } }
+    // Done: back to the beginning, where it shows as the one in use.
+    changed remote => { if (root.remote && (root.step == 1 || root.step == 2)) { root.step = 0; } }
+    changed room => { if (root.room ? root.step == 1 || root.step == 4 : root.step == 3) { root.step = 0; } }
+    changed open => { if (!root.open) { root.pin = ""; } }
+    changed step => { root.nameless = root.name == ""; }
+
+    x: 0;
+    y: 0;
+    width: 100%;
+    height: 100%;
+    visible: self.opacity > 0.01;
+    opacity: root.open ? 1 : 0;
+    animate opacity { duration: root.open ? Motion.base : Motion.fast; easing: Motion.ease-out; }
+    background: Theme.scrim;
+    TouchArea { clicked => { root.open = false; } }
+    card := Rectangle {
+        height: min(parent.height - 48px, box.preferred-height);
+        y: root.open ? parent.height - self.height : parent.height;
+        animate y { duration: root.open ? Motion.morph-in : Motion.morph-out; easing: Motion.morph; }
+        background: Theme.raised;
+        border-top-left-radius: Radius.xl;
+        border-top-right-radius: Radius.xl;
+        clip: true;
+        TouchArea { }
+        Flickable {
+            width: parent.width;
+            height: parent.height;
+            content-width: self.width;
+            content-height: box.preferred-height;
+            interactive: self.content-height > self.height;
+            box := VerticalLayout {
+                width: card.width;
+                padding: Space.lg;
+                padding-bottom: Space.lg + root.bottom;
+                if root.step == 0: LinkStep {
+                    LinkHead { title: "¿Dónde suena?"; close => { root.open = false; } }
+                    VerticalLayout {
+                        spacing: Space.sm;
+                        LinkRow {
+                            icon: @image-url("icons/device-mobile.svg");
+                            title: "Este teléfono";
+                            detail: root.remote ? "Toca para oír la música aquí" : "La música suena aquí";
+                            selected: !root.remote;
+                            clicked => { if (root.remote) { root.set-remote(false); } }
+                        }
+                        if root.paired != "": LinkRow {
+                            icon: root.paired-phone ? @image-url("icons/device-mobile.svg") : @image-url("icons/desktop.svg");
+                            title: root.paired;
+                            detail: root.remote ? "Suena allí y lo manejas desde aquí" : "Toca para manejarlo desde aquí";
+                            selected: root.remote;
+                            clicked => { if (!root.remote) { root.set-remote(true); } }
+                        }
+                        LinkRow {
+                            icon: @image-url("icons/plus.svg");
+                            title: root.paired == "" ? "Conectar un PC u otro teléfono" : "Conectar otro equipo";
+                            detail: root.paired == "" ? "Para manejar su música desde aquí" : "Ocupará el lugar de " + root.paired;
+                            chevron: true;
+                            clicked => { root.addr = ""; root.pin = ""; root.step = 1; root.discover(); }
+                        }
+                    }
+                    Text { text: "¿Con quién?"; height: 36px; vertical-alignment: TextVerticalAlignment.bottom; color: Theme.text; font-size: Font.headline; font-weight: 700; }
+                    if root.room: VerticalLayout {
+                        spacing: Space.sm;
+                        LinkRow {
+                            icon: @image-url("icons/users.svg");
+                            title: root.room-alone ? "Tu sala está abierta" : root.room-status;
+                            detail: "Ver la cola y quién decide";
+                            selected: true;
+                            clicked => { root.open = false; root.room-open(); }
+                        }
+                        HorizontalLayout {
+                            spacing: Space.sm;
+                            Button { label: "Invitar"; primary: true; horizontal-stretch: 1; clicked => { root.room-show-code(); root.step = 3; } }
+                            Button { label: "Salir de la sala"; ground: Theme.surface; horizontal-stretch: 1; clicked => { root.room-leave(); } }
+                        }
+                    }
+                    if !root.room && root.remote: Text {
+                        width: root.inner;
+                        text: "Para escuchar en grupo, la música tiene que sonar en este teléfono.";
+                        color: Theme.muted;
+                        font-size: Font.small;
+                        wrap: word-wrap;
+                    }
+                    if !root.room && !root.remote: VerticalLayout {
+                        spacing: Space.sm;
+                        LinkRow {
+                            icon: @image-url("icons/users.svg");
+                            title: "Crear una sala";
+                            detail: "Cada uno en su teléfono, oyendo lo mismo";
+                            chevron: true;
+                            clicked => { root.room-start(); root.room-show-code(); root.step = 3; }
+                        }
+                        LinkRow {
+                            icon: @image-url("icons/menu/qr-code.svg");
+                            title: "Entrar en una sala";
+                            detail: "Con un código QR o una invitación";
+                            chevron: true;
+                            clicked => { root.step = 4; }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.line; }
+                    LinkRow {
+                        icon: @image-url("icons/radio.svg");
+                        title: "Dejar que manejen este teléfono";
+                        detail: root.hosting ? "Activado. Toca para ver el código" : "Desde otro Koda en la misma Wi-Fi";
+                        chevron: true;
+                        clicked => { root.step = 5; }
+                    }
+                }
+                if root.step == 1: LinkStep {
+                    LinkHead { title: "Conectar un equipo"; back: true; go-back => { root.step = 0; } close => { root.open = false; } }
+                    Text {
+                        width: root.inner;
+                        text: "En el otro equipo abre Koda y ve a Ajustes › Control remoto. Actívalo y verás un código.";
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                    }
+                    Button { label: root.busy && root.addr != "" ? "Conectando…" : "Escanear el código"; icon: @image-url("icons/menu/qr-code.svg"); has-icon: true; primary: true; clicked => { root.scan(); } }
+                    HorizontalLayout {
+                        spacing: Space.sm;
+                        Text { text: root.busy ? "Buscando en tu Wi-Fi…" : root.hosts.length > 0 ? "O elígelo aquí" : "No aparece ninguno"; color: Theme.text; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                        if !root.busy: Button { label: "Buscar otra vez"; ground: Theme.surface; clicked => { root.addr = ""; root.discover(); } }
+                    }
+                    if root.busy && root.hosts.length == 0: Rectangle { height: 60px; border-radius: Radius.md; background: Theme.surface; }
+                    VerticalLayout {
+                        spacing: Space.sm;
+                        for device in root.hosts: LinkRow {
+                            icon: device.phone ? @image-url("icons/device-mobile.svg") : @image-url("icons/desktop.svg");
+                            title: device.name;
+                            detail: device.phone ? "Teléfono" : "PC";
+                            chevron: true;
+                            enabled: !root.busy;
+                            clicked => { root.picked = device.name; root.addr = device.addr; root.pin = ""; root.step = 2; }
+                        }
+                        LinkRow {
+                            icon: @image-url("icons/menu/pencil.svg");
+                            title: "Escribir su dirección";
+                            detail: "Si no aparece en la lista";
+                            chevron: true;
+                            clicked => { root.picked = ""; root.addr = ""; root.pin = ""; root.step = 2; }
+                        }
+                    }
+                }
+                if root.step == 2: LinkStep {
+                    LinkHead { title: root.picked == "" ? "Escribir su dirección" : root.picked; back: true; go-back => { root.step = 1; } close => { root.open = false; } }
+                    Text {
+                        width: root.inner;
+                        text: root.picked == "" ? "La dirección y el PIN aparecen en el otro equipo, en Ajustes › Control remoto." : "Escribe el PIN de 6 cifras que aparece en su pantalla, en Ajustes › Control remoto.";
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                    }
+                    if root.picked == "": Field { touch: true; ground: Theme.surface; placeholder-text: "Dirección, por ejemplo 192.168.1.50"; text <=> root.addr; }
+                    Field {
+                        touch: true;
+                        ground: Theme.surface;
+                        placeholder-text: "PIN de 6 cifras";
+                        input-type: InputType.number;
+                        text <=> root.pin;
+                        // With the last digit there is nothing left to press.
+                        edited => { if (root.picked != "") { root.try-pair(); } }
+                        accepted => { root.try-pair(); }
+                    }
+                    Button { label: root.busy ? "Conectando…" : "Conectar"; primary: true; enabled: !root.busy && root.addr != "" && root.pin.character-count == 6; clicked => { root.try-pair(); } }
+                }
+                if root.step == 3: LinkStep {
+                    LinkHead { title: "Invitar a la sala"; back: true; go-back => { root.step = 0; } close => { root.open = false; } }
+                    CodeCard { code: root.room-code; }
+                    Text {
+                        width: root.inner;
+                        text: "Que lo escaneen con Koda o con la cámara del teléfono.";
+                        color: Theme.muted;
+                        font-size: Font.small;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    // The invitation says who invites: its code changes with the name.
+                    if root.nameless: JamName { value: root.name; phone: true; ground: Theme.surface; renamed(text) => { root.renamed(text); root.room-show-code(); } }
+                    HorizontalLayout {
+                        spacing: Space.sm;
+                        Button { label: "Compartir"; primary: true; horizontal-stretch: 1; clicked => { root.room-share(); } }
+                        if Pals.friends.length > 0: Button { label: "A un amigo"; ground: Theme.surface; horizontal-stretch: 1; clicked => { root.open = false; root.room-friend(); } }
+                    }
+                }
+                if root.step == 4: LinkStep {
+                    LinkHead { title: "Entrar en una sala"; back: true; go-back => { root.step = 0; } close => { root.open = false; } }
+                    Text {
+                        width: root.inner;
+                        text: "Oirás lo mismo que los demás, a la vez. Tu cola te espera para cuando salgas.";
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                    }
+                    if root.nameless: JamName { value: root.name; phone: true; ground: Theme.surface; renamed(text) => { root.renamed(text); } }
+                    Button { label: "Escanear el código"; icon: @image-url("icons/menu/qr-code.svg"); has-icon: true; primary: true; clicked => { root.scan(); } }
+                    Field { touch: true; ground: Theme.surface; placeholder-text: "O pega una invitación"; accepted(text) => { root.room-join(text); } edited(text) => { if (text.character-count > 40) { root.room-join(text); } } }
+                }
+                if root.step == 5: LinkStep {
+                    LinkHead { title: "Manejar este teléfono"; back: true; go-back => { root.step = 0; } close => { root.open = false; } }
+                    HorizontalLayout {
+                        spacing: Space.md;
+                        Text {
+                            text: "La música suena aquí y la manejan desde otro Koda en la misma Wi-Fi.";
+                            color: Theme.muted;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        VerticalLayout { alignment: center; Switch { checked: root.hosting; toggled(on) => { root.host(on); } } }
+                    }
+                    if root.hosting && root.has-code: CodeCard { code: root.own-code; }
+                    if root.hosting: Text {
+                        width: root.inner;
+                        text: root.has-code ? "En el otro teléfono: Más › Escuchar juntos y dispositivos › Conectar, y escanea este código. O escribe el PIN " + root.own-pin + "." : "Conecta este teléfono a una Wi-Fi para que otros lo encuentren.";
+                        color: Theme.muted;
+                        font-size: Font.small;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    if root.hosting: Text { width: root.inner; text: root.peers; color: Theme.faint; font-size: Font.small; horizontal-alignment: center; wrap: word-wrap; }
+                    Button { label: "Más opciones en Ajustes"; ground: Theme.surface; clicked => { root.open = false; root.settings(); } }
+                }
+            }
+        }
+    }
+}
+
 component FriendsPanel inherits Rectangle {
     in property <string> my-name;
     callback renamed(string);
@@ -4355,25 +4877,26 @@ component SettingsView inherits PageScroll {
     in property <bool> connect-usb;
     in property <string> connect-local-addr;
     in property <string> connect-pin;
+    /// The address and the PIN for another phone's camera; `connect-has-code` is false with no Wi-Fi.
+    in property <image> connect-code;
+    in property <bool> connect-has-code;
     in property <string> connect-peers-text;
     in property <string> connect-paired-name;
     in property <string> connect-paired-addr;
     in property <bool> connect-paired-phone;
     in property <bool> connect-remote-active;
     in property <bool> connect-busy;
-    in property <[ConnectHost]> connect-hosts;
-    in-out property <string> connect-addr-input;
-    in-out property <string> connect-pin-input;
     // On a phone: which of the two sides of the remote control the page shows.
     property <bool> host-side: root.connect-enabled;
     in property <float> volume: 100;
     callback connect-rotate-pin();
     callback connect-revoke();
-    callback connect-discover();
-    callback connect-pair(string, string);
     callback connect-unpair();
     callback connect-set-remote(bool);
     callback connect-sync();
+    /// Opens `LinkSheet` at that step.
+    callback link(int);
+    callback scan();
     callback volume-changed(float);
     VerticalLayout {
         x: 0;
@@ -4451,10 +4974,15 @@ component SettingsView inherits PageScroll {
                     Text {
                         text: !root.connect-enabled ? "Servidor detenido (actívalo arriba para conectar tu móvil)"
                             : root.desktop ? "Servidor activo en " + root.connect-local-addr
-                            : "En el otro teléfono: Ajustes › Control remoto › Buscar equipos, y escribe este PIN.";
+                            : root.connect-has-code ? "Escanea este código desde el otro teléfono, o escribe allí el PIN." : "Conecta este teléfono a una Wi-Fi para que otros lo encuentren.";
                         color: root.connect-enabled ? Theme.accent : Theme.muted;
                         font-weight: 600;
                         wrap: word-wrap;
+                    }
+                    if root.connect-enabled && root.connect-has-code: VerticalLayout {
+                        spacing: Space.sm;
+                        if root.desktop: Text { text: "En el teléfono: Más › Escuchar juntos y dispositivos › Conectar un PC u otro teléfono › Escanear el código."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                        CodeCard { alignment: start; code: root.connect-code; }
                     }
                     HorizontalLayout {
                         spacing: Space.lg;
@@ -4551,65 +5079,16 @@ component SettingsView inherits PageScroll {
                 VerticalLayout {
                     padding: Space.lg;
                     spacing: Space.md;
+                    Text { text: root.connect-paired-name == "" ? "Maneja la música de otro equipo" : "Cambiar de equipo"; color: Theme.text; font-size: Font.callout; font-weight: 700; }
                     Text {
-                        text: root.connect-paired-name == "" ? "Conectar con otro Koda" : "Cambiar de equipo";
-                        color: Theme.text;
-                        font-size: Font.callout;
-                        font-weight: 700;
-                    }
-                        Text {
-                            text: "En el otro equipo (un PC o un teléfono) abre Koda › Ajustes › Control remoto, actívalo y escribe aquí su PIN de 6 dígitos. Con el modo activo puedes controlar volumen con los botones físicos del teléfono, ecualizador y cola. Para desarrolladores: con «Conexión por cable USB» activada en el PC, también funciona por cable.";
-                            color: Theme.muted;
-                            font-size: Font.small;
-                            wrap: word-wrap;
-                        }
-                    HorizontalLayout {
-                        alignment: start;
-                        Button {
-                            label: root.connect-busy ? "Buscando…" : "Buscar equipos";
-                            enabled: !root.connect-busy;
-                            clicked => { root.connect-discover(); }
-                        }
-                    }
-                    for host[i] in root.connect-hosts: Rectangle {
-                        height: 44px;
-                        border-radius: Radius.sm;
-                        border-width: 1px;
-                        border-color: root.connect-addr-input == host.addr ? Theme.accent : transparent;
-                        background: h-touch.pressed || h-touch.has-hover ? Theme.hover : Theme.surface;
-                        animate background, border-color { duration: Motion.fast; easing: Motion.ease-out; }
-                        h-touch := TouchArea { clicked => { root.connect-addr-input = host.addr; } }
-                        HorizontalLayout {
-                            padding-left: Space.md;
-                            padding-right: Space.md;
-                            spacing: Space.sm;
-                            Text { text: host.name; color: Theme.text; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                            Text { text: host.phone ? "Teléfono" : "PC"; color: Theme.muted; font-size: Font.small; vertical-alignment: center; }
-                            Text { text: host.addr; color: Theme.accent; font-family: Font.mono; font-size: Font.small; vertical-alignment: center; }
-                        }
-                    }
-                    Field {
-                        placeholder-text: "IP del otro equipo (ej. 192.168.1.50)";
-                        text <=> root.connect-addr-input;
-                    }
-                    Field {
-                        placeholder-text: "PIN de 6 dígitos";
-                        input-type: InputType.number;
-                        text <=> root.connect-pin-input;
-                        accepted(pin) => {
-                            if (!root.connect-busy && root.connect-addr-input != "" && pin != "") {
-                                root.connect-pair(root.connect-addr-input, pin);
-                            }
-                        }
+                        text: "Un PC o un teléfono con Koda en tu misma Wi-Fi. Podrás elegir canciones y cambiar la cola, el volumen y los efectos desde aquí.";
+                        color: Theme.muted;
+                        font-size: Font.small;
+                        wrap: word-wrap;
                     }
                     HorizontalLayout {
                         alignment: start;
-                        Button {
-                            label: root.connect-busy ? "Vinculando…" : "Vincular";
-                            primary: true;
-                            enabled: !root.connect-busy && root.connect-addr-input != "" && root.connect-pin-input != "";
-                            clicked => { root.connect-pair(root.connect-addr-input, root.connect-pin-input); }
-                        }
+                        Button { label: "Conectar un equipo"; primary: root.connect-paired-name == ""; ground: Theme.surface; clicked => { root.link(1); } }
                     }
                     Text {
                         text: "Cifrado autenticado ChaCha20-Poly1305 + X25519 en tu Wi-Fi local.";
@@ -4658,6 +5137,7 @@ component SettingsView inherits PageScroll {
                     }
                 }
             }
+            SafeCard { phone: !root.desktop; scan => { root.scan(); } }
             ytm-card := Rectangle {
                 property <bool> narrow: self.width < 520px;
                 border-radius: Radius.lg;
@@ -5560,6 +6040,10 @@ component BigPicture inherits Rectangle {
     callback open-queue();
     callback open-effects();
     callback open-tools();
+    callback open-link();
+    in property <bool> room;
+    in property <bool> remote;
+    in property <bool> there-phone;
     in property <bool> tools-on;
     callback play-up-next(int);
     /// Lyrics in place of the up-next list (wide) or of the cover (narrow).
@@ -5985,6 +6469,7 @@ component BigPicture inherits Rectangle {
             buttons := HorizontalLayout {
                 spacing: root.narrow ? Space.xs : Space.sm;
                 if Live.on && Live.shown && Live.people.length > 1: ReactButton { size: root.desktop ? 36px : 40px; tint: Theme.text; used => { root.wake(); } }
+                if !root.desktop: LinkButton { room: root.room; remote: root.remote; there-phone: root.there-phone; tint: Theme.text; clicked => { root.wake(); root.open-link(); } }
                 if !root.desktop: IconButton { icon: @image-url("icons/queue.svg"); size: 40px; tint: Theme.text; clicked => { root.wake(); root.open-queue(); } }
                 if !root.desktop: IconButton { icon: @image-url("icons/sliders-horizontal.svg"); size: 40px; tint: Theme.text; clicked => { root.wake(); root.open-effects(); } }
                 IconButton { icon: @image-url("icons/timer.svg"); size: root.desktop ? 36px : 40px; tint: Theme.text; active: root.tools-on; clicked => { root.wake(); root.open-tools(); } }
@@ -6220,6 +6705,9 @@ export component AppWindow inherits Window {
     in property <float> stretch-to: -1;
     /// The timer and the stretch: a small panel of their own (`PlayTools`).
     in-out property <bool> tools-open: false;
+    /// `LinkSheet`: listening together and other devices (phone).
+    in-out property <bool> link-open: false;
+    in-out property <int> link-step: 0;
     /// Ctrl+K: go to anything, or do it, from the keyboard.
     in-out property <bool> palette-open;
     in property <[PaletteRow]> palette-rows;
@@ -6347,6 +6835,9 @@ export component AppWindow inherits Window {
     in property <bool> set-connect-usb;
     in property <string> connect-local-addr;
     in property <string> connect-pin;
+    /// The address and the PIN for another phone's camera; `connect-has-code` is false with no Wi-Fi.
+    in property <image> connect-code;
+    in property <bool> connect-has-code;
     in property <string> connect-peers-text;
     in property <string> connect-paired-name;
     in property <string> connect-paired-addr;
@@ -7089,20 +7580,19 @@ export component AppWindow inherits Window {
                         connect-usb: root.set-connect-usb;
                         connect-local-addr: root.connect-local-addr;
                         connect-pin: root.connect-pin;
+                        connect-code: root.connect-code;
+                        connect-has-code: root.connect-has-code;
+                        link(step) => { root.open-link(step); }
+                        scan => { root.jam-scan(); }
                         connect-peers-text: root.connect-peers-text;
                         connect-paired-name: root.connect-paired-name;
                         connect-paired-addr: root.connect-paired-addr;
                         connect-paired-phone: root.connect-paired-phone;
                         connect-remote-active: root.connect-remote-active;
                         connect-busy: root.connect-busy;
-                        connect-hosts: root.connect-hosts;
-                        connect-addr-input <=> root.connect-addr-input;
-                        connect-pin-input <=> root.connect-pin-input;
                         volume: root.volume;
                         connect-rotate-pin => { root.connect-rotate-pin(); }
                         connect-revoke => { root.connect-revoke(); }
-                        connect-discover => { root.connect-discover(); }
-                        connect-pair(a, p) => { root.connect-pair(a, p); }
                         connect-unpair => { root.connect-unpair(); }
                         connect-set-remote(on) => { root.connect-set-remote(on); }
                         connect-sync => { root.connect-sync(); }
@@ -7212,6 +7702,8 @@ export component AppWindow inherits Window {
                         install-update => { root.install-update(); }
                     }
                     if root.page == "home" || root.page == "mood": HomeView {
+                        can-recover: !Safe.on;
+                        recover => { Safe.bringing = true; root.settings-tab = 10; if (root.panel-fills) { root.go-tab("settings"); } else { root.navigate("settings"); } }
                         vertical-stretch: 1;
                         shelves: root.home-shelves;
                         hint: root.home-hint;
@@ -8058,6 +8550,7 @@ export component AppWindow inherits Window {
                     vertical-alignment: center;
                     horizontal-stretch: 1;
                     overflow: elide;
+                    TouchArea { clicked => { root.open-link(0); } }
                 }
                 Button {
                     label: root.connect-busy ? "…" : "Sincronizar";
@@ -8154,6 +8647,7 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
+                if !root.desktop: LinkButton { room: root.jam-on; remote: root.connect-remote-active; there-phone: root.connect-paired-phone; clicked => { root.open-link(0); } }
                 // A phone has its own volume keys.
                 if root.desktop: VolumeButton { y: (parent.height - self.height) / 2; }
                 IconButton { icon: root.playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg"); primary: true; size: 42px; glyph: 20px; y: (parent.height - self.height) / 2; clicked => { root.toggle-play(); } }
@@ -8423,13 +8917,13 @@ export component AppWindow inherits Window {
                         padding-bottom: Space.sm;
                         Rectangle { width: 36px; height: 4px; border-radius: 2px; background: Theme.line; }
                     }
+                    NavItem { icon: @image-url("icons/users.svg"); label: "Escuchar juntos y dispositivos"; selected: root.jam-on || root.connect-remote-active; clicked => { root.open-link(0); } }
                     NavItem { icon: @image-url("icons/chart-bar.svg"); label: "Estadísticas"; selected: root.page == "stats"; clicked => { root.go-tab("stats"); } }
                     NavItem { icon: @image-url("icons/queue.svg"); label: "Cola"; selected: root.queue-open && !root.effects-open; clicked => { root.more-open = false; root.effects-open = false; root.lyrics-open = false; root.queue-open = true; } }
                     NavItem { icon: @image-url("icons/lyrics.svg"); label: "Letra"; selected: root.lyrics-open && !root.queue-open; clicked => { root.more-open = false; root.effects-open = false; root.queue-open = false; root.lyrics-open = true; root.lyrics-toggled(true); } }
                     NavItem { icon: @image-url("icons/sliders-horizontal.svg"); label: "Efectos"; selected: root.effects-open; clicked => { root.more-open = false; root.queue-open = false; root.effects-open = true; } }
                     if !root.connect-remote-active: NavItem { icon: @image-url("icons/timer.svg"); label: root.sleep-text != "" ? "Temporizador · " + root.sleep-text : "Temporizador y repetir tramo"; selected: root.sleep-text != "" || root.stretch-text != ""; clicked => { root.more-open = false; root.tools-open = true; } }
-                    NavItem { icon: @image-url("icons/radio.svg"); label: "Control remoto"; selected: root.page == "settings" && root.settings-tab == 8; clicked => { root.settings-tab = 8; root.go-tab("settings"); } }
-                    NavItem { icon: @image-url("icons/gear-six.svg"); label: "Ajustes"; selected: root.page == "settings" && root.settings-tab != 8; clicked => { if (root.settings-tab == 8) { root.settings-tab = 0; } root.go-tab("settings"); } }
+                    NavItem { icon: @image-url("icons/gear-six.svg"); label: "Ajustes"; selected: root.page == "settings"; clicked => { root.go-tab("settings"); } }
                 }
             }
         }
@@ -8450,12 +8944,59 @@ export component AppWindow inherits Window {
         mark => { root.mark-stretch(); }
     }
 
+    if !root.desktop: LinkSheet {
+        z: 1;
+        open <=> root.link-open;
+        step <=> root.link-step;
+        bottom: root.inset-bottom;
+        remote: root.connect-remote-active;
+        paired: root.connect-paired-name;
+        paired-phone: root.connect-paired-phone;
+        busy: root.connect-busy;
+        hosts: root.connect-hosts;
+        addr <=> root.connect-addr-input;
+        pin <=> root.connect-pin-input;
+        hosting: root.set-connect-enabled;
+        own-pin: root.connect-pin;
+        own-code: root.connect-code;
+        has-code: root.connect-has-code;
+        peers: root.connect-peers-text;
+        room: root.jam-on;
+        room-status: root.jam-status;
+        room-alone: root.jam-people == "";
+        room-code: root.jam-qr;
+        name: root.jam-name;
+        set-remote(on) => { root.connect-set-remote(on); }
+        discover => { root.connect-discover(); }
+        pair(a, p) => { root.connect-pair(a, p); }
+        host(on) => { root.setting-bool("connect-enabled", on); }
+        scan => { root.jam-scan(); }
+        room-start => { root.jam-start(); }
+        room-show-code => { root.jam-show-qr(); }
+        room-join(text) => { root.jam-join(text); }
+        room-share => { root.jam-share(); }
+        room-friend => { root.jam-ask-friend(); }
+        room-leave => { root.jam-leave(); }
+        room-open => {
+            root.effects-open = false;
+            root.lyrics-open = false;
+            if (root.big-picture) { root.panel-from-big = true; }
+            root.queue-open = true;
+        }
+        renamed(text) => { root.jam-rename(text); }
+        settings => { root.settings-tab = 8; if (root.big-picture) { root.toggle-big-picture(); } root.go-tab("settings"); }
+    }
+
     // The queue or the effects opened from Big Picture take its place while they are open;
     // closing them brings Big Picture back.
     if root.big-picture && !(root.panel-from-big && (root.queue-open || root.effects-open)): BigPicture {
         open-queue => { root.panel-from-big = true; root.effects-open = false; root.queue-open = true; }
         tools-on: root.sleep-text != "" || root.stretch-text != "";
         open-tools => { root.tools-open = true; }
+        open-link => { root.open-link(0); }
+        room: root.jam-on;
+        remote: root.connect-remote-active;
+        there-phone: root.connect-paired-phone;
         open-effects => { root.panel-from-big = true; root.queue-open = false; root.effects-open = true; }
         x: 0;
         y: 0;
@@ -8790,6 +9331,13 @@ export component AppWindow inherits Window {
         x: (parent.width - self.width) / 2;
         y: root.voice-state > 0 ? 18px : 4px;
         animate y { duration: Motion.base; easing: Motion.ease-out; }
+    }
+
+    function open-link(step: int) {
+        root.more-open = false;
+        root.link-step = step;
+        root.link-open = true;
+        if (step == 1) { root.connect-addr-input = ""; root.connect-discover(); }
     }
 
     /// Phone navigation: a tab (or sheet entry) closes the sheet and any full-screen panel.

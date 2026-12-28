@@ -1,6 +1,6 @@
 [package]
 name = "zuno-vlc"
-version = "0.4.6"
+version = "0.4.7"
 edition = "2021"
 description = "Reproductor de música nativo y local-first en Rust para Windows y Android"
 license = "GPL-3.0-only"
@@ -50,6 +50,9 @@ base64 = "0.22"
 # Friends: a key of one's own that is kept (ring only makes X25519 keys for one use).
 x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
 qrcodegen = "1.8.0"
+# «Tu Koda»: the key as words, and the copy made small before it is sealed.
+bip39 = { version = "3", default-features = false, features = ["alloc", "spanish"] }
+flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
 # Work area (to place the Dynamic Island) and the tool-window style (keeps it off the taskbar).

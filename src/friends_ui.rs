@@ -25,7 +25,7 @@ enum Asked {
 
 #[derive(Default)]
 pub(crate) struct Pals {
-    book: Book,
+    pub(crate) book: Book,
     post: Option<Post>,
     here: bool,
     /// The code of the invitation on show.
@@ -792,7 +792,7 @@ impl App {
         });
     }
 
-    fn pals_join(&mut self, other: Book) -> bool {
+    pub(crate) fn pals_join(&mut self, other: Book) -> bool {
         let before = self.pals.book.me.clone();
         if !self.pals.book.join(other) {
             return false;
