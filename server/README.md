@@ -12,6 +12,7 @@ Runs on Cloudflare's free plan (one Durable Object per room or mailbox). Koda le
     node test/room.mjs          # the tests, against it
     node test/box.mjs
     node test/copy.mjs
+    node test/list.mjs
     node test/push.mjs          # starts its own
     npx wrangler deploy
 
@@ -108,3 +109,20 @@ settings and friends, to have them back on another device.
 - It could refuse to answer, or answer with an older copy. It cannot make one up or change one: the
   app would not open it.
 - There is no way to recover a lost key. That is the price of nobody else being able to open it.
+
+## Shared lists
+
+A list that several friends edit (`src/list.js`). The app does not use it yet.
+
+- The invitation carries a key. From it come the one that seals and the secret that opens the list's
+  place here; its address is the SHA-256 of that secret. Always `X-Koda-List: <secret>`.
+- `PUT /list/<address>` with `X-Koda-Owner`: makes it, with the whole list sealed. Only its owner,
+  with that same token, can `DELETE` it.
+- `POST`, with `X-Koda-Once` (32 hex): one sealed change, up to 64 KB. The answer is its number. Sent
+  again with the same `X-Koda-Once` it is not written twice.
+- `GET ?after=<n>`: `{last, more, whole, changes}`. Everyone applies the same changes in the same
+  order. `whole` comes only to whoever is too far behind, or has nothing yet.
+- `PUT ?upto=<n>`: the whole list with the changes up to `n` in it. The one before and what came
+  after it stay until the next one.
+- Taking someone out means a new key and a new address for the rest: the old key stops being used.
+- It is erased after 400 days without anyone reading it.

@@ -7,10 +7,12 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { toCopy } from "./copy.js";
+import { toList } from "./list.js";
 import { signer, wake } from "./push.js";
 
 export { Signer } from "./push.js";
 export { Copy } from "./copy.js";
+export { List } from "./list.js";
 
 const MAX_PEOPLE = 32;
 const MAX_MESSAGE = 64 * 1024;
@@ -42,6 +44,8 @@ export default {
 		if (box) return toBox(request, env, box);
 		const copy = path.match(/^\/copy\/([0-9a-f]{64})$/)?.[1];
 		if (copy) return toCopy(request, env, copy);
+		const list = path.match(/^\/list\/([0-9a-f]{64})$/)?.[1];
+		if (list) return toList(request, env, list);
 		// The key with which the phones ask to be woken by this relay and by nobody else.
 		if (path === "/push") return new Response(await signer(env).key());
 		const room = path.match(/^\/room\/([0-9a-f]{64})$/)?.[1];
