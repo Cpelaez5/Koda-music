@@ -28,6 +28,9 @@ pub enum Order {
     Note(String),
     /// Kept here: this device does not need it again.
     Got(u64),
+    /// Where Google can wake this phone when Koda is closed; empty, nowhere any more.
+    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+    Phone(String),
 }
 
 /// The open mailbox. Closes when dropped.
@@ -105,6 +108,7 @@ fn talk(socket: &mut Socket, inbox: &mpsc::Receiver<Order>, ended: &AtomicBool, 
                 Order::Deny(key) => serde_json::json!({ "t": "deny", "k": key }),
                 Order::Note(sealed) => serde_json::json!({ "t": "note", "d": sealed }),
                 Order::Got(n) => serde_json::json!({ "t": "got", "n": n }),
+                Order::Phone(token) => serde_json::json!({ "t": "phone", "k": token }),
             };
             socket.send(Message::text(json.to_string())).ok()?;
         }
@@ -143,11 +147,51 @@ pub enum Refused {
     Later,
 }
 
-/// Leaves a message in someone's mailbox. Blocks: not for the window's thread.
-pub fn leave(server: &str, address: &str, token: &str, sealed: &str) -> Result<(), Refused> {
+/// The key the relay wakes phones with. Blocks.
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+pub fn push_key(server: &str) -> Option<String> {
+    let url = format!("{}/push", server.trim_end_matches('/').replacen("ws", "http", 1));
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build().into();
+    let key = agent.get(url).call().ok()?.body_mut().with_config().limit(1024).read_to_string().ok()?;
+    let fine = (80..=100).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
+    fine.then_some(key)
+}
+
+/// What waits in the mailbox, as (who by, sealed), without keeping it: Koda will fetch it again when
+/// it is opened. For a phone that was woken with Koda closed, so it takes a few seconds at most.
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+pub fn peek(server: &str, address: &str, secret: &str, device: &str) -> Option<Vec<(String, String)>> {
+    let started = Instant::now();
+    let url = format!("{}/box/{address}", server.trim_end_matches('/'));
+    let mut socket = dial(&url, &[("X-Koda-Box", secret), ("X-Koda-Device", device)], TURN).ok()?;
+    let (mut here, mut heard, mut mail) = (false, Instant::now(), Vec::new());
+    // It all comes in a row, right after the greeting.
+    while started.elapsed() < Duration::from_secs(7) && !(here && heard.elapsed() > Duration::from_millis(700)) {
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                heard = Instant::now();
+                match serde_json::from_str(&text) {
+                    Ok(Heard::Hi {}) => here = true,
+                    Ok(Heard::Mail { k, d, .. }) => mail.push((k, d)),
+                    _ => {}
+                }
+            }
+            Err(WsError::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = socket.close(None);
+    let _ = socket.flush();
+    here.then_some(mail)
+}
+
+/// Leaves a message in someone's mailbox. Blocks: not for the window's thread. `quiet`: it will not
+/// show as a notice, so their phone is not woken for it.
+pub fn leave(server: &str, address: &str, token: &str, sealed: &str, quiet: bool) -> Result<(), Refused> {
     let url = format!("{}/box/{address}", server.trim_end_matches('/').replacen("ws", "http", 1));
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build().into();
-    match agent.post(url).header("X-Koda-Key", token).send(sealed) {
+    match agent.post(url).header("X-Koda-Key", token).header("X-Koda-Quiet", if quiet { "1" } else { "0" }).send(sealed) {
         Ok(_) => Ok(()),
         Err(ureq::Error::StatusCode(400 | 403 | 404 | 413)) => Err(Refused::No),
         Err(_) => Err(Refused::Later),
@@ -175,7 +219,7 @@ mod tests {
             assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Event::Allowed));
             (post, rx)
         };
-        let send = |errands: &Errands| errands.post.iter().map(|p| leave(&server, &p.address, &p.token, &p.sealed)).collect::<Vec<_>>();
+        let send = |errands: &Errands| errands.post.iter().map(|p| leave(&server, &p.address, &p.token, &p.sealed, p.quiet)).collect::<Vec<_>>();
         let hear = |rx: &mpsc::Receiver<Event>, book: &mut Book| loop {
             if let Event::Mail { print, sealed, .. } = rx.recv_timeout(Duration::from_secs(5)).expect("no mail") {
                 return book.received(&print, &sealed, now);
@@ -198,15 +242,23 @@ mod tests {
         assert!(matches!(hear(&at_luis, &mut luis), Some(News::Friends(_))));
         let sent = Instant::now();
         let p = luis.write(&luis.friends[0].id, Word::Room { code: crate::relay::Invite::new().unwrap().code() }, now).unwrap();
-        assert_eq!(leave(&server, &p.address, &p.token, &p.sealed), Ok(()));
+        assert_eq!(leave(&server, &p.address, &p.token, &p.sealed, p.quiet), Ok(()));
         assert!(matches!(hear(&at_ana, &mut ana), Some(News::Word { word: Word::Room { .. }, .. })));
         println!("delivered in {} ms", sent.elapsed().as_millis());
+        // Woken with Koda closed: it is all there, and looking takes nothing away.
+        drop(_ana_post);
+        let me = ana.me.clone().unwrap();
+        let look = || peek(&server, &me.address(), &me.box_secret(), "0123456789abcdef").expect("could not look");
+        let (once, again) = (look(), look());
+        assert_eq!((once.len(), &once), (2, &again));
+        assert!(peek(&server, &me.address(), &"0".repeat(64), "0123456789abcdef").is_none());
+        assert!(push_key(&server).is_some());
         // Taken away: the relay itself turns them down.
         for key in luis.remove(&luis.friends[0].id.clone(), now + 1).deny {
             luis_post.order(Order::Deny(key));
         }
         std::thread::sleep(Duration::from_millis(600));
         let p = ana.write(&ana.friends[0].id, Word::Profile { name: "Ana".into(), face: String::new() }, now).unwrap();
-        assert_eq!(leave(&server, &p.address, &p.token, &p.sealed), Err(Refused::No));
+        assert_eq!(leave(&server, &p.address, &p.token, &p.sealed, p.quiet), Err(Refused::No));
     }
 }

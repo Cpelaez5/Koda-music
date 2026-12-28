@@ -103,6 +103,7 @@ class MainActivity : NativeActivity() {
         KodaBridge.attachActivity(this)
         ViewCompat.requestApplyInsets(window.decorView)
         KodaBridge.safeOnResume()
+        Notices.forget(this, Push.UNKNOWN)
         val nowHasPerm = KodaBridge.hasAudioPermission()
         if (nowHasPerm && !hadAudioPermission) {
             hadAudioPermission = true

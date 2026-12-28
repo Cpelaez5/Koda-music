@@ -69,6 +69,87 @@ fn names(names: &[String]) -> String {
     }
 }
 
+fn name_of(book: &Book, id: &str) -> String {
+    let friend = book.friend(id).or_else(|| book.requests.iter().chain(&book.asked).map(|p| &p.friend).find(|f| f.id == id));
+    friend.map_or_else(|| "Alguien".into(), |f| f.name.clone())
+}
+
+/// How it is told. `None`: it is not something to tell.
+fn notice_of(book: &Book, news: News, now: u64) -> Option<Notice> {
+    let notice = |id: String, kind, from: String, title, text, word| Notice { id, kind, title, text, image: None, target: None, from: Some(from), word, at: now, read: false };
+    let notice = match news {
+        News::Changed => return None,
+        News::Request(id) => {
+            let name = name_of(book, &id);
+            notice(format!("friend:{id}"), Kind::Friend, id, format!("{name} quiere que sean amigos"), "Acepta solo si le mandaste tú la invitación.".into(), None)
+        }
+        News::Friends(id) => {
+            let name = name_of(book, &id);
+            notice(format!("friends:{id}:{now}"), Kind::Friend, id, format!("{name} y tú ya son amigos"), "Recomiéndale una canción desde su menú.".into(), None)
+        }
+        News::Word { from, id, at, word } => {
+            let name = name_of(book, &from);
+            let (kind, title, text, image) = match &word {
+                Word::Song { song, note } => (Kind::Gift, format!("{name} te recomienda «{}»", song.title), says(&song.artist, note), song.thumbnail.clone()),
+                Word::Music { target, title, subtitle, image, note } => {
+                    let what = match target {
+                        Target::Artist(_) => "a ",
+                        _ => "",
+                    };
+                    (Kind::Gift, format!("{name} te recomienda {what}«{title}»"), says(subtitle, note), image.clone())
+                }
+                Word::List { name: list, songs, note } => {
+                    let count = if songs.len() == 1 { "1 canción".into() } else { format!("{} canciones", songs.len()) };
+                    (Kind::Gift, format!("{name} te manda la lista «{list}»"), says(&count, note), songs.iter().find_map(|s| s.thumbnail.clone()))
+                }
+                Word::Reply { about, kind: Some(kind), .. } => (Kind::Friend, felt(&name, *kind, about), String::new(), None),
+                Word::Reply { about, text, .. } => (Kind::Friend, if about.is_empty() { format!("{name} te respondió") } else { format!("{name} responde a «{about}»") }, text.clone(), None),
+                Word::Room { .. } if at + ROOM_FOR < now => return None,
+                Word::Room { .. } => (Kind::Room, format!("{name} te invita a escuchar juntos"), "Oirán lo mismo a la vez.".into(), None),
+                Word::Welcome { .. } | Word::Profile { .. } => return None,
+            };
+            Notice { image, at, ..notice(format!("word:{id}"), kind, from, title, text, Some(word)) }
+        }
+    };
+    Some(notice)
+}
+
+/// A phone woken with Koda closed: what its notices say, as JSON for Kotlin. Nothing is kept nor marked
+/// as received, so opening Koda finds everything as if nobody had looked. `None`: it could not look.
+#[cfg(target_os = "android")]
+pub(crate) fn look() -> Option<String> {
+    let settings = Settings::load();
+    let mut book: Book = serde_json::from_slice(&vault::read_file(&file())?).ok()?;
+    let me = book.me.clone()?;
+    let mail = post::peek(jam_ui::server(), &me.address(), &me.box_secret(), &own_device()?)?;
+    let now = stats::now();
+    let rows = mail.iter().filter_map(|(print, sealed)| {
+        let news = book.received(print, sealed, now)?;
+        let notice = notice_of(&book, news, now)?;
+        let muted = notice.from.as_deref().and_then(|id| book.friend(id)).is_some_and(|f| f.muted);
+        (mail_ui::wanted(&settings, notice.kind) && !muted).then(|| mail_ui::outside(&notice))
+    });
+    serde_json::to_string(&rows.collect::<Vec<_>>()).ok()
+}
+
+/// The relay's name for this device.
+fn own_device() -> Option<String> {
+    Some(relay::hex(&relay::mac(&jam_ui::device()?, "KODA-DEVICE-V1"))[..16].to_string())
+}
+
+/// Where Google can wake this phone, and since when that is known.
+#[cfg(target_os = "android")]
+#[derive(Default, Serialize, Deserialize)]
+struct Phone {
+    token: String,
+    at: u64,
+}
+
+#[cfg(target_os = "android")]
+fn phone_file() -> PathBuf {
+    paths::config().join("phone.json")
+}
+
 impl App {
     pub(crate) fn pals_load(&mut self) {
         let Some(book) = vault::read_file(&file()).and_then(|b| serde_json::from_slice(&b).ok()) else { return self.push_pals() };
@@ -95,8 +176,7 @@ impl App {
         if self.pals.post.is_some() || self.pals.book.standing(stats::now()).is_empty() {
             return;
         }
-        let Some(key) = jam_ui::device() else { return };
-        let device = relay::hex(&relay::mac(&key, "KODA-DEVICE-V1"))[..16].to_string();
+        let Some(device) = own_device() else { return };
         self.pals.post = Some(Post::open(jam_ui::server(), &me.address(), me.box_secret(), device, |event| {
             let _ = slint::invoke_from_event_loop(move || with_app(|app| app.pals_event(event)));
         }));
@@ -107,6 +187,51 @@ impl App {
     pub(crate) fn pals_rest(&mut self) {
         self.pals.post = None;
         self.pals.here = false;
+    }
+
+    /// Google woke the phone and Koda was still there, resting: the mail comes as always.
+    #[cfg(target_os = "android")]
+    pub(crate) fn pals_woken(&mut self) {
+        self.pals_connect();
+        Timer::single_shot(Duration::from_secs(60), || {
+            with_app(|app| {
+                if !app.in_front && !app.playing {
+                    app.pals_rest();
+                }
+            })
+        });
+    }
+
+    /// Tells the relay where to wake this phone, or that it must not any more. Asked for again every
+    /// day, because Google changes it now and then.
+    #[cfg(target_os = "android")]
+    pub(crate) fn phone_tell(&mut self) {
+        if !self.pals.here {
+            return;
+        }
+        let s = &self.settings;
+        if !(s.notices && (s.notices_friends || s.notices_rooms)) {
+            let _ = std::fs::remove_file(phone_file());
+            return self.order(Order::Phone(String::new()));
+        }
+        let kept: Phone = std::fs::read(phone_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        if !kept.token.is_empty() && kept.at + 86_400 > stats::now() {
+            return self.order(Order::Phone(kept.token));
+        }
+        std::thread::spawn(|| {
+            if let Some(key) = post::push_key(jam_ui::server()) {
+                android::ask_phone(&key);
+            }
+        });
+    }
+
+    /// Google's answer.
+    #[cfg(target_os = "android")]
+    pub(crate) fn phone_got(&mut self, token: String) {
+        if let Ok(json) = serde_json::to_vec(&Phone { token, at: stats::now() }) {
+            let _ = std::fs::write(phone_file(), json);
+        }
+        self.phone_tell();
     }
 
     fn order(&self, order: Order) {
@@ -125,6 +250,8 @@ impl App {
                 for print in self.pals.book.denied().cloned().collect::<Vec<_>>() {
                     self.order(Order::Deny(print));
                 }
+                #[cfg(target_os = "android")]
+                self.phone_tell();
                 self.pals_flush();
                 self.push_pals();
             }
@@ -152,50 +279,16 @@ impl App {
     }
 
     fn pals_name(&self, id: &str) -> String {
-        let book = &self.pals.book;
-        let friend = book.friend(id).or_else(|| book.requests.iter().chain(&book.asked).map(|p| &p.friend).find(|f| f.id == id));
-        friend.map_or_else(|| "Alguien".into(), |f| f.name.clone())
+        name_of(&self.pals.book, id)
     }
 
     fn pals_news(&mut self, news: News) {
-        let now = stats::now();
-        let notice = |id: String, kind, from: String, title, text, word| Notice { id, kind, title, text, image: None, target: None, from: Some(from), word, at: now, read: false };
-        let notice = match news {
-            News::Changed => return,
-            News::Request(id) => {
-                self.pals.link = None;
-                let name = self.pals_name(&id);
-                notice(format!("friend:{id}"), Kind::Friend, id, format!("{name} quiere que sean amigos"), "Acepta solo si le mandaste tú la invitación.".into(), None)
-            }
-            News::Friends(id) => {
-                let name = self.pals_name(&id);
-                notice(format!("friends:{id}:{now}"), Kind::Friend, id, format!("{name} y tú ya son amigos"), "Recomiéndale una canción desde su menú.".into(), None)
-            }
-            News::Word { from, id, at, word } => {
-                let name = self.pals_name(&from);
-                let (kind, title, text, image) = match &word {
-                    Word::Song { song, note } => (Kind::Gift, format!("{name} te recomienda «{}»", song.title), says(&song.artist, note), song.thumbnail.clone()),
-                    Word::Music { target, title, subtitle, image, note } => {
-                        let what = match target {
-                            Target::Artist(_) => "a ",
-                            _ => "",
-                        };
-                        (Kind::Gift, format!("{name} te recomienda {what}«{title}»"), says(subtitle, note), image.clone())
-                    }
-                    Word::List { name: list, songs, note } => {
-                        let count = if songs.len() == 1 { "1 canción".into() } else { format!("{} canciones", songs.len()) };
-                        (Kind::Gift, format!("{name} te manda la lista «{list}»"), says(&count, note), songs.iter().find_map(|s| s.thumbnail.clone()))
-                    }
-                    Word::Reply { about, kind: Some(kind), .. } => (Kind::Friend, felt(&name, *kind, about), String::new(), None),
-                    Word::Reply { about, text, .. } => (Kind::Friend, if about.is_empty() { format!("{name} te respondió") } else { format!("{name} responde a «{about}»") }, text.clone(), None),
-                    Word::Room { .. } if at + ROOM_FOR < now => return,
-                    Word::Room { .. } => (Kind::Room, format!("{name} te invita a escuchar juntos"), "Oirán lo mismo a la vez.".into(), None),
-                    Word::Welcome { .. } | Word::Profile { .. } => return,
-                };
-                Notice { image, at, ..notice(format!("word:{id}"), kind, from, title, text, Some(word)) }
-            }
-        };
-        self.mail_add(notice);
+        if matches!(news, News::Request(_)) {
+            self.pals.link = None;
+        }
+        if let Some(notice) = notice_of(&self.pals.book, news, stats::now()) {
+            self.mail_add(notice);
+        }
     }
 
     /// Whoever sent it was silenced: it waits in the list without a sound.
@@ -248,7 +341,7 @@ impl App {
         let Some(parcel) = self.pals.book.outbox.first().cloned() else { return };
         self.pals.mailing = true;
         std::thread::spawn(move || {
-            let result = post::leave(jam_ui::server(), &parcel.address, &parcel.token, &parcel.sealed);
+            let result = post::leave(jam_ui::server(), &parcel.address, &parcel.token, &parcel.sealed, parcel.quiet);
             let _ = slint::invoke_from_event_loop(move || with_app(|app| app.pals_left(parcel, result)));
         });
     }

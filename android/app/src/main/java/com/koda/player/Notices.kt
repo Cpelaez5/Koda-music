@@ -53,6 +53,9 @@ object Notices {
         return if (from <= to) hour in from until to else hour >= from || hour < to
     }
 
+    /** What only said "open Koda" has nothing more to say once it is open, or once it is known what it was. */
+    fun forget(ctx: Context, place: String) = ctx.getSystemService(NotificationManager::class.java).cancel(place, 1)
+
     /** A notice takes the place of the one that was in the same [place]. */
     fun show(ctx: Context, id: String, kind: String, title: String, text: String, place: String = kind) {
         val prefs = prefs(ctx)

@@ -11,6 +11,7 @@ Runs on Cloudflare's free plan (one Durable Object per room or mailbox). Koda le
     npx wrangler dev            # on this computer, port 8787
     node test/room.mjs          # the tests, against it
     node test/box.mjs
+    node test/push.mjs          # starts its own
     npx wrangler deploy
 
 ## Protocol
@@ -59,6 +60,7 @@ Taking someone away is taking away their key, for good.
 | `{t:"deny", k}` | This one no longer; what it wrote is erased |
 | `{t:"note", d}` | For the owner's other devices |
 | `{t:"got", n}` | This device has everything up to `n` |
+| `{t:"phone", k}` | Where Google can wake this phone; `""`, nowhere any more |
 
 | From the relay | |
 |---|---|
@@ -66,7 +68,20 @@ Taking someone away is taking away their key, for good.
 | `{t:"mail", n, k, at, d}` | Message `n`, written with the key `k` (`"me"`: a note) |
 
 `POST /box/<32 hex>` with `X-Koda-Key` and the sealed message (base64, 64 KB at most) leaves one:
-204 kept, 403 that key may not write, 429 too many (100 a day and 60 waiting for each friend).
+204 kept, 403 that key may not write, 429 too many (100 a day and 60 waiting for each friend). With
+`X-Koda-Quiet: 1` no phone is woken for it.
 
 A message is erased when all the devices have it, or after 30 days. A mailbox nobody opens in 180
 days is forgotten; the app builds it again when it comes back.
+
+## Waking a phone
+
+Android closes apps to save battery, and the only connection that stays is Google's. A phone that
+wants to be told at once asks Google for an address that only this relay's key can use, and gives it
+to its mailbox. When something arrives and the phone is not connected, the relay sends it an empty
+web push: Google learns that this phone has something new, not from whom, nor what. Koda wakes up,
+looks in the mailbox and opens it there. It is woken once, until it comes back.
+
+`GET /push` is the public half of the key (VAPID, RFC 8292). The relay makes the pair by itself the
+first time and keeps it: there is nothing to set up, and no account with Google. Turning the notices
+off, or taking Koda off the phone, forgets the address.

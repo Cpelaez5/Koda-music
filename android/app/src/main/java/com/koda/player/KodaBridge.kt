@@ -421,6 +421,27 @@ object KodaBridge {
         runCatching { Notices.settings(ctx, org.json.JSONObject(json)) }
     }
 
+    @JvmStatic
+    fun askPhone(key: String) {
+        Push.ask(appContext ?: return, key)
+    }
+
+    fun safeOnPhone(address: String) {
+        if (nativeLoaded) runCatching { nativeOnPhone(address) }
+    }
+
+    /** The notices to show, as JSON; "?" if it could not look. Blocks a few seconds. */
+    fun safeWoken(ctx: Context): String {
+        ensureNativeLoaded()
+        return runCatching { nativeWoken(ctx.filesDir.absolutePath, ctx.cacheDir.absolutePath) }.getOrDefault("?")
+    }
+
+    @JvmStatic
+    external fun nativeOnPhone(address: String)
+
+    @JvmStatic
+    external fun nativeWoken(files: String, cache: String): String
+
     /** Koda's QR reader, for invitations. */
     @JvmStatic
     fun scanQr(): Boolean {

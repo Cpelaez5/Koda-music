@@ -144,12 +144,15 @@ fn with_bridge<T>(
     }
 }
 
+/// Woken with Koda closed there is no activity, only Kotlin's side: enough to open what is sealed.
+static ALONE: OnceLock<(JavaVM, Global<JClass<'static>>)> = OnceLock::new();
+
 /// Seals (`seal`) or opens bytes with the Android Keystore key (see `vault`). Base64 across JNI.
 pub fn vault(input: &[u8], seal: bool) -> Option<Vec<u8>> {
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::STANDARD;
     let encoded = b64.encode(input);
-    let out = with_bridge(|env, bridge, _| {
+    let ask = |env: &mut Env<'_>, bridge: &JClass<'static>| -> Result<String, String> {
         let arg = JString::from_str(env, &encoded).map_err(|e| e.to_string())?;
         let val = env
             .call_static_method(
@@ -160,7 +163,11 @@ pub fn vault(input: &[u8], seal: bool) -> Option<Vec<u8>> {
             )
             .map_err(|e| e.to_string())?;
         jstring_from_val(env, val)
-    })
+    };
+    let out = match (STATE.get(), ALONE.get()) {
+        (None, Some((vm, bridge))) => vm.attach_current_thread(|env| Ok::<_, jni::errors::Error>(ask(env, bridge.as_ref()))).ok()?,
+        _ => with_bridge(|env, bridge, _| ask(env, bridge)),
+    }
     .ok()?;
     (!out.is_empty()).then(|| b64.decode(out).ok()).flatten()
 }
@@ -462,6 +469,62 @@ pub fn post_notice(id: &str, place: &str, kind: &str, title: &str, text: &str) {
 /// How the notices are, and whether to look for new versions once a day with Koda closed.
 pub fn notice_settings(watch: bool, sound: bool, hide: bool, (from, to): (i32, i32)) {
     let _ = call_with_text(jni_str!("noticeSettings"), &serde_json::json!({"watch": watch, "sound": sound, "hide": hide, "from": from, "to": to}).to_string());
+}
+
+/// Asks Google where it can wake this phone, for the relay with this key. It answers to `nativeOnPhone`.
+pub fn ask_phone(key: &str) {
+    let _ = call_with_text(jni_str!("askPhone"), key);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_koda_player_KodaBridge_nativeOnPhone<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    token: JString<'caller>,
+) {
+    let _ = unowned_env.with_env(|env| -> Result<(), jni::errors::Error> {
+        let token = token.try_to_string(env)?;
+        let _ = slint::invoke_from_event_loop(move || with_app(|app| app.phone_got(token)));
+        Ok(())
+    });
+}
+
+/// Google woke the phone. Blocks a few seconds, not on the main thread. Returns the notices to show as a JSON
+/// list; empty when Koda is there and shows them itself, "?" when it could not look.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_koda_player_KodaBridge_nativeWoken<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    class: JClass<'caller>,
+    files: JString<'caller>,
+    cache: JString<'caller>,
+) -> jni::sys::jstring {
+    let (heard, app) = mpsc::channel();
+    let _ = slint::invoke_from_event_loop(move || {
+        with_app(|app| {
+            app.pals_woken();
+            let _ = heard.send(());
+        })
+    });
+    let here = app.recv_timeout(Duration::from_secs(2)).is_ok();
+    unowned_env
+        .with_env(|env| -> Result<jni::sys::jstring, jni::errors::Error> {
+            let answer = if here {
+                // The system lets it work while this lasts.
+                std::thread::sleep(Duration::from_secs(6));
+                String::new()
+            } else {
+                let (files, cache) = (PathBuf::from(files.try_to_string(env)?), PathBuf::from(cache.try_to_string(env)?));
+                let _ = paths::init_roots(files.clone(), cache, files);
+                if ALONE.get().is_none() {
+                    // SAFETY: a local reference to the class this method was called on.
+                    let class = unsafe { JClass::kind_from_raw(class.into_raw()) };
+                    let _ = ALONE.set((env.get_java_vm()?, env.new_global_ref(&class)?));
+                }
+                crate::friends_ui::look().unwrap_or_else(|| "?".into())
+            };
+            Ok(JString::from_str(env, answer)?.into_raw())
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 /// Before the id of a notice that was pressed.

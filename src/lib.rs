@@ -1105,6 +1105,8 @@ struct App {
     /// Something was heard or added since they were worked out.
     smart_stale: bool,
     utc_offset: i64,
+    /// A notice pressed outside Koda that has not arrived yet, and when.
+    mail_pressed: Option<(String, Instant)>,
     stats_period: usize,
     /// «Tu año en Koda»: what can be told, and the show while it is on.
     recap_periods: Vec<recap::Period>,
@@ -10571,6 +10573,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             smart_lists: Vec::new(),
             smart_stale: true,
             utc_offset: platform::utc_offset(),
+            mail_pressed: None,
             stats_period: 0,
             recap_periods: Vec::new(),
             recap: None,

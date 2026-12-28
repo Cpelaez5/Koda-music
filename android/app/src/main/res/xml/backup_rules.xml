@@ -5,6 +5,7 @@
      connect.json holds the keys of the paired devices. -->
 <full-backup-content>
     <exclude domain="root" path="app_webview/" />
+    <exclude domain="file" path="phone.json" />
     <exclude domain="file" path="connect.json" />
     <exclude domain="file" path="connect.json.tmp" />
 </full-backup-content>

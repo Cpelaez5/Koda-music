@@ -89,14 +89,12 @@ impl App {
         }
         self.mail.save();
         self.push_mail();
+        // Pressed outside while Koda was closed: it was only waiting for this to arrive.
+        if self.mail_pressed.take_if(|(id, at)| *id == notice.id || at.elapsed() > PRESSED).is_some_and(|(id, _)| id == notice.id) {
+            return self.mail_open(&notice.id);
+        }
         let s = &self.settings;
-        let wanted = s.notices
-            && match notice.kind {
-                Kind::Update => s.notices_updates,
-                Kind::Album => s.notices_albums,
-                Kind::Friend | Kind::Gift => s.notices_friends,
-                Kind::Room => s.notices_rooms,
-            };
+        let wanted = wanted(s, notice.kind);
         let hour = ((stats::now() as i64 + self.utc_offset).rem_euclid(86_400) / 3600) as i32;
         let quiet = s.notices_quiet && mail::quiet(hour, s.notices_from, s.notices_to);
         if !wanted || quiet || self.pals_muted(notice.from.as_deref()) {
@@ -147,6 +145,9 @@ impl App {
             if id.starts_with("update:") {
                 self.open_updates();
                 self.check_updates(false);
+            } else {
+                self.mail_pressed = Some((id.into(), Instant::now()));
+                self.mail_show();
             }
             return;
         };
@@ -332,8 +333,29 @@ impl App {
             _ => return false,
         };
         *field = value;
+        #[cfg(target_os = "android")]
+        self.phone_tell();
         true
     }
+}
+
+/// How long a notice that was pressed waits for what it is about.
+const PRESSED: Duration = Duration::from_secs(40);
+
+pub(crate) fn wanted(s: &Settings, kind: Kind) -> bool {
+    s.notices
+        && match kind {
+            Kind::Update => s.notices_updates,
+            Kind::Album => s.notices_albums,
+            Kind::Friend | Kind::Gift => s.notices_friends,
+            Kind::Room => s.notices_rooms,
+        }
+}
+
+/// What Android needs to show it.
+#[cfg(target_os = "android")]
+pub(crate) fn outside(notice: &Notice) -> serde_json::Value {
+    serde_json::json!({"id": notice.id, "place": place(notice), "kind": notice.kind.name(), "title": notice.title, "text": notice.text})
 }
 
 /// Two notices with the same place are not both kept by the system: the newest version, the last

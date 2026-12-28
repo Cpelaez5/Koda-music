@@ -5,6 +5,9 @@
 // README.md.
 
 import { DurableObject } from "cloudflare:workers";
+import { signer, wake } from "./push.js";
+
+export { Signer } from "./push.js";
 
 const MAX_PEOPLE = 32;
 const MAX_MESSAGE = 64 * 1024;
@@ -26,12 +29,16 @@ const MAX_DEVICES = 8;
 const MAX_WAITING = 400;
 const MAX_FROM_ONE = 60;
 const MAX_A_DAY = 100;
+/** A phone that was woken and has not come yet is not woken again for this long. */
+const WAKE_AGAIN = 10 * 60 * 1000;
 
 export default {
 	async fetch(request, env) {
 		const path = new URL(request.url).pathname;
 		const box = path.match(/^\/box\/([0-9a-f]{32})$/)?.[1];
 		if (box) return toBox(request, env, box);
+		// The key with which the phones ask to be woken by this relay and by nobody else.
+		if (path === "/push") return new Response(await signer(env).key());
 		const room = path.match(/^\/room\/([0-9a-f]{64})$/)?.[1];
 		if (!room) return new Response("Koda", { status: 404 });
 		if (request.headers.get("Upgrade") !== "websocket") return new Response("WebSocket", { status: 426 });
@@ -50,7 +57,7 @@ async function toBox(request, env, box) {
 		if (Number(request.headers.get("Content-Length") ?? 0) > MAX_MESSAGE) return new Response("Too big", { status: 413 });
 		const text = await request.text();
 		if (!text || text.length > MAX_MESSAGE || !BASE64.test(text)) return new Response("What?", { status: 400 });
-		return env.BOXES.getByName(box).fetch(new Request(request.url, { method: "POST", headers: { "X-Koda-Key": request.headers.get("X-Koda-Key") }, body: text }));
+		return env.BOXES.getByName(box).fetch(new Request(request.url, { method: "POST", headers: { "X-Koda-Key": request.headers.get("X-Koda-Key"), "X-Koda-Quiet": request.headers.get("X-Koda-Quiet") ?? "" }, body: text }));
 	}
 	if (request.headers.get("Upgrade") !== "websocket") return new Response("WebSocket", { status: 426 });
 	const secret = request.headers.get("X-Koda-Box") ?? "";
@@ -62,6 +69,7 @@ async function toBox(request, env, box) {
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+const PHONE = /^[\w:-]{20,1024}$/;
 
 /**
  * A person's mailbox. Each friend writes with a key of their own that the owner allowed, so taking
@@ -91,10 +99,13 @@ export class Box extends DurableObject {
 				CREATE TABLE keys (k TEXT PRIMARY KEY, once INTEGER NOT NULL, gone INTEGER NOT NULL, day INTEGER NOT NULL, sent INTEGER NOT NULL);
 				CREATE TABLE devices (id TEXT PRIMARY KEY, got INTEGER NOT NULL, seen INTEGER NOT NULL);`);
 		}
+		// Where to wake the phones that asked for it.
+		this.sql.exec("CREATE TABLE IF NOT EXISTS phones (id TEXT PRIMARY KEY, token TEXT NOT NULL, at INTEGER NOT NULL)");
 		const id = request.headers.get("X-Koda-Device");
 		const now = Date.now();
 		this.sql.exec("INSERT INTO devices VALUES (?, 0, ?) ON CONFLICT (id) DO UPDATE SET seen = excluded.seen", id, now);
 		this.sql.exec("DELETE FROM devices WHERE id NOT IN (SELECT id FROM devices ORDER BY seen DESC LIMIT ?)", MAX_DEVICES);
+		this.sql.exec("DELETE FROM phones WHERE id NOT IN (SELECT id FROM devices)");
 		await this.ctx.storage.setAlarm(now + DAY);
 
 		const [client, server] = Object.values(new WebSocketPair());
@@ -121,7 +132,25 @@ export class Box extends DurableObject {
 		if (sent >= MAX_A_DAY || waiting.all_ >= MAX_WAITING || waiting.one >= MAX_FROM_ONE) return new Response("Later", { status: 429 });
 		this.sql.exec("UPDATE keys SET day = ?, sent = ?, gone = ? WHERE k = ?", day, sent + 1, key.once ? 1 : 0, k);
 		this.add(k, await request.text(), now);
+		// A change of name or picture wakes nobody.
+		if (request.headers.get("X-Koda-Quiet") !== "1") this.ctx.waitUntil(this.wake(now));
 		return new Response(null, { status: 204 });
+	}
+
+	/** The phones that are not here now. */
+	async wake(now) {
+		if (!this.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'phones'").toArray().length) return;
+		const here = new Set(this.ctx.getWebSockets().map((ws) => ws.deserializeAttachment()?.id));
+		const away = this.sql
+			.exec("SELECT id, token FROM phones JOIN devices USING (id) WHERE at <= seen OR at < ?", now - WAKE_AGAIN)
+			.toArray()
+			.filter(({ id }) => !here.has(id));
+		for (const { id } of away) this.sql.exec("UPDATE phones SET at = ? WHERE id = ?", now, id);
+		await Promise.all(
+			away.map(async ({ id, token }) => {
+				if (!(await wake(this.env, token))) this.sql.exec("DELETE FROM phones WHERE id = ? AND token = ?", id, token);
+			}),
+		);
 	}
 
 	add(k, d, at) {
@@ -167,6 +196,13 @@ export class Box extends DurableObject {
 						this.sql.exec("DELETE FROM mail WHERE n = (SELECT MIN(n) FROM mail WHERE k = 'me')");
 					}
 					this.add("me", m.d, Date.now());
+				}
+				return;
+			// Where to wake this device when it is not here; empty, nowhere any more.
+			case "phone":
+				if (m.k === "") this.sql.exec("DELETE FROM phones WHERE id = ?", id);
+				else if (typeof m.k === "string" && PHONE.test(m.k)) {
+					this.sql.exec("INSERT INTO phones VALUES (?, ?, 0) ON CONFLICT (id) DO UPDATE SET token = excluded.token", id, m.k);
 				}
 				return;
 			case "got":

@@ -3979,8 +3979,9 @@ component MailRow inherits Rectangle {
             spacing: Space.md;
             VerticalLayout {
                 alignment: start;
-                if root.note.kind == "update": Image { source: @image-url("icons/koda-256.png"); width: 44px; height: 44px; }
-                if root.note.kind == "friend" || root.note.kind == "room": Rectangle {
+                // Koda itself, when it is not from anyone.
+                if root.note.kind == "update" || (root.note.kind == "friend" && root.note.who == ""): Image { source: @image-url("icons/koda-256.png"); width: 44px; height: 44px; }
+                if (root.note.kind == "friend" && root.note.who != "") || root.note.kind == "room": Rectangle {
                     width: 44px;
                     height: 44px;
                     Face { size: 44px; name: root.note.who; photo: root.note.photo; has-photo: root.note.has-photo; }

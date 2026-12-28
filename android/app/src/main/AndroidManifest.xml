@@ -9,6 +9,11 @@
     <!-- So that the daily look for a new version goes on after restarting the phone. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Being told at once that a friend sent something, with Koda closed (see Push.kt). -->
+    <uses-permission android:name="com.google.android.c2dm.permission.RECEIVE" />
+    <queries>
+        <package android:name="com.google.android.gms" />
+    </queries>
     <!-- Being found by another Koda on the wifi, while this phone lets itself be controlled. -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
@@ -79,6 +84,17 @@
             android:name=".VersionJob"
             android:exported="false"
             android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- Whoever sends here must hold a permission that only Google's services have. -->
+        <receiver
+            android:name=".PushReceiver"
+            android:exported="true"
+            android:permission="com.google.android.c2dm.permission.SEND">
+            <intent-filter>
+                <action android:name="com.google.android.c2dm.intent.RECEIVE" />
+                <action android:name="com.google.android.c2dm.intent.REGISTRATION" />
+            </intent-filter>
+        </receiver>
 
         <service
             android:name=".KodaPlaybackService"
