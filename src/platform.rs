@@ -394,6 +394,10 @@ pub fn utc_offset() -> i64 {
 /// location, on a worker thread; it also makes Koda searchable from Start.
 #[cfg(windows)]
 pub fn ensure_start_menu_shortcut() {
+    // A test Koda must not take over the user's shortcut.
+    if std::env::var_os("KODA_HOME").is_some() {
+        return;
+    }
     std::thread::spawn(|| {
         let Ok(exe) = std::env::current_exe() else { return };
         let Some(programs) = dirs::data_dir().map(|d| d.join("Microsoft").join("Windows").join("Start Menu").join("Programs")) else { return };
