@@ -1871,6 +1871,7 @@ mod tests {
                 renamed: false,
                 id: 1,
                 origin: None,
+                shared: None,
                 name: "Mix\u{0007}".into(),
                 items: vec![
                     Item::Local {

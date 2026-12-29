@@ -154,7 +154,7 @@ impl App {
         notice.read = true;
         let (kind, target, word) = (notice.kind, notice.target.clone(), notice.word.clone());
         // Entered: it has nothing more to say.
-        if kind == Kind::Room {
+        if kind == Kind::Room && !matches!(word, Some(Word::Shared { .. })) {
             self.mail.notices.retain(|n| n.id != id);
         }
         self.mail.save();
@@ -204,6 +204,7 @@ impl App {
         match action {
             // Pressed here, on the song itself.
             "open" if self.mail.notices.iter().any(|n| n.id == id && matches!(n.word, Some(Word::Song { .. } | Word::List { .. }))) => self.mail_action(id, "play"),
+            "open" if self.mail.notices.iter().any(|n| n.id == id && matches!(n.word, Some(Word::Shared { .. }))) => self.mail_action(id, "enter"),
             "reply" => self.reply_open(id),
             "open" if self.mail.notices.iter().any(|n| n.id == id && matches!(n.word, Some(Word::Reply { .. }))) => self.reply_open(id),
             "open" => self.mail_open(id),

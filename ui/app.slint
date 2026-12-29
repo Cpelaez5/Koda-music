@@ -285,6 +285,13 @@ export global Device {
     in-out property <length> win-width;
     in-out property <length> win-height;
     in-out property <length> inset-bottom;
+    /// A menu is open or a song is being dragged: the list under it waits before it changes.
+    in-out property <bool> holding;
+}
+
+/// The user's lists, for the menus that can save a song in one.
+export global Mine {
+    in property <[string]> lists;
 }
 
 /// Clock for decorative motion: scrolling titles, the «now playing» bars, spinning covers and the
@@ -310,6 +317,8 @@ global Dnd {
     in-out property <length> y;
     in-out property <bool> over-queue;
     in-out property <int> insert-at: -1;
+    /// It is over its own list, where it can take another place.
+    in-out property <bool> over-list;
     /// The queue panel is on screen: cards can be dragged to it.
     in-out property <bool> queue-shown;
 
@@ -1333,11 +1342,14 @@ export global Initial {
 }
 
 component JamName inherits VerticalLayout {
-    in property <string> hint: "Tu nombre en la sala";
+    in property <string> hint: "Tu nombre";
     in property <string> value;
     in property <bool> phone;
     in property <color> ground: Theme.raised;
     callback renamed(string);
+    // It can also change from elsewhere: a copy that comes back, another field.
+    property <string> now: root.value;
+    changed now => { if (!name.has-focus && name.text != root.value) { name.text = root.value; } }
     name := Field {
         ground: root.ground;
         placeholder-text: root.hint;
@@ -1605,9 +1617,10 @@ component ActionSheet {
     property <length> at-y;
     /// Desktop: a menu floating at the pointer; touch: a sheet from the bottom.
     property <bool> float: !Device.touch;
-    public function show() { popup.show(); }
+    public function show() { Device.holding = true; popup.show(); }
     /// Desktop: open at the pointer, in window coordinates.
     public function show-at-window(x: length, y: length) {
+        Device.holding = true;
         root.at-x = x;
         root.at-y = y;
         popup.show();
@@ -1618,6 +1631,7 @@ component ActionSheet {
     function finish() {
         root.closing = false;
         root.lists = false;
+        Device.holding = false;
         popup.close();
     }
 
@@ -1637,6 +1651,14 @@ component ActionSheet {
         interval: 16ms;
         running: !popup.up;
         triggered => { popup.up = true; }
+    }
+    // The keyboard is the menu's while it is open: Escape closes it.
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { root.done(); }
+            accept
+        }
     }
     Timer {
         interval: root.float ? 100ms : 190ms;
@@ -1743,6 +1765,101 @@ component ActionSheet {
     }
 }
 
+/// What goes over a list whose songs are being dragged (the queue, or a list being ordered). The
+/// rows on screen are the only ones alive, so what must survive scrolling is here and not in a row.
+component DragLayer {
+    in property <bool> touch;
+    in property <bool> rail;
+    in property <bool> dragging;
+    in property <float> push;
+    in property <length> middle;
+    in property <length> row-height;
+    in property <Entry> entry;
+    callback step();
+    callback pointer-at(length);
+    callback pointer-release(bool);
+    callback wheel(length);
+    callback grip-begin(length);
+    callback grip-move(length);
+    callback grip-end(bool);
+
+    // Auto-scroll while the dragged song pushes against the top or bottom.
+    Timer {
+        interval: 16ms;
+        running: root.dragging && root.push != 0;
+        triggered => { root.step(); }
+    }
+    // Mouse drags: while one is on, this layer covers the list. It gets nothing while the dragged row
+    // holds the mouse; if that row scrolls out and is recycled, the pointer, the wheel and the release
+    // land here and the drag carries on.
+    if !root.touch && root.dragging: TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.move) { root.pointer-at(self.mouse-y); }
+            if (event.kind == PointerEventKind.up) { root.pointer-release(true); }
+            if (event.kind == PointerEventKind.cancel) { root.pointer-release(false); }
+        }
+        scroll-event(event) => {
+            root.wheel(event.delta-y);
+            accept
+        }
+    }
+    // Touch: the grip column. Outside the list's scrolling, so a drag starts as soon as the finger
+    // moves and nothing takes the gesture away.
+    if root.touch && !root.rail: TouchArea {
+        x: parent.width - 48px;
+        width: 48px;
+        property <bool> started: false;
+        moved => {
+            if (self.pressed) {
+                if (!self.started && abs(self.mouse-y - self.pressed-y) > 4px) {
+                    self.started = true;
+                    root.grip-begin(self.pressed-y);
+                }
+                if (self.started) { root.grip-move(self.mouse-y - self.pressed-y); }
+            }
+        }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) { self.started = false; }
+            if (event.kind == PointerEventKind.up && self.started) { root.grip-end(true); self.started = false; }
+            if (event.kind == PointerEventKind.cancel && self.started) { root.grip-end(false); self.started = false; }
+        }
+    }
+    // The song being moved, lifted above the list and following the finger / pointer.
+    if root.dragging: Rectangle {
+        x: 0;
+        y: root.middle - root.row-height / 2;
+        width: parent.width;
+        height: root.row-height;
+        border-radius: Radius.sm;
+        background: Theme.raised;
+        border-width: 1px;
+        border-color: Theme.accent.with-alpha(0.5);
+        drop-shadow-blur: 20px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: #000000b3;
+        if root.rail: Cover { width: 52px; height: 52px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; source: root.entry.cover; has-image: root.entry.has-cover; }
+        if !root.rail: HorizontalLayout {
+            padding-left: root.touch ? Space.xs : Space.sm;
+            padding-right: root.touch ? Space.xs : Space.md;
+            padding-top: 6px;
+            padding-bottom: 6px;
+            spacing: root.touch ? Space.sm : Space.md;
+            Cover { width: root.touch ? 46px : 44px; height: self.width; y: (parent.height - self.height) / 2; source: root.entry.cover; has-image: root.entry.has-cover; }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text { text: root.entry.name; color: root.entry.playing ? Theme.accent : Theme.text; font-weight: 600; overflow: elide; }
+                Text { text: root.entry.detail; color: Theme.muted; font-size: Font.small; overflow: elide; }
+            }
+            Rectangle {
+                width: 40px;
+                Icon { source: @image-url("icons/dots-six-vertical.svg"); tint: Theme.accent; width: 20px; height: 20px; }
+            }
+        }
+    }
+}
+
 component TrackList inherits ListView {
     in property <[Entry]> entries;
     in property <[string]> playlists;
@@ -1756,6 +1873,11 @@ component TrackList inherits ListView {
     in property <bool> offer-download;
     /// The queue: its own menu, and a row can be dragged to a new place.
     in property <bool> in-queue;
+    /// One of the user's lists: its songs can take another place, dragged or from their menu.
+    in property <bool> sortable;
+    /// The list is being ordered: grips on the rows, and nothing else to press.
+    in property <bool> arranging;
+    property <bool> sorts: root.in-queue || root.arranging;
     /// The compact queue: only the covers. Everything else (drag, drops, menu) works the same.
     in property <bool> rail;
     /// The view the list is in: the menu leaves out what would be pointless there ("Ir al
@@ -1775,6 +1897,16 @@ component TrackList inherits ListView {
         && Dnd.y >= self.absolute-position.y && Dnd.y <= self.absolute-position.y + self.height;
     property <int> dnd-at: !self.dnd-over ? -1
         : max(0, min(root.entries.length, round((Dnd.y - self.absolute-position.y - self.content-y) / root.row-h)));
+    property <bool> own-over: root.sortable && root.lib-drag >= 0 && Dnd.active && !Dnd.over-queue
+        && Dnd.x >= self.absolute-position.x && Dnd.x <= self.absolute-position.x + self.width
+        && Dnd.y >= self.absolute-position.y && Dnd.y <= self.absolute-position.y + self.height;
+    property <int> own-at: !self.own-over ? -1
+        : max(0, min(root.entries.length, round((Dnd.y - self.absolute-position.y - self.content-y) / root.row-h)));
+    /// Where the line that says «here» goes.
+    property <int> mark-at: root.dnd-over ? root.dnd-at : root.own-at;
+    changed own-over => { Dnd.over-list = self.own-over; }
+    changed drag-from => { Device.holding = self.drag-from >= 0; }
+    changed lib-drag => { Device.holding = self.lib-drag >= 0; }
     changed dnd-over => { if (root.in-queue) { Dnd.over-queue = self.dnd-over; } }
     changed dnd-at => { if (root.in-queue) { Dnd.insert-at = self.dnd-at; } }
     callback activate(int);
@@ -1884,7 +2016,7 @@ component TrackList inherits ListView {
     for entry[i] in root.entries: Rectangle {
         height: root.row-h;
         // The panel around the queue draws the dragged song (its row may scroll out of existence).
-        opacity: root.in-queue && root.drag-from == i ? 0 : 1;
+        opacity: root.sorts && root.drag-from == i ? 0 : 1;
 
     cell := Rectangle {
         property <bool> held: false;
@@ -1907,8 +2039,8 @@ component TrackList inherits ListView {
         drop-shadow-offset-y: root.drag-from == i ? 6px : 0px;
         drop-shadow-color: #00000099;
         animate background { duration: Motion.instant; easing: Motion.ease-out; }
-        if root.dnd-over && (root.dnd-at == i || (root.dnd-at == root.entries.length && i == root.entries.length - 1)): Rectangle {
-            y: root.dnd-at == i ? -1.5px : parent.height - 1.5px;
+        if root.mark-at >= 0 && (root.mark-at == i || (root.mark-at == root.entries.length && i == root.entries.length - 1)): Rectangle {
+            y: root.mark-at == i ? -1.5px : parent.height - 1.5px;
             height: 3px;
             border-radius: 1.5px;
             background: Theme.accent;
@@ -1916,7 +2048,7 @@ component TrackList inherits ListView {
         }
         hold := Timer {
             interval: 480ms;
-            running: root.touch && root.menu && !entry.is-dir && row.pressed && !parent.held && root.drag-from < 0
+            running: root.touch && root.menu && !root.arranging && !entry.is-dir && row.pressed && !parent.held && root.drag-from < 0
                 && abs(row.mouse-x - row.pressed-x) < 10px && abs(row.mouse-y - row.pressed-y) < 10px;
             triggered => {
                 parent.held = true;
@@ -1924,15 +2056,15 @@ component TrackList inherits ListView {
             }
         }
         row := TouchArea {
-            double-clicked => { if (!root.touch) { root.activate(i); } }
+            double-clicked => { if (!root.touch && !root.arranging) { root.activate(i); } }
             clicked => {
-                if (!parent.held && (entry.is-dir || root.touch)) { root.activate(i); }
+                if (!parent.held && !root.arranging && (entry.is-dir || root.touch)) { root.activate(i); }
                 parent.held = false;
             }
             // Dragging a queue row on desktop: the row follows the pointer and the others make room.
             // On touch, vertical swipes scroll the list; the grip (≡) on the right drags instead.
             moved => {
-                if (!root.touch && root.in-queue && self.pressed && parent.left-press && (root.drag-from == i || abs(self.mouse-y - self.pressed-y) > 8px)) {
+                if (!root.touch && root.sorts && self.pressed && parent.left-press && (root.drag-from == i || abs(self.mouse-y - self.pressed-y) > 8px)) {
                     if (root.drag-from != i) { root.grab-offset = self.pressed-y; }
                     // The row moves with the pointer, so the pointer's position relative to it
                     // only holds the part not yet applied: add what the row has already moved.
@@ -1940,7 +2072,7 @@ component TrackList inherits ListView {
                     root.drag-from = i;
                 }
                 // A library song dragged out of its row: it can be dropped on the queue.
-                if (!root.touch && !root.in-queue && root.menu && !entry.is-dir && self.pressed && parent.left-press
+                if (!root.touch && !root.sorts && root.menu && !entry.is-dir && self.pressed && parent.left-press
                     && (root.lib-drag == i || abs(self.mouse-x - self.pressed-x) > 10px || abs(self.mouse-y - self.pressed-y) > 10px)) {
                     if (root.lib-drag != i) {
                         root.lib-drag = i;
@@ -1974,6 +2106,9 @@ component TrackList inherits ListView {
                 if ((event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) && root.lib-drag == i) {
                     if (event.kind == PointerEventKind.up && Dnd.over-queue && Dnd.insert-at >= 0) {
                         root.action(i, "enqueue-at:" + Dnd.insert-at);
+                    } else if (event.kind == PointerEventKind.up && root.own-at >= 0) {
+                        root.drop-to = root.own-at > i ? root.own-at - 1 : root.own-at;
+                        if (root.drop-to != i) { root.move(i, root.drop-to); }
                     }
                     root.lib-drag = -1;
                     Dnd.active = false;
@@ -2054,7 +2189,7 @@ component TrackList inherits ListView {
                 }
             }
             // The heart shows on hover (or always on touch), and stays (filled) on favourites.
-            if root.hearts && !entry.is-dir && (root.touch || root.width > 380px || entry.favorite): VerticalLayout {
+            if root.hearts && !root.arranging && !entry.is-dir && (root.touch || root.width > 380px || entry.favorite): VerticalLayout {
                 alignment: center;
                 HeartButton {
                     liked: entry.favorite;
@@ -2070,7 +2205,7 @@ component TrackList inherits ListView {
             }
             if !root.touch && root.width > 320px: Text { text: entry.duration; color: Theme.faint; vertical-alignment: center; font-size: Font.small; width: 40px; horizontal-alignment: right; }
             // Centred like the heart (a layout ignores y).
-            if root.touch && root.menu && !entry.is-dir: VerticalLayout {
+            if root.touch && root.menu && !root.arranging && !entry.is-dir: VerticalLayout {
                 alignment: center;
                 IconButton {
                     icon: @image-url("icons/dots-three.svg");
@@ -2081,7 +2216,7 @@ component TrackList inherits ListView {
             }
             // Touch queue: the grip (≡). The queue panel puts a strip over this column that handles
             // the drag, so it starts at once and survives scrolling.
-            if root.touch && root.in-queue && !entry.is-dir: Rectangle {
+            if ((root.touch && root.in-queue) || root.arranging) && !entry.is-dir: Rectangle {
                 width: 40px;
                 Icon {
                     source: @image-url("icons/dots-six-vertical.svg");
@@ -2106,8 +2241,8 @@ component TrackList inherits ListView {
                 { id: "play-next", label: "Reproducir a continuación", icon: @image-url("icons/menu/play-next.svg"), shown: true },
                 { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: !root.in-queue },
                 { id: "remove-queue", label: "Quitar de la cola", icon: @image-url("icons/menu/x.svg"), shown: root.in-queue && !entry.playing },
-                { id: "move-up", label: "Subir una posición", icon: @image-url("icons/menu/arrow-up.svg"), shown: root.in-queue && i > 0 },
-                { id: "move-down", label: "Bajar una posición", icon: @image-url("icons/menu/arrow-down.svg"), shown: root.in-queue && i < root.entries.length - 1 },
+                { id: "move-up", label: "Subir una posición", icon: @image-url("icons/menu/arrow-up.svg"), shown: (root.in-queue || root.sortable) && i > 0 },
+                { id: "move-down", label: "Bajar una posición", icon: @image-url("icons/menu/arrow-down.svg"), shown: (root.in-queue || root.sortable) && i < root.entries.length - 1 },
                 { id: "favorite", label: entry.favorite ? "Quitar de Mis favoritos" : "Guardar en Mis favoritos", icon: entry.favorite ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg"), shown: true },
                 { id: "playlists", label: "Guardar en una lista", icon: @image-url("icons/menu/playlist.svg"), shown: true },
                 { id: "recommend", label: "Recomendar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: true },
@@ -2254,6 +2389,8 @@ component MediaTile inherits Rectangle {
             detail: root.card.subtitle;
             cover: root.card.cover;
             has-cover: root.card.has-cover;
+            playlists: Mine.lists;
+            pick-playlist(p) => { root.act("to-list:" + p); }
             items: [
                 { id: "open", label: "Abrir", icon: @image-url("icons/caret-right.svg"), shown: true },
                 { id: "mix", label: "Comenzar mix", icon: @image-url("icons/menu/radio.svg"), shown: root.card.kind == "artist" || root.card.kind == "song" },
@@ -2263,6 +2400,7 @@ component MediaTile inherits Rectangle {
                 { id: "play-next", label: "Reproducir a continuación", icon: @image-url("icons/menu/play-next.svg"), shown: root.card.kind != "artist" },
                 { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: root.card.kind != "artist" },
                 { id: "favorite", label: root.card.on ? "Quitar de Mis favoritos" : "Guardar en Mis favoritos", icon: root.card.on ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg"), shown: root.card.kind == "song" },
+                { id: "playlists", label: "Guardar en una lista", icon: @image-url("icons/menu/playlist.svg"), shown: root.card.kind == "song" },
                 { id: "download", label: "Descargar", icon: @image-url("icons/menu/download-simple.svg"), shown: root.card.kind == "song" },
                 { id: "go-artist", label: "Ir al artista", icon: @image-url("icons/menu/microphone-stage.svg"), shown: root.card.kind == "song" },
                 { id: "save", label: "Guardar como lista", icon: @image-url("icons/menu/playlist.svg"), shown: root.card.kind == "list" },
@@ -2325,12 +2463,15 @@ component SongCell inherits Rectangle {
             detail: root.card.subtitle;
             cover: root.card.cover;
             has-cover: root.card.has-cover;
+            playlists: Mine.lists;
+            pick-playlist(p) => { root.act("to-list:" + p); }
             items: [
                 { id: "open", label: "Reproducir", icon: @image-url("icons/menu/play.svg"), shown: true },
                 { id: "mix", label: "Comenzar mix", icon: @image-url("icons/menu/radio.svg"), shown: true },
                 { id: "play-next", label: "Reproducir a continuación", icon: @image-url("icons/menu/play-next.svg"), shown: true },
                 { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: true },
                 { id: "favorite", label: root.card.on ? "Quitar de Mis favoritos" : "Guardar en Mis favoritos", icon: root.card.on ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg"), shown: true },
+                { id: "playlists", label: "Guardar en una lista", icon: @image-url("icons/menu/playlist.svg"), shown: true },
                 { id: "recommend", label: "Recomendar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: true },
                 { id: "download", label: "Descargar", icon: @image-url("icons/menu/download-simple.svg"), shown: true },
                 { id: "go-artist", label: "Ir al artista", icon: @image-url("icons/menu/microphone-stage.svg"), shown: true },
@@ -3604,6 +3745,8 @@ export global Pals {
     in property <image> gift-cover;
     in property <bool> gift-has-cover;
     in property <bool> gift-room;
+    /// Without a cover nor a line to go with it: an invitation.
+    in property <bool> gift-plain;
     in property <int> picked;
     callback act(string, string);
     callback pick(string);
@@ -4269,6 +4412,11 @@ component LinkSheet inherits Rectangle {
 }
 
 component FriendsPanel inherits Rectangle {
+    // As it was on opening: the field does not go away with the first letter.
+    property <bool> nameless;
+    property <int> asking: (Pals.offered ? 1 : 0) + (root.adding ? 2 : 0);
+    changed asking => { root.nameless = root.my-name == ""; }
+    init => { root.nameless = root.my-name == ""; }
     in property <string> my-name;
     callback renamed(string);
     callback scan();
@@ -4303,7 +4451,7 @@ component FriendsPanel inherits Rectangle {
                 }
                 if Pals.offered: VerticalLayout {
                     spacing: Space.sm;
-                    if root.my-name == "": JamName { hint: "Tu nombre, para que sepa quién eres"; value: root.my-name; phone: Device.touch; renamed(text) => { root.renamed(text); } }
+                    if root.nameless: JamName { hint: "Tu nombre, para que sepa quién eres"; value: root.my-name; phone: Device.touch; renamed(text) => { root.renamed(text); } }
                     AskCard {
                         name: Pals.offer-name;
                         title: Pals.offer-name == "" ? "Te invitan a ser amigos en Koda" : Pals.offer-name + " te invita a ser amigos en Koda";
@@ -4353,7 +4501,7 @@ component FriendsPanel inherits Rectangle {
                             Text { text: "Agregar a un amigo"; color: Theme.text; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
                             IconButton { icon: @image-url("icons/x.svg"); accessible-role: button; accessible-label: "Cerrar"; clicked => { root.adding = false; } }
                         }
-                        if root.my-name == "": JamName { hint: "Tu nombre, para que sepa quién eres"; value: root.my-name; phone: Device.touch; renamed(text) => { root.renamed(text); } }
+                        if root.nameless: JamName { hint: "Tu nombre, para que sepa quién eres"; value: root.my-name; phone: Device.touch; renamed(text) => { root.renamed(text); } }
                         if Pals.has-link: HorizontalLayout {
                             alignment: center;
                             Rectangle {
@@ -4408,6 +4556,126 @@ component FriendsPanel inherits Rectangle {
     }
 }
 
+/// Lists edited with friends (answered by shared_ui.rs).
+export global Lists {
+    in-out property <bool> open;
+    /// Which of the lists are shared, in the order of the side bar.
+    in property <[bool]> flags;
+    in property <string> id;
+    in property <string> name;
+    in property <bool> empty;
+    /// The one in the sheet is shared, and this person made it.
+    in property <bool> on;
+    in property <bool> mine;
+    /// A new invitation is on its way to those who stay.
+    in property <bool> changing;
+    in property <string> people;
+    /// Songs that are a file, and how the others hear them.
+    in property <string> files;
+    in property <image> code;
+    /// Friends invited by name, who can be taken out one by one.
+    in property <[Pal]> guests;
+    /// Someone's invitation was opened here.
+    in property <bool> offered;
+    in property <string> from;
+    /// To be confirmed: 1 stop sharing, 2 leaving, 3 a new invitation, 4 taking out `out-name`.
+    in-out property <int> sure;
+    in-out property <string> out-id;
+    in-out property <string> out-name;
+    callback act(string, string);
+}
+
+/// Sharing a list, who is in it, or going into someone's.
+component ListCard inherits Rectangle {
+    in property <length> tallest;
+    in property <string> name;
+    callback renamed(string);
+    // As it was on opening: the field does not go away with the first letter.
+    property <bool> nameless;
+    init => { root.nameless = root.name == ""; }
+    // Texts that wrap say how wide they are: inside another layout they would ask for one line.
+    property <length> line: root.width - 2 * Space.xl;
+    height: min(list-body.preferred-height, root.tallest);
+    border-radius: Radius.lg;
+    background: Theme.raised;
+    border-width: 1px;
+    border-color: Theme.line;
+    drop-shadow-blur: 40px;
+    drop-shadow-offset-y: 16px;
+    drop-shadow-color: #000000a0;
+    TouchArea { }
+    Flickable {
+        width: root.width;
+        height: root.height;
+        content-width: self.width;
+        content-height: list-body.preferred-height;
+        list-body := VerticalLayout {
+            width: root.width;
+            padding: Space.xl;
+            spacing: Space.lg;
+            LinkHead {
+                title: Lists.offered ? (Lists.from == "" ? "Te invitan a una lista" : Lists.from + " te invita a una lista") : Lists.on ? Lists.name : "Compartir «" + Lists.name + "»";
+                close => { Lists.act("", "close"); }
+            }
+            if Lists.offered: Text { text: "Podrás añadir, quitar y ordenar sus canciones. Lo que cambies lo verán todos los que estén en ella."; color: Theme.muted; wrap: word-wrap; }
+            if !Lists.offered && !Lists.on: Text { text: "Quien entre podrá añadir, quitar y ordenar canciones, y los cambios les llegan a todos. Va cifrada: solo la abre quien tenga la invitación."; color: Theme.muted; wrap: word-wrap; }
+            if (Lists.offered || !Lists.on) && root.nameless: JamName { value: root.name; phone: Device.touch; ground: Theme.surface; renamed(text) => { root.renamed(text); } }
+            if Lists.offered: HorizontalLayout {
+                spacing: Space.sm;
+                alignment: end;
+                Button { label: "Ahora no"; ground: Theme.surface; clicked => { Lists.act("", "close"); } }
+                Button { label: "Entrar"; primary: true; clicked => { Lists.act("", "enter"); } }
+            }
+            if !Lists.offered && !Lists.on: VerticalLayout {
+                spacing: Space.sm;
+                Button { label: "Compartir la lista"; primary: true; clicked => { Lists.act(Lists.id, "start"); } }
+                if Pals.friends.length > 0 && !Lists.empty: Button { label: "Mandar solo una copia"; ground: Theme.surface; clicked => { Lists.act(Lists.id, "copy-of"); } }
+            }
+            if !Lists.offered && Lists.on && Lists.sure == 0: VerticalLayout {
+                spacing: Space.md;
+                Text { width: root.line; text: Lists.changing ? "Cambiando la invitación…" : Lists.people; color: Theme.muted; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: Space.sm;
+                    Button { label: "Compartir"; primary: true; horizontal-stretch: 1; clicked => { Lists.act("", "share"); } }
+                    if Pals.friends.length > 0: Button { label: "A un amigo"; ground: Theme.surface; horizontal-stretch: 1; clicked => { Lists.act("", "friend"); } }
+                    if Pals.friends.length == 0: Button { label: "Copiar enlace"; ground: Theme.surface; horizontal-stretch: 1; clicked => { Lists.act("", "link"); } }
+                }
+                CodeCard { code: Lists.code; }
+                Text { width: root.line; text: "Que lo escaneen con Koda o con la cámara del teléfono."; color: Theme.muted; font-size: Font.small; horizontal-alignment: center; wrap: word-wrap; }
+                if Lists.files != "": Text { width: root.line; text: Lists.files + "."; color: Theme.faint; font-size: Font.small; horizontal-alignment: center; wrap: word-wrap; }
+                for guest in Lists.guests: HorizontalLayout {
+                    height: 48px;
+                    spacing: Space.md;
+                    VerticalLayout { alignment: center; Face { size: 36px; name: guest.name; photo: guest.photo; has-photo: guest.has-photo; } }
+                    Text { text: guest.name; color: Theme.text; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    VerticalLayout { alignment: center; Button { label: "Quitar"; ground: Theme.surface; enabled: !Lists.changing; accessible-role: button; accessible-label: "Quitar a " + guest.name; clicked => { Lists.out-id = guest.id; Lists.out-name = guest.name; Lists.sure = 4; } } }
+                }
+                HorizontalLayout {
+                    spacing: Space.sm;
+                    if Lists.mine: Button { label: "Cambiar invitación"; ground: transparent; horizontal-stretch: 1; enabled: !Lists.changing; clicked => { Lists.sure = 3; } }
+                    if Lists.mine: Button { label: "Dejar de compartir"; ground: transparent; horizontal-stretch: 1; enabled: !Lists.changing; clicked => { Lists.sure = 1; } }
+                    if !Lists.mine: Button { label: "Salir de la lista"; ground: transparent; horizontal-stretch: 1; clicked => { Lists.sure = 2; } }
+                }
+            }
+            if !Lists.offered && Lists.on && Lists.sure > 0: VerticalLayout {
+                spacing: Space.lg;
+                Text {
+                    width: root.line;
+                    text: Lists.sure == 1 ? "Los cambios dejarán de llegar a los demás. Cada uno se queda con las canciones que tiene ahora." : Lists.sure == 2 ? "La lista se quita de tu Koda. Los demás la siguen teniendo." : Lists.sure == 4 ? Lists.out-name + " dejará de recibir los cambios y no podrá hacer más. Se queda con las canciones que tiene ahora. La invitación cambia: quien entró con el enlace también queda fuera." : "Quien entró con el enlace o el código deja de recibir cambios. Los amigos que invitaste por su nombre siguen dentro.";
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: Space.sm;
+                    alignment: end;
+                    Button { label: "Volver"; ground: Theme.surface; clicked => { Lists.sure = 0; } }
+                    Button { label: Lists.sure == 1 ? "Dejar de compartir" : Lists.sure == 2 ? "Salir" : Lists.sure == 4 ? "Quitar" : "Cambiar invitación"; primary: true; clicked => { Lists.act(Lists.sure == 4 ? Lists.out-id : "", Lists.sure == 4 ? "out" : Lists.sure == 1 ? "stop" : Lists.sure == 2 ? "leave" : "renew"); Lists.sure = 0; } }
+                }
+            }
+        }
+    }
+}
+
 /// «Recomendar»: what, to whom and a line to go with it.
 component GiveCard inherits Rectangle {
     callback add();
@@ -4426,7 +4694,7 @@ component GiveCard inherits Rectangle {
         spacing: Space.lg;
         HorizontalLayout {
             spacing: Space.md;
-            if !Pals.gift-room: Cover { width: 52px; height: 52px; source: Pals.gift-cover; has-image: Pals.gift-has-cover; }
+            if !Pals.gift-plain: Cover { width: 52px; height: 52px; source: Pals.gift-cover; has-image: Pals.gift-has-cover; }
             VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 1;
@@ -4472,7 +4740,7 @@ component GiveCard inherits Rectangle {
                 }
             }
         }
-        if !root.alone && !Pals.gift-room: Field { ground: Theme.surface; placeholder-text: "Escríbele algo (si quieres)"; touch: Device.touch; edited(text) => { root.words = text; } accepted(text) => { if (Pals.picked > 0) { Pals.send(text); } } }
+        if !root.alone && !Pals.gift-plain: Field { ground: Theme.surface; placeholder-text: "Escríbele algo (si quieres)"; touch: Device.touch; edited(text) => { root.words = text; } accepted(text) => { if (Pals.picked > 0) { Pals.send(text); } } }
         HorizontalLayout {
             spacing: Space.sm;
             alignment: end;
@@ -6586,8 +6854,14 @@ export component AppWindow inherits Window {
     /// The header of an album, artist or list folds into the top bar once its list is scrolled.
     /// Only when there is plenty left to scroll: the room it gives back must not undo the scroll.
     property <bool> head-folded: false;
+    /// One of the user's lists is being ordered: its header stays folded, with «Listo» in it.
+    in-out property <bool> arranging;
+    property <bool> can-arrange: root.page == "playlist" && root.current-playlist > 0 && !root.current-playlist-linked && root.entries.length > 1;
+    changed arranging => { root.fold-head(); }
     function fold-head() {
-        if (!root.detail || root.list-scroll > -8px) {
+        if (root.arranging && root.can-arrange) {
+            root.head-folded = true;
+        } else if (!root.detail || root.list-scroll > -8px) {
             root.head-folded = false;
         } else if (root.list-scroll < -40px && (root.grid-mode ? root.cards.length * 60px : root.entries.length * 56px) > root.height) {
             root.head-folded = true;
@@ -7172,11 +7446,21 @@ export component AppWindow inherits Window {
             if (event.text == Key.RightArrow && event.modifiers.control) { root.next(); return accept; }
             if (event.text == Key.LeftArrow && event.modifiers.control) { root.previous(); return accept; }
             if (event.text == "l" && event.modifiers.control) { root.queue-open = !root.queue-open; return accept; }
+            // Whatever is on top closes first.
+            if (event.text == Key.Escape && (Pals.replying || Live.writing)) { Pals.replying = false; Live.writing = false; return accept; }
+            if (event.text == Key.Escape && Pals.giving) { Pals.cancel(); return accept; }
+            if (event.text == Key.Escape && Lists.open) {
+                if (Lists.sure != 0) { Lists.sure = 0; } else { Lists.act("", "close"); }
+                return accept;
+            }
+            if (event.text == Key.Escape && root.friends-open) { root.friends-open = false; return accept; }
+            if (event.text == Key.Escape && root.mail-open) { root.mail-open = false; return accept; }
             if (event.text == Key.Escape && root.tools-open) { root.tools-open = false; return accept; }
             if (event.text == Key.Escape && Hear.state != 0) { Hear.close(); return accept; }
             if (event.text == "k" && event.modifiers.control && !event.modifiers.alt) { root.palette-search(""); root.palette-open = true; return accept; }
             if (event.text == "m" && event.modifiers.control) { root.mini-player(); return accept; }
             if (event.text == Key.F11) { root.toggle-big-picture(); return accept; }
+            if (event.text == Key.Escape && root.arranging) { root.arranging = false; return accept; }
             if (event.text == Key.Escape && root.big-picture) { root.toggle-big-picture(); return accept; }
             if (event.text == Key.RightArrow && root.big-picture) { root.next(); return accept; }
             if (event.text == Key.LeftArrow && root.big-picture) { root.previous(); return accept; }
@@ -7311,9 +7595,10 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 spacing: Space.sm;
                                 Cover { width: 36px; height: 36px; y: (parent.height - self.height) / 2; source: root.header-cover; has-image: root.has-header-cover; round: root.header-round; }
-                                Text { text: root.view-title; color: Theme.text; font-size: Font.callout; font-weight: 700; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
-                                IconButton { icon: @image-url("icons/shuffle.svg"); y: (parent.height - self.height) / 2; clicked => { root.play-all(true); } }
-                                IconButton { icon: @image-url("icons/play.svg"); primary: true; glyph: 18px; y: (parent.height - self.height) / 2; clicked => { root.play-all(false); } }
+                                Text { text: root.arranging ? "Arrastra para ordenar" : root.view-title; color: Theme.text; font-size: Font.callout; font-weight: 700; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                                if root.arranging: VerticalLayout { alignment: center; Button { label: "Listo"; primary: true; clicked => { root.arranging = false; } } }
+                                if !root.arranging: IconButton { icon: @image-url("icons/shuffle.svg"); y: (parent.height - self.height) / 2; clicked => { root.play-all(true); } }
+                                if !root.arranging: IconButton { icon: @image-url("icons/play.svg"); primary: true; glyph: 18px; y: (parent.height - self.height) / 2; clicked => { root.play-all(false); } }
                             }
                         }
                         if root.sortable && !root.tiny && !root.bar-cramped: Picker {
@@ -7491,6 +7776,7 @@ export component AppWindow inherits Window {
                             alignment: start;
                             Button { label: "Reproducir"; icon: @image-url("icons/play.svg"); has-icon: true; primary: true; clicked => { root.play-all(false); } }
                             Button { label: ""; icon: @image-url("icons/shuffle.svg"); has-icon: true; clicked => { root.play-all(true); } }
+                            if root.page == "playlist" && root.current-playlist > 0 && !root.current-playlist-linked: Button { label: ""; icon: @image-url("icons/users.svg"); has-icon: true; accessible-role: button; accessible-label: Lists.flags[root.current-playlist] ? "Lista compartida" : "Compartir la lista"; clicked => { Lists.act("", "sheet"); } }
                             if root.page == "playlist": Button {
                                 label: "";
                                 icon: @image-url("icons/dots-three.svg");
@@ -7545,6 +7831,7 @@ export component AppWindow inherits Window {
                                 padding-top: Space.sm;
                                 Button { label: "Reproducir"; icon: @image-url("icons/play.svg"); has-icon: true; primary: true; clicked => { root.play-all(false); } }
                                 Button { label: root.bar-narrow ? "" : "Aleatorio"; icon: @image-url("icons/shuffle.svg"); has-icon: true; clicked => { root.play-all(true); } }
+                                if root.page == "playlist" && root.current-playlist > 0 && !root.current-playlist-linked: Button { label: root.bar-narrow ? "" : Lists.flags[root.current-playlist] ? "Compartida" : "Compartir"; icon: @image-url("icons/users.svg"); has-icon: true; clicked => { Lists.act("", "sheet"); } }
                                 if root.page == "playlist": Button {
                                     label: "";
                                     icon: @image-url("icons/dots-three.svg");
@@ -7807,12 +8094,32 @@ export component AppWindow inherits Window {
                             entries: root.entries;
                             playlists: root.playlist-names;
                             in-playlist: root.page == "playlist";
+                            sortable: root.can-arrange;
+                            arranging: root.arranging && root.can-arrange;
+                            move(from, to) => { root.row-action(from, "place:" + to); }
                             offer-download: !root.set-auto-save;
                             activate(i) => { Typing.over += 1; root.activate(i); }
                             action(i, a) => { root.row-action(i, a); }
                             add-to-playlist(i, p) => { root.row-to-playlist(i, p); }
                         }
-                        if root.touch: FastScroll {
+                        if root.arranging && root.can-arrange: DragLayer {
+                            width: parent.width;
+                            height: parent.height;
+                            touch: root.touch;
+                            dragging: tracks.dragging;
+                            push: tracks.edge-push;
+                            middle: tracks.drag-center;
+                            row-height: tracks.row-height;
+                            entry: root.entries[max(0, tracks.dragged)];
+                            step => { tracks.scroll-step(); }
+                            pointer-at(y) => { tracks.pointer-at(y); }
+                            pointer-release(commit) => { tracks.pointer-release(commit); }
+                            wheel(delta) => { tracks.wheel(delta); }
+                            grip-begin(y) => { tracks.grip-begin(y); }
+                            grip-move(travel) => { tracks.grip-move(travel); }
+                            grip-end(commit) => { tracks.grip-end(commit); }
+                        }
+                        if root.touch && !root.arranging: FastScroll {
                             // Over the page margin, so the handle sits on the screen edge.
                             reach: root.tiny ? 12px : 20px;
                             x: parent.width - self.width + self.reach;
@@ -7880,6 +8187,10 @@ export component AppWindow inherits Window {
                         if !qpanel.rail: IconButton { icon: @image-url("icons/x.svg"); clicked => { root.queue-open = false; } }
                     }
                     if !qpanel.rail && !root.connect-remote-active: jam-box := Rectangle {
+                        property <bool> nameless;
+                        property <int> asking: (root.jam-pending ? 1 : 0) + (self.open ? 2 : 0);
+                        changed asking => { self.nameless = root.jam-name == ""; }
+                        init => { self.nameless = root.jam-name == ""; }
                         // As tall as what it says: the list takes the rest.
                         vertical-stretch: 0;
                         property <bool> open: false;
@@ -7899,8 +8210,8 @@ export component AppWindow inherits Window {
                                     Text { text: root.jam-from != "" ? root.jam-from + " te invita a escuchar juntos" : "Te invitan a escuchar juntos"; color: Theme.text; font-size: Font.body; font-weight: 700; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
                                 }
                                 Text { text: root.jam-on ? "Para entrar saldrás de la sala en la que estás." : "Oirás lo mismo que los demás, a la vez. Tu cola te espera para cuando salgas."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
-                                if root.jam-name == "": JamName { value: root.jam-name; phone: root.touch; renamed(text) => { root.jam-rename(text); } }
-                                if root.jam-name != "": Text { text: "Los demás te verán como " + root.jam-name; color: Theme.muted; font-size: Font.small; overflow: elide; }
+                                if jam-box.nameless: JamName { value: root.jam-name; phone: root.touch; renamed(text) => { root.jam-rename(text); } }
+                                if !jam-box.nameless: Text { text: "Los demás te verán como " + root.jam-name; color: Theme.muted; font-size: Font.small; overflow: elide; }
                                 HorizontalLayout {
                                     spacing: Space.sm;
                                     alignment: start;
@@ -7919,8 +8230,8 @@ export component AppWindow inherits Window {
                                     IconButton { icon: @image-url("icons/x.svg"); clicked => { jam-box.open = false; } }
                                 }
                                 Text { text: "Todos oyen lo mismo a la vez, estén donde estén. Cada uno añade canciones a la cola."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
-                                if root.jam-name == "": JamName { value: root.jam-name; phone: root.touch; renamed(text) => { root.jam-rename(text); } }
-                                if root.jam-name != "": Text { text: "Los demás te verán como " + root.jam-name; color: Theme.muted; font-size: Font.small; overflow: elide; }
+                                if jam-box.nameless: JamName { value: root.jam-name; phone: root.touch; renamed(text) => { root.jam-rename(text); } }
+                                if !jam-box.nameless: Text { text: "Los demás te verán como " + root.jam-name; color: Theme.muted; font-size: Font.small; overflow: elide; }
                                 Button { label: "Crear una sala"; primary: true; clicked => { jam-box.open = false; root.jam-start(); } }
                                 if root.touch: Button { label: "Escanear código QR"; icon: @image-url("icons/menu/qr-code.svg"); has-icon: true; clicked => { jam-box.open = false; root.jam-scan(); } }
                                 Field { placeholder-text: "O pega una invitación"; touch: root.touch; accepted(text) => { jam-box.open = false; root.jam-join(text); } edited(text) => { if (text.character-count > 45) { jam-box.open = false; root.jam-join(text); } } }
@@ -8033,81 +8344,23 @@ export component AppWindow inherits Window {
                             add-to-playlist(i, p) => { root.queue-to-playlist(i, p); }
                             move(from, to) => { root.queue-move(from, to); }
                         }
-                        // Auto-scroll while the dragged song pushes against the top or bottom.
-                        Timer {
-                            interval: 16ms;
-                            running: qlist.dragging && qlist.edge-push != 0;
-                            triggered => { qlist.scroll-step(); }
-                        }
-                        // Mouse drags: while one is on, this layer covers the list. It gets nothing while
-                        // the dragged row holds the mouse; if that row scrolls out and is recycled, the
-                        // pointer, the wheel and the release land here and the drag carries on.
-                        if !root.touch && qlist.dragging: TouchArea {
-                            pointer-event(event) => {
-                                if (event.kind == PointerEventKind.move) { qlist.pointer-at(self.mouse-y); }
-                                if (event.kind == PointerEventKind.up) { qlist.pointer-release(true); }
-                                if (event.kind == PointerEventKind.cancel) { qlist.pointer-release(false); }
-                            }
-                            scroll-event(event) => {
-                                qlist.wheel(event.delta-y);
-                                accept
-                            }
-                        }
-                        // Touch: the grip column. Outside the list's scrolling, so a drag starts as soon
-                        // as the finger moves and nothing takes the gesture away.
-                        if root.touch && !qpanel.rail: TouchArea {
-                            x: parent.width - 48px;
-                            width: 48px;
-                            property <bool> started: false;
-                            moved => {
-                                if (self.pressed) {
-                                    if (!self.started && abs(self.mouse-y - self.pressed-y) > 4px) {
-                                        self.started = true;
-                                        qlist.grip-begin(self.pressed-y);
-                                    }
-                                    if (self.started) { qlist.grip-move(self.mouse-y - self.pressed-y); }
-                                }
-                            }
-                            pointer-event(event) => {
-                                if (event.kind == PointerEventKind.down) { self.started = false; }
-                                if (event.kind == PointerEventKind.up && self.started) { qlist.grip-end(true); self.started = false; }
-                                if (event.kind == PointerEventKind.cancel && self.started) { qlist.grip-end(false); self.started = false; }
-                            }
-                        }
-                        // The song being moved, lifted above the list and following the finger / pointer.
-                        if qlist.dragging && qlist.dragged < root.queue-entries.length: Rectangle {
-                            property <Entry> e: root.queue-entries[qlist.dragged];
-                            x: 0;
-                            y: qlist.drag-center - qlist.row-height / 2;
+                        DragLayer {
                             width: parent.width;
-                            height: qlist.row-height;
-                            border-radius: Radius.sm;
-                            background: Theme.raised;
-                            border-width: 1px;
-                            border-color: Theme.accent.with-alpha(0.5);
-                            drop-shadow-blur: 20px;
-                            drop-shadow-offset-y: 8px;
-                            drop-shadow-color: #000000b3;
-                            if qpanel.rail: Cover { width: 52px; height: 52px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; source: e.cover; has-image: e.has-cover; }
-                            if !qpanel.rail: HorizontalLayout {
-                                padding-left: root.touch ? Space.xs : Space.sm;
-                                padding-right: root.touch ? Space.xs : Space.md;
-                                padding-top: 6px;
-                                padding-bottom: 6px;
-                                spacing: root.touch ? Space.sm : Space.md;
-                                Cover { width: root.touch ? 46px : 44px; height: self.width; y: (parent.height - self.height) / 2; source: e.cover; has-image: e.has-cover; }
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 1;
-                                    spacing: 2px;
-                                    Text { text: e.name; color: e.playing ? Theme.accent : Theme.text; font-weight: 600; overflow: elide; }
-                                    Text { text: e.detail; color: Theme.muted; font-size: Font.small; overflow: elide; }
-                                }
-                                Rectangle {
-                                    width: 40px;
-                                    Icon { source: @image-url("icons/dots-six-vertical.svg"); tint: Theme.accent; width: 20px; height: 20px; }
-                                }
-                            }
+                            height: parent.height;
+                            touch: root.touch;
+                            rail: qpanel.rail;
+                            dragging: qlist.dragging;
+                            push: qlist.edge-push;
+                            middle: qlist.drag-center;
+                            row-height: qlist.row-height;
+                            entry: root.queue-entries[max(0, qlist.dragged)];
+                            step => { qlist.scroll-step(); }
+                            pointer-at(y) => { qlist.pointer-at(y); }
+                            pointer-release(commit) => { qlist.pointer-release(commit); }
+                            wheel(delta) => { qlist.wheel(delta); }
+                            grip-begin(y) => { qlist.grip-begin(y); }
+                            grip-move(travel) => { qlist.grip-move(travel); }
+                            grip-end(commit) => { qlist.grip-end(commit); }
                         }
                     }
                 }
@@ -8867,14 +9120,16 @@ export component AppWindow inherits Window {
             { id: "shuffle", label: "Aleatorio", icon: @image-url("icons/menu/shuffle.svg"), shown: root.nav-kind == "songs" || root.nav-kind == "list" },
             { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: root.nav-is-list },
             { id: "recommend", label: "Recomendar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: root.nav-is-list },
+            { id: "share-list", label: Lists.flags[root.nav-index] ? "Lista compartida" : "Compartir para editarla juntos", icon: @image-url("icons/menu/link.svg"), shown: root.nav-is-list && root.nav-index > 0 && !root.playlist-linked[root.nav-index] },
             { id: "random", label: root.nav-kind == "albums" ? "Reproducir un álbum al azar" : root.nav-kind == "artists" ? "Reproducir un artista al azar" : "Reproducir un género al azar", icon: @image-url("icons/menu/shuffle.svg"), shown: root.nav-kind == "albums" || root.nav-kind == "artists" || root.nav-kind == "genres" },
             { id: "add-folder", label: "Añadir carpeta de música", icon: @image-url("icons/menu/plus.svg"), shown: root.nav-kind == "folders" },
             { id: "rescan", label: "Volver a escanear tu música", icon: @image-url("icons/menu/arrows-clockwise.svg"), shown: root.nav-kind == "folders" },
+            { id: "arrange", label: "Ordenar canciones", icon: @image-url("icons/menu/playlist.svg"), shown: root.nav-kind == "here" && root.can-arrange },
             { id: "rename", label: "Cambiar nombre", icon: @image-url("icons/menu/pencil.svg"), shown: root.nav-is-list && root.nav-index > 0 },
             { id: "pin", label: root.desktop ? "Anclar a la barra lateral" : "Mostrar en el menú Más", icon: @image-url("icons/menu/push-pin.svg"), shown: root.nav-is-list && root.nav-index > 0 && !root.playlist-pinned[root.nav-index] },
             { id: "unpin", label: root.desktop ? "Quitar de la barra lateral" : "Quitar del menú Más", icon: @image-url("icons/menu/push-pin-slash.svg"), shown: root.nav-is-list && root.nav-index > 0 && root.playlist-pinned[root.nav-index] },
             { id: "export", label: "Exportar M3U8", icon: @image-url("icons/menu/export.svg"), shown: root.nav-is-list && root.desktop },
-            { id: "delete", label: root.playlist-linked[root.nav-index] ? "Quitar de Koda" : "Eliminar lista", icon: @image-url("icons/menu/trash.svg"), shown: root.nav-is-list && root.nav-index > 0 },
+            { id: "delete", label: Lists.flags[root.nav-index] ? "Salir de la lista" : root.playlist-linked[root.nav-index] ? "Quitar de Koda" : "Eliminar lista", icon: @image-url("icons/menu/trash.svg"), shown: root.nav-is-list && root.nav-index > 0 },
         ];
         pick(id) => { root.nav-action(root.nav-target, id); }
     }
@@ -9150,7 +9405,7 @@ export component AppWindow inherits Window {
                 spacing: 2px;
                 Text { text: Dnd.title; color: Theme.text; font-weight: 600; overflow: elide; }
                 Text {
-                    text: Dnd.over-queue ? "Suelta para añadirla" : root.queue-shown ? "Llévala a la cola" : "Llévala a la derecha: cola";
+                    text: Dnd.over-queue ? "Suelta para añadirla" : Dnd.over-list ? "Suelta para dejarla aquí" : root.queue-shown ? "Llévala a la cola" : "Llévala a la derecha: cola";
                     color: Dnd.over-queue ? Theme.accent : Theme.muted;
                     font-size: Font.small;
                     overflow: elide;
@@ -9216,6 +9471,21 @@ export component AppWindow inherits Window {
             // A phone's keyboard takes the lower half.
             y: root.touch ? root.inset-top + 24px : (parent.height - self.height) / 2;
             add => { Pals.cancel(); root.friends-open = true; }
+        }
+    }
+    listing := Rectangle {
+        opacity: Lists.open ? 1 : 0;
+        visible: self.opacity > 0.01;
+        animate opacity { duration: Lists.open ? 200ms : 140ms; easing: Motion.ease-out; }
+        background: #000000a0;
+        TouchArea { clicked => { Lists.act("", "close"); } }
+        if listing.visible: ListCard {
+            width: min(420px, parent.width - 32px);
+            tallest: parent.height - root.inset-top - root.inset-bottom - 32px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            name: root.jam-name;
+            renamed(text) => { root.jam-rename(text); }
         }
     }
     answering := Rectangle {

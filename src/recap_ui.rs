@@ -516,7 +516,7 @@ impl App {
         let items = recap::best(&stats::load(), &show.period, self.utc_offset, 50);
         let total = items.len();
         // Again for the same period: refresh that list instead of adding a second one.
-        match self.playlists.iter().position(|p| p.name == name && p.origin.is_none()) {
+        match self.playlists.iter().position(|p| p.name == name && p.origin.is_none() && p.shared.is_none()) {
             Some(i) => self.playlists[i].items = items,
             None => {
                 let i = self.new_playlist(items);

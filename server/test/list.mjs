@@ -19,6 +19,11 @@ assert.equal(await status(ask("POST", "", { "X-Koda-Once": hex(16) }, "QUJD")), 
 assert.equal(await status(ask("PUT", "?upto=1", {}, "QUJD")), 404);
 assert.equal(await status(ask("PUT", "", { "X-Koda-Owner": owner }, b64("whole 0"))), 200);
 
+// Made again, because the answer was lost: it stays as it was, whoever asks.
+assert.equal(await status(ask("PUT", "", { "X-Koda-Owner": owner }, b64("other"))), 409);
+assert.equal(await status(ask("PUT", "", { "X-Koda-Owner": hex(32) }, b64("other"))), 409);
+assert.equal(Buffer.from((await since()).whole.d, "base64").toString(), "whole 0");
+
 // Several at once: all of them get a place, and everyone sees the same order.
 await Promise.all(Array.from({ length: 12 }, (_, i) => say(`c${i}`)));
 const [a, b] = [await since(), await since()];

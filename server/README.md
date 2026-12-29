@@ -112,7 +112,7 @@ settings and friends, to have them back on another device.
 
 ## Shared lists
 
-A list that several friends edit (`src/list.js`). The app does not use it yet.
+A list that several friends edit (`src/list.js`, and `src/shared.rs` in the app).
 
 - The invitation carries a key. From it come the one that seals and the secret that opens the list's
   place here; its address is the SHA-256 of that secret. Always `X-Koda-List: <secret>`.

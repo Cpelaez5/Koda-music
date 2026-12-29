@@ -42,6 +42,7 @@ mod room;
 mod recap_ui;
 mod playlists;
 mod scenes;
+mod shared;
 mod spectrum;
 mod skip;
 mod smart;
@@ -1208,6 +1209,7 @@ struct App {
     connect_store: connect::ConnectStore,
     connect_server: Option<connect::ServerHandle>,
     connect_remote_active: bool,
+    lists: shared_ui::Lists,
     jam: Option<jam_ui::Jam>,
     jam_timer: Timer,
     jam_serial: u64,
@@ -1368,6 +1370,7 @@ mod jam_ui;
 mod mail_ui;
 mod friends_ui;
 mod copy_ui;
+mod shared_ui;
 
 /// The id the remote control uses for a PC-local cover: a hash of its art key, so the song's path
 /// never leaves the PC.
@@ -3317,6 +3320,10 @@ impl App {
         }
         // A panel opened from Big Picture shows over it: Back closes the panel first.
         if let Some(ui) = self.ui() {
+            if ui.global::<Lists>().get_open() {
+                ui.global::<Lists>().set_open(false);
+                return true;
+            }
             if ui.global::<Pals>().get_giving() {
                 ui.global::<Pals>().set_giving(false);
                 return true;
@@ -3850,6 +3857,7 @@ impl App {
         if view != self.view {
             if let Some(ui) = self.ui() {
                 ui.set_playlist_renaming(false);
+                ui.set_arranging(false);
             }
             self.shelf_tab = 0;
             self.remember_scroll();
@@ -3872,6 +3880,7 @@ impl App {
         }
         let changed = self.view != view;
         self.view = view;
+        self.lists_look();
         self.render();
         if changed {
             self.restore_scroll();
@@ -3879,6 +3888,10 @@ impl App {
     }
 
     fn back(&mut self) {
+        // From ordering a list, back to the list.
+        if let Some(ui) = self.ui().filter(|ui| ui.get_arranging()) {
+            return ui.set_arranging(false);
+        }
         if let Some(previous) = self.history.pop() {
             self.remember_scroll();
             self.view = previous;
@@ -4024,7 +4037,7 @@ impl App {
             return;
         }
         let name = kind.name().to_string();
-        self.playlists.push(Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: playlists::next_id(&self.playlists), name: name.clone(), items, origin: None });
+        self.playlists.push(Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: playlists::next_id(&self.playlists), name: name.clone(), items, origin: None });
         self.save_playlists();
         self.notify(format!("Copia de «{name}» guardada en tus listas"));
         self.render();
@@ -4109,13 +4122,19 @@ impl App {
                 if self.playlists.iter().any(|p| p.id == id && p.origin.is_some()) {
                     subtitle.push_str("  ·  De YouTube Music");
                 }
+                if let Some(with) = self.list_says(id) {
+                    subtitle.push_str(&format!("  ·  {with}"));
+                }
                 empty_title = "Esta lista está vacía".into();
                 empty_hint = if cfg!(target_os = "android") {
-                    "Toca los tres puntos de cualquier canción, del teléfono o de YouTube, y elige Añadir a lista."
+                    "Toca los tres puntos de cualquier canción, del teléfono o de YouTube, y elige «Guardar en una lista»."
                 } else {
-                    "Haz clic derecho en cualquier canción, local o de YouTube, y elige Añadir a lista."
+                    "Haz clic derecho en cualquier canción, local o de YouTube, y elige «Guardar en una lista»."
                 }
                 .into();
+                if let Some((title, hint)) = self.list_void(id) {
+                    (empty_title, empty_hint) = (title, hint);
+                }
             }
             View::Smart(kind) => {
                 self.refresh_smart();
@@ -4634,10 +4653,13 @@ impl App {
 
     // ---- playlists -------------------------------------------------------------------------
 
-    fn save_playlists(&self) {
+    fn save_playlists(&mut self) {
+        self.lists_edited();
+        self.push_lists();
         playlists::save(&self.playlists);
         if let Some(ui) = self.ui() {
             ui.set_playlist_names(strings(self.playlists.iter().map(|p| p.name.clone())));
+            ui.global::<Mine>().set_lists(ui.get_playlist_names());
             let flags = |f: &dyn Fn(&Playlist) -> bool| ModelRc::new(VecModel::from(self.playlists.iter().map(f).collect::<Vec<bool>>()));
             ui.set_playlist_pinned(flags(&|p| p.is_pinned()));
             ui.set_playlist_linked(flags(&|p| p.origin.is_some()));
@@ -4653,7 +4675,7 @@ impl App {
     }
 
     fn new_playlist(&mut self, items: Vec<Item>) -> usize {
-        let playlist = Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: playlists::next_id(&self.playlists), name: playlists::next_name(&self.playlists), items, origin: None };
+        let playlist = Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: playlists::next_id(&self.playlists), name: playlists::next_name(&self.playlists), items, origin: None };
         self.playlists.push(playlist);
         self.save_playlists();
         self.playlists.len() - 1
@@ -4670,14 +4692,29 @@ impl App {
         }
         let index = match usize::try_from(playlist).ok().filter(|&i| i < self.playlists.len()) {
             Some(index) => {
+                // What the list shows: a song of YouTube that is downloaded plays from its file.
+                let (id, library) = (self.playlists[index].id, self.library_map());
+                let shown: Vec<Item> = self.playlists[index].items.iter().map(|i| self.track_for(i, &library).to_item()).collect();
+                drop(library);
                 let list = &mut self.playlists[index];
+                let before = list.items.len();
                 for item in items {
-                    if !list.items.contains(&item) {
+                    if !list.items.iter().chain(&shown).any(|i| i.same(&item)) {
                         list.items.push(item);
                     }
                 }
+                let added = list.items.len() - before;
+                if added == 0 {
+                    let name = list.name.clone();
+                    return self.notify(if tracks.len() == 1 { format!("Ya está en «{name}»") } else { format!("Ya están todas en «{name}»") });
+                }
                 self.save_playlists();
-                index
+                let name = self.playlists[index].name.clone();
+                self.notify(format!("{} en «{name}»", count(added, "canción añadida", "canciones añadidas")));
+                if self.view == View::Playlist(id) {
+                    self.render();
+                }
+                return;
             }
             None => self.new_playlist(items),
         };
@@ -4693,6 +4730,7 @@ impl App {
             self.history.clear();
             self.view = View::Playlist(id);
             self.search.clear();
+            self.lists_look();
             self.render();
         }
     }
@@ -4738,9 +4776,13 @@ impl App {
                 self.persist_soon();
             }
         }
+        let shared = self.playlists.iter().any(|p| p.id == id && p.shared.is_some());
+        self.list_leave(id);
         self.playlists.retain(|p| p.id != id);
         self.save_playlists();
-        self.notify(if linked {
+        self.notify(if shared {
+            format!("Saliste de «{name}»")
+        } else if linked {
             format!("«{name}» quitada de Koda (sigue en tu cuenta de YouTube Music)")
         } else {
             format!("Lista «{name}» eliminada")
@@ -4762,6 +4804,12 @@ impl App {
                     return self.notify(format!("«{name}» está vacía"));
                 }
                 self.append_at(tracks, drop_place(drop));
+            }
+            "share-list" => self.list_sheet(id),
+            "arrange" => {
+                if let Some(ui) = self.ui() {
+                    ui.set_arranging(true);
+                }
             }
             "recommend" => {
                 let tracks = self.tracks_of(&View::Playlist(id));
@@ -4977,8 +5025,48 @@ impl App {
     }
 
     fn row_action(&mut self, row: usize, action: &str) {
+        if let View::Playlist(id) = self.view {
+            let to = match action {
+                "move-up" => row.checked_sub(1),
+                "move-down" => Some(row + 1),
+                _ => action.strip_prefix("place:").and_then(|to| to.parse().ok()),
+            };
+            if let Some(to) = to {
+                return self.playlist_move(id, row, to);
+            }
+            if action == "remove" {
+                return self.playlist_remove(id, row);
+            }
+        }
         let Some(track) = self.row_track(row) else { return };
         self.track_action(track, action);
+    }
+
+    /// The song in this row leaves the list. By its place: the same song may be there twice, and
+    /// what is known of it (its length, whether it is downloaded) may not be what the list has.
+    fn playlist_remove(&mut self, id: u64, row: usize) {
+        let Some(list) = self.playlists.iter_mut().find(|p| p.id == id) else { return };
+        if list.origin.is_some() {
+            return self.notify("Esta lista se actualiza desde YouTube Music: quita la canción allí".into());
+        }
+        if row < list.items.len() {
+            list.items.remove(row);
+            self.save_playlists();
+            self.render();
+        }
+    }
+
+    /// A song of a list takes another place.
+    fn playlist_move(&mut self, id: u64, from: usize, to: usize) {
+        // The order of a list that comes from YouTube Music is the one it has there.
+        let Some(list) = self.playlists.iter_mut().find(|p| p.id == id && p.origin.is_none()) else { return };
+        if from == to || from.max(to) >= list.items.len() {
+            return;
+        }
+        let item = list.items.remove(from);
+        list.items.insert(to, item);
+        self.save_playlists();
+        self.render();
     }
 
     /// What a song's menu does (a list row or a song card on Inicio).
@@ -4993,6 +5081,9 @@ impl App {
             }
             "play-next" => self.insert_next(vec![track]),
             "enqueue" => self.append(vec![track]),
+            other if other.starts_with("to-list:") => {
+                self.add_to_playlist(vec![track], other[8..].parse().unwrap_or(-1));
+            }
             // Dropped on the queue (desktop drag and drop): appended, then moved where it landed.
             other if other.starts_with(DROP_AT) => {
                 self.append_at(vec![track], drop_place(other));
@@ -5047,22 +5138,6 @@ impl App {
             }
             "download" => self.download(track),
             "favorite" => self.toggle_favorite(&track),
-            "remove" => {
-                if let View::Playlist(id) = self.view {
-                    if self.playlists.iter().any(|p| p.id == id && p.origin.is_some()) {
-                        self.notify("Esta lista se actualiza desde YouTube Music: quita la canción allí".into());
-                        return;
-                    }
-                    let item = track.to_item();
-                    if let Some(list) = self.playlists.iter_mut().find(|p| p.id == id) {
-                        if let Some(pos) = list.items.iter().position(|i| *i == item) {
-                            list.items.remove(pos);
-                        }
-                    }
-                    self.save_playlists();
-                    self.render();
-                }
-            }
             _ => {}
         }
     }
@@ -7625,7 +7700,7 @@ impl App {
         }
         let prefer_opus = self.settings.prefer_opus;
         let items: Vec<Item> = list.tracks.iter().map(|t| Track::from_yt(t, prefer_opus).to_item()).collect();
-        self.playlists.push(Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: playlists::next_id(&self.playlists), name: list.name.clone(), items, origin: None });
+        self.playlists.push(Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: playlists::next_id(&self.playlists), name: list.name.clone(), items, origin: None });
         self.save_playlists();
         self.notify(format!("«{}» guardada en tus listas", list.name));
     }
@@ -9025,12 +9100,18 @@ impl App {
                         name: remote_pl.name.trim().to_string(),
                         items: Vec::new(),
                         origin: remote_pl.origin.clone(),
+                        shared: None,
                     });
                     counts.playlists += 1;
                     self.playlists.len() - 1
                 }
                 None => continue,
             };
+
+            // What friends took out of a shared list must not come back from an older one.
+            if self.playlists[idx].shared.is_some() {
+                continue;
+            }
 
             let mut existing_keys: HashSet<String> =
                 self.playlists[idx].items.iter().map(Self::item_sync_key).collect();
@@ -9799,7 +9880,7 @@ impl App {
                     yt => yt,
                 })
                 .collect();
-            self.playlists.push(Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id, name: name.clone(), items: resolved, origin: None });
+            self.playlists.push(Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id, name: name.clone(), items: resolved, origin: None });
             self.save_playlists();
             let idx = self.playlists.len() - 1;
             self.open_playlist(idx);
@@ -9976,7 +10057,7 @@ impl App {
                 }
                 None => {
                     let id = playlists::next_id(&self.playlists);
-                    self.playlists.push(Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id, name: job.name.clone(), items, origin: None });
+                    self.playlists.push(Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id, name: job.name.clone(), items, origin: None });
                     job.playlist = Some(id);
                     self.save_playlists();
                     self.open_playlist(self.playlists.len() - 1);
@@ -10060,7 +10141,7 @@ impl App {
                                 .collect();
                             let n = items.len();
                             let id = playlists::next_id(&app.playlists);
-                            app.playlists.push(Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id, name: name.clone(), items, origin: None });
+                            app.playlists.push(Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id, name: name.clone(), items, origin: None });
                             app.save_playlists();
                             app.push_import_status(String::new());
                             if let Some(ui) = app.ui() {
@@ -10667,6 +10748,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             connect_store: connect::ConnectStore::load(),
             connect_server: None,
             connect_remote_active: false,
+            lists: Default::default(),
             jam: None,
             jam_timer: Timer::default(),
             jam_serial: 0,
@@ -10873,6 +10955,8 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     safe.on_forget_found(|| with_app(App::copy_forget_found));
     safe.on_restore(|i| with_app(|app| app.copy_restore(i as usize)));
     Timer::single_shot(Duration::from_millis(1800), || with_app(App::copy_load));
+    Timer::single_shot(Duration::from_millis(1600), || with_app(App::lists_load));
+    ui.global::<Lists>().on_act(|id, action| with_app(|app| app.lists_action(&id, &action)));
     Timer::single_shot(Duration::from_millis(1500), || with_app(App::pals_load));
     ui.on_jam_rename(|name| with_app(|app| app.jam_rename(&name)));
     ui.on_jam_decides(|mode| with_app(|app| app.jam_rules(mode)));

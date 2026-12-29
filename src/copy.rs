@@ -120,6 +120,8 @@ pub struct Contents {
     /// The device it was made on, to tell the user.
     pub device: String,
     pub photo: Option<String>,
+    /// The keys of the lists shared with friends.
+    pub lists: Vec<crate::shared_ui::Kept>,
 }
 
 pub fn pack(key: &Key, contents: &Contents) -> Result<String, String> {

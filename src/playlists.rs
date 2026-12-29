@@ -23,6 +23,9 @@ pub struct Playlist {
     /// them in this country): they stay in the list, marked, instead of vanishing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unavailable: Vec<String>,
+    /// Edited with friends: the mark of its record (see `shared_ui`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<String>,
 }
 
 impl Playlist {
@@ -119,7 +122,7 @@ pub fn merge_linked(lists: &mut Vec<Playlist>, remote: Vec<LinkedList>) -> Linke
             }
             None => {
                 let id = next_id(lists);
-                lists.push(Playlist { unavailable: linked.unavailable, pinned: None, renamed: false, id, name: linked.name, items: linked.items, origin: Some(linked.origin) });
+                lists.push(Playlist { shared: None, unavailable: linked.unavailable, pinned: None, renamed: false, id, name: linked.name, items: linked.items, origin: Some(linked.origin) });
                 changes.added += 1;
             }
         }
@@ -149,6 +152,15 @@ pub enum Item {
 }
 
 impl Item {
+    /// The same song, whatever is known of it now (a length measured again, another cover).
+    pub fn same(&self, other: &Item) -> bool {
+        match (self, other) {
+            (Item::Local { path: a, .. }, Item::Local { path: b, .. }) => a == b,
+            (Item::YouTube { id: a, .. }, Item::YouTube { id: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+
     pub fn youtube_id(&self) -> Option<&str> {
         match self {
             Item::YouTube { id, .. } => Some(id),
@@ -176,7 +188,7 @@ pub fn load() -> Vec<Playlist> {
 pub fn with_favorites(lists: &mut Vec<Playlist>) {
     let favorites = match lists.iter().position(|p| p.id == FAVORITES) {
         Some(index) => lists.remove(index),
-        None => Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: FAVORITES, name: FAVORITES_NAME.into(), items: Vec::new(), origin: None },
+        None => Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: FAVORITES, name: FAVORITES_NAME.into(), items: Vec::new(), origin: None },
     };
     lists.insert(0, Playlist { name: FAVORITES_NAME.into(), ..favorites });
 }
@@ -434,10 +446,10 @@ mod tests {
         let yt = |id: &str| Item::YouTube { id: id.into(), title: id.into(), artist: "A".into(), album: String::new(), duration: 1.0, thumbnail: None };
         let origin = |id: &str| Origin::YouTubeMusic { id: id.into() };
         let mut lists = vec![
-            Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: 0, name: "Mis favoritos".into(), items: vec![yt("fav")], origin: None },
-            Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: 1, name: "Mía".into(), items: vec![yt("x")], origin: None },
-            Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: 2, name: "Viaje".into(), items: vec![yt("a")], origin: Some(origin("PL1")) },
-            Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: 3, name: "Borrada en la cuenta".into(), items: vec![yt("z")], origin: Some(origin("PLgone")) },
+            Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 0, name: "Mis favoritos".into(), items: vec![yt("fav")], origin: None },
+            Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 1, name: "Mía".into(), items: vec![yt("x")], origin: None },
+            Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 2, name: "Viaje".into(), items: vec![yt("a")], origin: Some(origin("PL1")) },
+            Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 3, name: "Borrada en la cuenta".into(), items: vec![yt("z")], origin: Some(origin("PLgone")) },
         ];
         let changes = merge_linked(
             &mut lists,
@@ -473,8 +485,8 @@ mod tests {
         // Saved by an older Koda without its link: adopted again, not duplicated. A list of the
         // user's own with the same name but other songs is left alone.
         let mut stripped = vec![
-            Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: 1, name: "Viaje".into(), items: vec![yt("a"), yt("b"), yt("c")], origin: None },
-            Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: 2, name: "Fiesta".into(), items: vec![yt("p")], origin: None },
+            Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 1, name: "Viaje".into(), items: vec![yt("a"), yt("b"), yt("c")], origin: None },
+            Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 2, name: "Fiesta".into(), items: vec![yt("p")], origin: None },
         ];
         let adopted = merge_linked(
             &mut stripped,
@@ -517,6 +529,7 @@ mod tests {
             renamed: false,
             id: 1,
             origin: None,
+            shared: None,
             name: "Mix".into(),
             items: vec![
                 Item::Local { path: "a.mp3".into(), title: "A".into(), artist: "X".into(), album: String::new(), duration: 3.0, art_key: "k".into() },
@@ -531,7 +544,7 @@ mod tests {
 
     #[test]
     fn favourites_come_first_and_stay() {
-        let mut lists = vec![Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: 3, name: "Mix".into(), items: vec![], origin: None }];
+        let mut lists = vec![Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 3, name: "Mix".into(), items: vec![], origin: None }];
         with_favorites(&mut lists);
         assert_eq!(lists[0].id, FAVORITES);
         assert_eq!(lists[1].id, 3);
@@ -542,7 +555,7 @@ mod tests {
 
     #[test]
     fn names_do_not_collide() {
-        let lists = vec![Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id: 1, name: "Lista 1".into(), items: vec![], origin: None }];
+        let lists = vec![Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 1, name: "Lista 1".into(), items: vec![], origin: None }];
         assert_eq!(next_name(&lists), "Lista 2");
         assert_eq!(next_id(&lists), 2);
     }
@@ -555,6 +568,7 @@ mod tests {
             renamed: false,
             id: 2,
             origin: None,
+            shared: None,
             name: "Viaje Nocturno".into(),
             items: vec![
                 Item::Local {

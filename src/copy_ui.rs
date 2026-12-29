@@ -171,11 +171,11 @@ impl App {
         self.copies.trouble.clear();
         self.push_copy();
         self.settings.save();
-        let (friends, last, server) = (self.pals.book.for_another(), self.copies.note.print.clone(), jam_ui::server());
+        let (lists, friends, last, server) = (self.lists_kept(), self.pals.book.for_another(), self.copies.note.print.clone(), jam_ui::server());
         later(
             move || {
                 let photo = std::fs::read(people::own_file()).ok().map(|b| B64.encode(b));
-                let contents = Contents { files: backup::text(&paths::config())?, friends, device: connect::default_device_name(), photo };
+                let contents = Contents { files: backup::text(&paths::config())?, friends, device: connect::default_device_name(), photo, lists };
                 let print = relay::hex(&relay::mac(key.bytes(), &serde_json::to_string(&contents).map_err(|e| e.to_string())?));
                 if print == last && !asked {
                     return Ok(print);
@@ -300,23 +300,29 @@ impl App {
     fn copy_bring(&mut self, key: Key, contents: Contents) {
         let config = paths::config();
         let read = |name: &str| backup::part(&contents.files, name).unwrap_or_default();
-        let bundle = connect::SyncBundle {
+        let mut bundle = connect::SyncBundle {
             playlists: serde_json::from_str(&read("playlists.json")).unwrap_or_default(),
             followed: serde_json::from_str(&read("artists.json")).unwrap_or_default(),
             listens: read("history.jsonl").lines().filter_map(|l| serde_json::from_str(l).ok()).collect(),
         };
-        let counts = self.merge_sync_bundle(bundle);
+        bundle = connect::sanitize_bundle(bundle);
+        // The name first: the lists and the friends are told it.
+        if let Some(name) = serde_json::from_str::<serde_json::Value>(&read("settings.json")).ok().and_then(|s| Some(s.get("jam_name")?.as_str()?.to_string())) {
+            if self.settings.jam_name.trim().is_empty() {
+                self.jam_rename(&name);
+            }
+        }
+        // Those shared with friends come back as such, not as one more list of the same name.
+        let (shared, own): (Vec<_>, Vec<_>) = std::mem::take(&mut bundle.playlists).into_iter().partition(|p| contents.lists.iter().any(|l| l.is(p)));
+        bundle.playlists = own;
+        let mut counts = self.merge_sync_bundle(bundle);
+        counts.playlists += self.lists_bring(contents.lists, shared);
         let friends = self.pals_join(contents.friends);
         if let Some(photo) = contents.photo.filter(|_| !people::own_file().exists()).and_then(|p| B64.decode(p).ok()) {
             // Through the same door as any other picture: it is decoded and written again.
             let file = config.join("foto-de-la-copia.tmp");
             if std::fs::write(&file, photo).is_ok() {
                 self.photo_chosen(file, true);
-            }
-        }
-        if let Some(name) = serde_json::from_str::<serde_json::Value>(&read("settings.json")).ok().and_then(|s| Some(s.get("jam_name")?.as_str()?.to_string())) {
-            if self.settings.jam_name.trim().is_empty() {
-                self.jam_rename(&name);
             }
         }
         let settings = backup::prepare_settings(&config, &contents.files);

@@ -194,7 +194,7 @@ impl App {
     pub(crate) fn jam_join(&mut self, text: &str) {
         match invitation(text) {
             Some(invite) => self.jam_enter(invite, None),
-            None if self.pals_invited(text) => {}
+            None if self.pals_invited(text) || self.list_invited(text) => {}
             None => self.notify("Eso no es una invitación de Koda. Copia el enlace entero".into()),
         }
     }
@@ -809,7 +809,7 @@ impl App {
 
     /// An invitation came from outside: it waits for a yes, since going in tells the others a name.
     pub(crate) fn jam_invited(&mut self, text: &str) -> bool {
-        if self.pals_invited(text) {
+        if self.pals_invited(text) || self.list_invited(text) {
             return true;
         }
         let Some(invite) = invitation(text) else { return false };

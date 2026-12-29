@@ -106,6 +106,8 @@ fn notice_of(book: &Book, news: News, now: u64) -> Option<Notice> {
                 Word::Reply { about, text, .. } => (Kind::Friend, if about.is_empty() { format!("{name} te respondió") } else { format!("{name} responde a «{about}»") }, text.clone(), None),
                 Word::Room { .. } if at + ROOM_FOR < now => return None,
                 Word::Room { .. } => (Kind::Room, format!("{name} te invita a escuchar juntos"), "Oirán lo mismo a la vez.".into(), None),
+                Word::Shared { was: Some(_), .. } => return None,
+                Word::Shared { name: list, .. } => (Kind::Room, format!("{name} te invita a la lista «{}»", people::words(list)), "Podrán añadir y ordenar canciones entre todos.".into(), None),
                 Word::Welcome { .. } | Word::Profile { .. } => return None,
             };
             Notice { image, at, ..notice(format!("word:{id}"), kind, from, title, text, Some(word)) }
@@ -282,7 +284,15 @@ impl App {
         name_of(&self.pals.book, id)
     }
 
-    fn pals_news(&mut self, news: News) {
+    fn pals_news(&mut self, mut news: News) {
+        if let News::Word { from, word, .. } = &mut news {
+            if self.list_word(from, word) {
+                return;
+            }
+            if let Word::Shared { by, .. } = word {
+                *by = Some(from.clone());
+            }
+        }
         if matches!(news, News::Request(_)) {
             self.pals.link = None;
         }
@@ -512,11 +522,12 @@ impl App {
             Word::Song { song, .. } => (song.title.clone(), song.artist.clone()),
             Word::Music { title, subtitle, .. } => (title.clone(), subtitle.clone()),
             Word::List { name, songs, .. } => (name.clone(), format!("{} canciones", songs.len())),
+            Word::Shared { name, .. } => (format!("Invitar a «{name}»"), "Quien entre podrá añadir, quitar y ordenar".into()),
             _ => (String::new(), "Quien entre oirá lo mismo que tú, a la vez".into()),
         };
         self.pals.gift_art = image.as_ref().map(|url| format!("u:{url}"));
         let cover = image.and_then(|url| self.art_for(&format!("u:{url}"), &ArtSource::Url(url)));
-        let room = matches!(word, Word::Room { .. });
+        let (room, plain) = (matches!(word, Word::Room { .. }), matches!(word, Word::Shared { .. }));
         self.pals.gift = Some(word);
         self.pals.picked.clear();
         // With one friend there is nothing to choose.
@@ -531,6 +542,7 @@ impl App {
         pals.set_gift_has_cover(cover.is_some());
         pals.set_gift_cover(cover.unwrap_or_default());
         pals.set_gift_room(room);
+        pals.set_gift_plain(room || plain);
         pals.set_giving(true);
     }
 
@@ -615,6 +627,9 @@ impl App {
             *note = text.trim().into();
         }
         let to: Vec<String> = self.pals.picked.drain().collect();
+        if let Word::Shared { code, .. } = &word {
+            self.list_given(code, &to);
+        }
         self.pals_send(&to, word);
     }
 
@@ -640,6 +655,14 @@ impl App {
         self.pals_do(Errands { post, ..Default::default() });
         let who = names(&sent);
         self.notify(if self.pals.here { format!("Enviado a {who}") } else { format!("Le llegará a {who} cuando haya conexión") });
+    }
+
+    /// What Koda sends by itself: nothing is said.
+    pub(crate) fn pals_tell(&mut self, to: &[String], word: Word) {
+        let now = stats::now();
+        let mut post: Vec<Parcel> = to.iter().filter_map(|id| self.pals.book.write(id, word.clone(), now)).collect();
+        post.iter_mut().for_each(|p| p.quiet = true);
+        self.pals_do(Errands { post, ..Default::default() });
     }
 
     /// To answer what a friend sent.
@@ -715,7 +738,7 @@ impl App {
                 }
                 if action == "save" {
                     let id = playlists::next_id(&self.playlists);
-                    self.playlists.push(Playlist { unavailable: Vec::new(), pinned: None, renamed: false, id, name, items: tracks.iter().map(Track::to_item).collect(), origin: None });
+                    self.playlists.push(Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id, name, items: tracks.iter().map(Track::to_item).collect(), origin: None });
                     self.save_playlists();
                     self.uncover();
                     self.go(View::Playlist(id));
@@ -733,6 +756,11 @@ impl App {
                         ui.set_queue_compact(false);
                         ui.set_queue_open(true);
                     }
+                }
+            }
+            Word::Shared { code, by, .. } => {
+                if let Some(key) = crate::shared::Key::parse(&format!("{}{code}", crate::shared::MARK)) {
+                    self.list_enter(key, by);
                 }
             }
             Word::Welcome { .. } | Word::Profile { .. } | Word::Reply { .. } => {}

@@ -206,6 +206,9 @@ pub enum Word {
     List { name: String, songs: Vec<RemoteTrackSpec>, note: String },
     /// To a room, by its code.
     Room { code: String },
+    /// To a list everyone edits. `was`: the place it had before its key changed. `by`: who sends
+    /// it, written by whoever receives it.
+    Shared { code: String, name: String, was: Option<String>, #[serde(default)] by: Option<String> },
     /// What they thought of something sent to them: one of the reactions, or a few words.
     Reply { about: String, kind: Option<u8>, text: String },
 }
@@ -344,6 +347,13 @@ impl Word {
             Self::Room { code } => {
                 crate::relay::Invite::parse(&code)?;
                 Self::Room { code: code.trim().to_string() }
+            }
+            // Who sends it is never what the message says.
+            Self::Shared { code, name, was, by: _ } => {
+                crate::shared::Key::parse(&format!("{}{code}", crate::shared::MARK))?;
+                was.as_ref().is_none_or(|w| is_hex(w, 64)).then_some(())?;
+                let name = sanitize_str(&name, 120);
+                Self::Shared { code, name: if name.is_empty() { "Lista".into() } else { name }, was, by: None }
             }
         })
     }
