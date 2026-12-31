@@ -179,9 +179,34 @@ fn path() -> PathBuf {
 }
 
 pub fn load() -> Vec<Playlist> {
-    let mut lists: Vec<Playlist> = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let path = path();
+    let mut lists = Vec::new();
+    if let Ok(text) = std::fs::read(&path) {
+        let whole;
+        (lists, whole) = read(&text);
+        if !whole {
+            // The next save would write over it: what could not be read stays beside.
+            let _ = std::fs::copy(&path, path.with_extension("damaged.json"));
+        }
+    }
     with_favorites(&mut lists);
     lists
+}
+
+/// The lists in this text, and whether it could all be read: a song nobody understands takes
+/// neither its list nor the others with it.
+fn read(text: &[u8]) -> (Vec<Playlist>, bool) {
+    if let Ok(lists) = serde_json::from_slice(text) {
+        return (lists, true);
+    }
+    let Ok(lists) = serde_json::from_slice::<Vec<serde_json::Value>>(text) else { return (Vec::new(), false) };
+    let sound = |mut list: serde_json::Value| {
+        if let Some(items) = list.get_mut("items").and_then(|i| i.as_array_mut()) {
+            items.retain(|i| Item::deserialize(i).is_ok());
+        }
+        serde_json::from_value(list).ok()
+    };
+    (lists.into_iter().filter_map(sound).collect(), false)
 }
 
 /// Puts "Mis favoritos" first, creating it when missing.
@@ -439,6 +464,17 @@ pub fn extract_youtube_playlist_id(input: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_cannot_be_read_takes_nothing_else_with_it() {
+        let song = |kind: &str| format!(r#"{{"kind":"{kind}","path":"a.mp3","title":"a","artist":"b","album":"c","duration":1.0,"art_key":""}}"#);
+        let text = format!(r#"[{{"id":0,"name":"F","items":[{},{}]}},{{"name":3}},{{"id":2,"name":"G","items":[]}}]"#, song("local"), song("tape"));
+        let (lists, whole) = read(text.as_bytes());
+        assert!(!whole);
+        assert_eq!(lists.iter().map(|l| (l.id, l.items.len())).collect::<Vec<_>>(), [(0, 1), (2, 0)]);
+        assert!(matches!(read(br#"[{"id":0,"na"#), (l, false) if l.is_empty()));
+        assert!(matches!(read(b"[]"), (l, true) if l.is_empty()));
+    }
 
     #[test]
     fn linked_lists_follow_the_account_and_never_delete() {

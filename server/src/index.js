@@ -22,6 +22,8 @@ const BURST = 60;
 const PER_SECOND = 5;
 /** An empty room is forgotten after this long: time enough to come back from a power cut. */
 const EMPTY_FOR = 6 * 60 * 60 * 1000;
+/** A radio goes on by itself: whoever comes back finds it for this long. */
+const RADIO_FOR = 60 * 24 * 60 * 60 * 1000;
 
 const DAY = 24 * 60 * 60 * 1000;
 /** Mail nobody fetched is erased after this long, and a device not seen for as long no longer counts. */
@@ -314,7 +316,15 @@ export class Room extends DurableObject {
 			return;
 		}
 		const data = typeof m?.d === "string" ? m.d : null;
+		// A radio belongs to whoever made it: those who listen keep its state, nothing else.
+		const owns = async () => (await this.ctx.storage.get("owner")) === from;
 		const leads = async () => (await this.leader(this.people())) === from;
+		const rules = async () => (await leads()) && (!(await this.ctx.storage.get("stay")) || (await owns()));
+		// Those the maker of a radio named put out whoever listens, but not each other nor the maker.
+		const helps = async (who) => {
+			const mods = (await this.ctx.storage.get("mods")) ?? [];
+			return mods.includes(from) && !mods.includes(who) && who !== (await this.ctx.storage.get("owner"));
+		};
 		switch (m?.t) {
 			case "time":
 				if (Number.isFinite(m.c)) send(ws, { t: "time", c: m.c, now: Date.now() });
@@ -334,14 +344,22 @@ export class Room extends DurableObject {
 				}
 				return;
 			case "kick":
-				if (typeof m.p === "string" && m.p !== from && (await leads())) {
+				if (typeof m.p === "string" && m.p !== from && ((await rules()) || (await helps(m.p)))) {
 					const out = (await this.ctx.storage.get("out")) ?? [];
 					if (!out.includes(m.p)) await this.ctx.storage.put("out", [...out, m.p].slice(-200));
 					for (const p of this.people()) if (p.id === m.p) await this.gone(p.ws, 4003, "out");
 				}
 				return;
+			case "mods":
+				if (Array.isArray(m.p) && m.p.length <= 16 && m.p.every((p) => typeof p === "string" && p.length <= 64) && (await owns())) {
+					await this.ctx.storage.put("mods", m.p);
+				}
+				return;
+			case "stay":
+				if (await owns()) await this.ctx.storage.put("stay", true);
+				return;
 			case "end":
-				if (await leads()) {
+				if (await rules()) {
 					for (const p of this.people()) this.drop(p.ws, 4001, "end");
 					await this.ctx.storage.deleteAlarm();
 					await this.ctx.storage.deleteAll();
@@ -401,7 +419,7 @@ export class Room extends DurableObject {
 		this.tell({ t: "out", p: id });
 		const people = this.people();
 		if (people.length) await this.announceLeader(await this.leader(people));
-		else if (await this.ctx.storage.get("owner")) await this.ctx.storage.setAlarm(Date.now() + EMPTY_FOR);
+		else if (await this.ctx.storage.get("owner")) await this.ctx.storage.setAlarm(Date.now() + ((await this.ctx.storage.get("stay")) ? RADIO_FOR : EMPTY_FOR));
 	}
 
 	tell(message, except) {

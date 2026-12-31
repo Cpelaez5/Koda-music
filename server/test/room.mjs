@@ -105,6 +105,64 @@ const tests = {
 		assert.equal(await ana.next("closed"), 4001);
 		assert.equal((await join(room).next("hi")).kept, null);
 	},
+	async "a radio belongs to its maker"() {
+		const room = secret();
+		const ana = join(room);
+		await ana.next("hi");
+		ana.say({ t: "keep", d: "radio" });
+		ana.say({ t: "stay" });
+		const luis = join(room);
+		const l = (await luis.next("hi")).me;
+		const eva = join(room);
+		const e = (await eva.next("hi")).me;
+		ana.ws.close();
+		assert.equal((await luis.next("leader")).p, l);
+		// Leading while she is away: he keeps it going, but cannot close it or put anyone out.
+		luis.say({ t: "kick", p: e });
+		luis.say({ t: "end" });
+		luis.say({ t: "stay" });
+		luis.say({ t: "keep", d: "goes on" });
+		assert.equal((await eva.next("kept")).d, "goes on");
+		assert.deepEqual([eva.closed, luis.closed], [null, null]);
+		const back = join(room, ana.me);
+		assert.equal((await back.next("hi")).kept, "goes on");
+		back.say({ t: "end" });
+		assert.equal(await luis.next("closed"), 4001);
+	},
+	async "a radio's maker names who helps"() {
+		const room = secret();
+		const ana = join(room);
+		const a = (await ana.next("hi")).me;
+		ana.say({ t: "stay" });
+		const luis = join(room);
+		const l = (await luis.next("hi")).me;
+		const eva = join(room);
+		const e = (await eva.next("hi")).me;
+		const sol = join(room);
+		const s = (await sol.next("hi")).me;
+		// As every Koda does: a connection that has said nothing is slow to hear that it is closed.
+		sol.say({ t: "time", c: 1 });
+		await sol.next("time");
+		// Nobody names themselves.
+		luis.say({ t: "mods", p: [l] });
+		luis.say({ t: "kick", p: s });
+		ana.say({ t: "mods", p: [l, e] });
+		ana.say({ t: "to", p: l, d: "ready" });
+		assert.equal((await luis.next("msg")).d, "ready");
+		assert.equal(sol.closed, null);
+		luis.say({ t: "kick", p: a });
+		luis.say({ t: "kick", p: e });
+		luis.say({ t: "end" });
+		luis.say({ t: "kick", p: s });
+		assert.equal(await sol.next("closed"), 4003);
+		assert.deepEqual([ana.closed, eva.closed, luis.closed], [null, null, null]);
+		ana.say({ t: "mods", p: [e] });
+		ana.say({ t: "to", p: l, d: "over" });
+		assert.equal((await luis.next("msg")).d, "over");
+		luis.say({ t: "kick", p: a });
+		ana.say({ t: "kick", p: l });
+		assert.equal(await luis.next("closed"), 4003);
+	},
 	async "strangers and floods stay out"() {
 		assert.ok(await join("short").next("closed"));
 		assert.ok(await join(secret(), "not-a-secret").next("closed"));

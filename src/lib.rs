@@ -39,6 +39,7 @@ mod recap;
 mod recognize;
 mod relay;
 mod room;
+mod station;
 mod recap_ui;
 mod playlists;
 mod scenes;
@@ -1213,7 +1214,19 @@ struct App {
     jam: Option<jam_ui::Jam>,
     jam_timer: Timer,
     jam_serial: u64,
-    jam_pending: Option<relay::Invite>,
+    /// An invitation waiting for a yes, and whether it is to a radio.
+    jam_pending: Option<(relay::Invite, bool)>,
+    /// Files of others in a room, looked for on YouTube Music.
+    jam_found: HashMap<String, Option<YtTrack>>,
+    jam_seeking: bool,
+    radios: Vec<radio_ui::Radio>,
+    /// The radio (its code) of each card, when the shelf shows them.
+    shelf_radios: Vec<String>,
+    /// The one the shelf says that sounds.
+    radio_shown: String,
+    /// A radio about to be closed for good, and when it was first asked.
+    radio_asked: Option<(String, std::time::Instant)>,
+    radio_closing: Option<relay::Relay>,
     mail: mail::Mailbox,
     pals: friends_ui::Pals,
     copies: copy_ui::Copies,
@@ -1367,6 +1380,7 @@ macro_rules! trace {
 }
 
 mod jam_ui;
+mod radio_ui;
 mod mail_ui;
 mod friends_ui;
 mod copy_ui;
@@ -4806,6 +4820,7 @@ impl App {
                 self.append_at(tracks, drop_place(drop));
             }
             "share-list" => self.list_sheet(id),
+            "radio" => self.radio_make(id),
             "arrange" => {
                 if let Some(ui) = self.ui() {
                     ui.set_arranging(true);
@@ -5639,6 +5654,9 @@ impl App {
     // ---- actions on online cards ------------------------------------------------------------
 
     fn shelf_action(&mut self, index: usize, action: &str) {
+        if !self.shelf_radios.is_empty() {
+            return self.radio_action(index, action);
+        }
         if let Some(View::Smart(kind)) = self.shelf_views.get(index).cloned() {
             let tracks = self.tracks_of(&View::Smart(kind));
             return match action {
@@ -7268,6 +7286,7 @@ impl App {
 
     /// Fills the shelf row with the selected tab's cards (only that row is ever built).
     fn push_shelf(&mut self) {
+        self.shelf_radios.clear();
         let Some(ui) = self.ui() else { return };
         if self.view == View::Playlists {
             return self.push_smart_shelf(&ui);
@@ -7341,8 +7360,19 @@ impl App {
             self.shelf_art.push(first.map(|t| t.art_key));
             self.shelf_views.push(View::Smart(kind));
         }
-        ui.set_shelf_tabs(strings(["Automáticas".to_string()].into_iter()));
-        ui.set_shelf_tab(0);
+        // The radios have a tab of their own; without automatic lists it is the only one.
+        let radios = usize::from(!models.is_empty());
+        let mut tabs = Vec::from_iter((radios == 1).then(|| "Automáticas".to_string()));
+        if !self.radios.is_empty() {
+            tabs.push("Radios".into());
+            if self.shelf_tab >= radios {
+                self.shelf_art.clear();
+                self.shelf_views.clear();
+                models = self.radio_cards();
+            }
+        }
+        ui.set_shelf_tab(self.shelf_tab.min(tabs.len().saturating_sub(1)) as i32);
+        ui.set_shelf_tabs(strings(tabs.into_iter()));
         self.shelf.set_vec(models);
     }
 
@@ -8270,6 +8300,40 @@ impl App {
         if loading {
             if let Some(ui) = self.ui() {
                 ui.set_now_artist("Preparando audio de YouTube…".into());
+            }
+        }
+    }
+
+    /// Nothing is playing, nor waiting to.
+    fn show_nothing(&mut self) {
+        if self.big_picture {
+            self.set_big_picture(false);
+        }
+        if let Some(ui) = self.ui() {
+            ui.set_has_now(false);
+            ui.set_has_now_cover(false);
+            ui.set_now_title("Nada en reproducción".into());
+            ui.set_now_artist("Elige una canción para empezar".into());
+            ui.set_now_badge(SharedString::new());
+            ui.set_position(0.0);
+            ui.set_duration(1.0);
+            ui.set_position_text("0:00".into());
+            ui.set_duration_text("0:00".into());
+        }
+        #[cfg(feature = "desktop")]
+        {
+            self.mini.set_track_title("Nada en reproducción".into());
+            self.mini.set_track_artist(SharedString::new());
+            self.mini.set_has_cover(false);
+            self.island.set_track_title("Nada en reproducción".into());
+            self.island.set_track_artist(SharedString::new());
+            self.island.set_has_cover(false);
+            self.update_island();
+        }
+        for row in 0..self.entries.row_count() {
+            if let Some(mut entry) = self.entries.row_data(row).filter(|e| e.playing) {
+                entry.playing = false;
+                self.entries.set_row_data(row, entry);
             }
         }
     }
@@ -9350,19 +9414,7 @@ impl App {
                     ui.set_duration_text(library::format_time(self.duration).into());
                 }
             } else {
-                if self.big_picture {
-                    self.set_big_picture(false);
-                }
-                if let Some(ui) = self.ui() {
-                    ui.set_has_now(false);
-                    ui.set_has_now_cover(false);
-                    ui.set_now_title("Nada en reproducción".into());
-                    ui.set_now_artist("Elige una canción para empezar".into());
-                    ui.set_position(0.0);
-                    ui.set_duration(1.0);
-                    ui.set_position_text("0:00".into());
-                    ui.set_duration_text("0:00".into());
-                }
+                self.show_nothing();
             }
             self.render_queue();
             #[cfg(any(feature = "desktop", target_os = "android"))]
@@ -10753,6 +10805,13 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             jam_timer: Timer::default(),
             jam_serial: 0,
             jam_pending: None,
+            jam_found: HashMap::new(),
+            jam_seeking: false,
+            radios: Vec::new(),
+            shelf_radios: Vec::new(),
+            radio_shown: String::new(),
+            radio_asked: None,
+            radio_closing: None,
             mail: mail::Mailbox::load(),
             pals: Default::default(),
             copies: Default::default(),
@@ -10910,6 +10969,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.on_jam_join(|text| with_app(|app| app.jam_join(&text)));
     ui.on_jam_leave(|| with_app(App::jam_leave));
     ui.on_jam_end(|| with_app(App::jam_end));
+    ui.global::<Live>().on_person(|who, action| with_app(|app| app.jam_person(&who, &action)));
     ui.on_jam_invite(|| with_app(App::jam_invite));
     ui.on_jam_share(|| with_app(App::jam_share));
     ui.on_jam_show_qr(|| with_app(|app| app.jam_qr()));
@@ -10955,6 +11015,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     safe.on_forget_found(|| with_app(App::copy_forget_found));
     safe.on_restore(|i| with_app(|app| app.copy_restore(i as usize)));
     Timer::single_shot(Duration::from_millis(1800), || with_app(App::copy_load));
+    with_app(App::radios_load);
     Timer::single_shot(Duration::from_millis(1600), || with_app(App::lists_load));
     ui.global::<Lists>().on_act(|id, action| with_app(|app| app.lists_action(&id, &action)));
     Timer::single_shot(Duration::from_millis(1500), || with_app(App::pals_load));
@@ -11069,7 +11130,9 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     ui.on_card_action(|card, action| with_app(|app| app.card_action(card as usize, &action)));
     ui.on_shelf_tab_changed(|tab| with_app(|app| app.shelf_tab_changed(tab.max(0) as usize)));
     ui.on_activate_shelf(|i| with_app(|app| {
-        if let Some(view) = app.shelf_views.get(i as usize).cloned() {
+        if !app.shelf_radios.is_empty() {
+            app.radio_action(i as usize, "open");
+        } else if let Some(view) = app.shelf_views.get(i as usize).cloned() {
             app.go(view);
         }
     }));

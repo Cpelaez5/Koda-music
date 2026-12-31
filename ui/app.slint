@@ -1116,7 +1116,18 @@ component EffectSection inherits VerticalLayout {
 }
 
 /// Someone in the room.
-export struct Person { name: string, photo: image, has-photo: bool }
+export struct Person {
+    id: string,
+    name: string,
+    photo: image,
+    has-photo: bool,
+    me: bool,
+    /// 0 listens, 1 moderates, 2 made the radio or leads the room.
+    role: int,
+    /// What this Koda may do with them.
+    can-name: bool,
+    can-out: bool,
+}
 /// A reaction on its way up.
 export struct Reaction { id: int, kind: int, name: string, photo: image, has-photo: bool, count: int, side: float }
 
@@ -1131,11 +1142,15 @@ export global Live {
     in property <[Talk]> talks;
     /// Where to write to the room is open.
     in-out property <bool> writing;
+    /// Whoever is about to be put out.
+    in-out property <string> asking;
     in property <image> photo;
     in property <bool> has-photo;
     in property <bool> shown: true;
     callback react(int);
     callback talk(string);
+    /// "mod", "unmod" or "out".
+    callback person(string, string);
     callback choose-photo();
     callback remove-photo();
     callback shown-changed(bool);
@@ -2321,6 +2336,7 @@ component CardTile inherits Rectangle {
                 { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: true },
                 { id: "playlists", label: "Guardar en una lista", icon: @image-url("icons/menu/playlist.svg"), shown: !root.is-list },
                 { id: "recommend", label: "Recomendar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: true },
+                { id: "radio", label: "Crear una radio", icon: @image-url("icons/menu/radio.svg"), shown: root.is-list },
                 { id: "rename", label: "Cambiar nombre", icon: @image-url("icons/menu/pencil.svg"), shown: root.own-list },
                 { id: "pin", label: Device.touch ? "Mostrar en el menú Más" : "Anclar a la barra lateral", icon: @image-url("icons/menu/push-pin.svg"), shown: root.own-list && !root.card.on },
                 { id: "unpin", label: Device.touch ? "Quitar del menú Más" : "Quitar de la barra lateral", icon: @image-url("icons/menu/push-pin-slash.svg"), shown: root.own-list && root.card.on },
@@ -2344,7 +2360,7 @@ component MediaTile inherits Rectangle {
     Rectangle {
         touch := CardTouch {
             card: root.card;
-            can-queue: root.card.kind != "artist";
+            can-queue: root.card.kind != "artist" && root.card.kind != "radio";
             opened => { root.open(); }
             menu-sheet => { sheet.show(); }
             menu-at(x, y) => { sheet.show-at-window(x, y); }
@@ -2392,20 +2408,22 @@ component MediaTile inherits Rectangle {
             playlists: Mine.lists;
             pick-playlist(p) => { root.act("to-list:" + p); }
             items: [
-                { id: "open", label: "Abrir", icon: @image-url("icons/caret-right.svg"), shown: true },
+                { id: "open", label: root.card.kind == "radio" ? "Escuchar" : "Abrir", icon: root.card.kind == "radio" ? @image-url("icons/menu/play.svg") : @image-url("icons/caret-right.svg"), shown: true },
+                { id: "share", label: "Compartir", icon: @image-url("icons/menu/export.svg"), shown: root.card.kind == "radio" },
                 { id: "mix", label: "Comenzar mix", icon: @image-url("icons/menu/radio.svg"), shown: root.card.kind == "artist" || root.card.kind == "song" },
                 { id: "follow", label: root.card.on ? "Dejar de seguir" : "Seguir", icon: root.card.on ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg"), shown: root.card.kind == "artist" },
-                { id: "play", label: "Reproducir", icon: @image-url("icons/menu/play.svg"), shown: root.card.kind != "artist" },
+                { id: "play", label: "Reproducir", icon: @image-url("icons/menu/play.svg"), shown: root.card.kind != "artist" && root.card.kind != "radio" },
                 { id: "shuffle", label: "Aleatorio", icon: @image-url("icons/menu/shuffle.svg"), shown: root.card.kind == "list" },
-                { id: "play-next", label: "Reproducir a continuación", icon: @image-url("icons/menu/play-next.svg"), shown: root.card.kind != "artist" },
-                { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: root.card.kind != "artist" },
+                { id: "play-next", label: "Reproducir a continuación", icon: @image-url("icons/menu/play-next.svg"), shown: root.card.kind != "artist" && root.card.kind != "radio" },
+                { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: root.card.kind != "artist" && root.card.kind != "radio" },
                 { id: "favorite", label: root.card.on ? "Quitar de Mis favoritos" : "Guardar en Mis favoritos", icon: root.card.on ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg"), shown: root.card.kind == "song" },
                 { id: "playlists", label: "Guardar en una lista", icon: @image-url("icons/menu/playlist.svg"), shown: root.card.kind == "song" },
                 { id: "download", label: "Descargar", icon: @image-url("icons/menu/download-simple.svg"), shown: root.card.kind == "song" },
                 { id: "go-artist", label: "Ir al artista", icon: @image-url("icons/menu/microphone-stage.svg"), shown: root.card.kind == "song" },
                 { id: "save", label: "Guardar como lista", icon: @image-url("icons/menu/playlist.svg"), shown: root.card.kind == "list" },
-                { id: "recommend", label: "Recomendar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: true },
+                { id: "recommend", label: "Recomendar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: root.card.kind != "radio" },
                 { id: "copy", label: "Copiar enlace", icon: @image-url("icons/menu/link.svg"), shown: root.card.kind != "song" },
+                { id: "remove", label: root.card.on ? "Cerrar la radio para siempre" : "Quitar de mis radios", icon: @image-url("icons/menu/trash.svg"), shown: root.card.kind == "radio" },
             ];
             pick(id) => { if (id == "open") { root.open(); } else { root.act(id); } }
         }
@@ -3761,6 +3779,58 @@ export global Pals {
     callback restore(string, string);
 }
 
+/// Someone who is here, and what can be done about it.
+component PersonRow inherits Rectangle {
+    in property <Person> person;
+    in property <bool> radio;
+    // Kept outside: the row is made again each time something changes in the room.
+    property <bool> asking: Live.asking == root.person.id && root.person.can-out;
+    property <bool> acts: root.person.can-name || root.person.can-out;
+    height: inside.preferred-height;
+    border-radius: Radius.md;
+    background: root.asking ? Theme.raised : root.acts && (press.pressed || (press.has-hover && !Device.touch)) ? Theme.hover : transparent;
+    animate background { duration: Motion.fast; easing: Motion.ease-out; }
+    press := TouchArea {
+        enabled: root.acts && !root.asking;
+        mouse-cursor: root.acts ? pointer : default;
+        clicked => { menu.show-at-window(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+    }
+    menu := ActionSheet {
+        heading: root.person.name;
+        items: [
+            { id: "mod", label: "Nombrar moderador", icon: @image-url("icons/menu/users.svg"), shown: root.person.can-name && root.person.role == 0 },
+            { id: "unmod", label: "Quitar como moderador", icon: @image-url("icons/menu/x.svg"), shown: root.person.can-name && root.person.role == 1 },
+            { id: "out", label: root.radio ? "Sacar de la radio" : "Sacar de la sala", icon: @image-url("icons/menu/sign-out.svg"), shown: root.person.can-out },
+        ];
+        pick(id) => { if (id == "out") { Live.asking = root.person.id; } else { Live.person(root.person.id, id); } }
+    }
+    inside := VerticalLayout {
+        padding: 6px;
+        spacing: Space.sm;
+        HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout { alignment: center; Face { size: 32px; name: root.person.name; photo: root.person.photo; has-photo: root.person.has-photo; } }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text { text: root.person.me ? root.person.name + " (tú)" : root.person.name; color: Theme.text; font-size: Font.footnote; font-weight: 600; overflow: elide; }
+                if root.person.role > 0: Text { text: root.person.role == 1 ? "Moderador" : root.radio ? "Creó la radio" : "Dirige"; color: Theme.muted; font-size: Font.small; overflow: elide; }
+            }
+            if root.acts && !root.asking: VerticalLayout { alignment: center; Icon { source: @image-url("icons/dots-three.svg"); tint: Theme.muted; width: 20px; height: 20px; } }
+        }
+        if root.asking: VerticalLayout {
+            spacing: Space.sm;
+            Text { text: "No podrá volver a entrar"; color: Theme.muted; font-size: Font.small; overflow: elide; }
+            HorizontalLayout {
+                spacing: Space.sm;
+                alignment: end;
+                Button { label: "Cancelar"; clicked => { Live.asking = ""; } }
+                Button { label: "Sacar"; primary: true; clicked => { Live.asking = ""; Live.person(root.person.id, "out"); } }
+            }
+        }
+    }
+}
+
 /// One friend; what can be done with them is in the menu, and opens under their name.
 component FriendRow inherits Rectangle {
     in property <Pal> pal;
@@ -3781,6 +3851,7 @@ component FriendRow inherits Rectangle {
     menu := ActionSheet {
         heading: root.pal.name;
         items: [
+            { id: "write", label: "Escribirle", icon: @image-url("icons/menu/pencil.svg"), shown: true },
             { id: "room", label: "Invitar a escuchar juntos", icon: @image-url("icons/menu/radio.svg"), shown: true },
             { id: "code", label: "Comprobar su identidad", icon: @image-url("icons/info.svg"), shown: true },
             { id: "mute", label: "Silenciar sus avisos", icon: @image-url("icons/speaker-x.svg"), shown: !root.pal.muted },
@@ -4162,6 +4233,7 @@ component LinkSheet inherits Rectangle {
     in property <string> peers;
     in property <bool> room;
     in property <string> room-status;
+    in property <string> radio;
     /// Nobody else came yet.
     in property <bool> room-alone;
     in property <image> room-code;
@@ -4251,15 +4323,15 @@ component LinkSheet inherits Rectangle {
                         spacing: Space.sm;
                         LinkRow {
                             icon: @image-url("icons/users.svg");
-                            title: root.room-alone ? "Tu sala está abierta" : root.room-status;
-                            detail: "Ver la cola y quién decide";
+                            title: root.radio != "" ? root.radio : root.room-alone ? "Tu sala está abierta" : root.room-status;
+                            detail: root.radio != "" ? root.room-status : "Ver la cola y quién decide";
                             selected: true;
                             clicked => { root.open = false; root.room-open(); }
                         }
                         HorizontalLayout {
                             spacing: Space.sm;
                             Button { label: "Invitar"; primary: true; horizontal-stretch: 1; clicked => { root.room-show-code(); root.step = 3; } }
-                            Button { label: "Salir de la sala"; ground: Theme.surface; horizontal-stretch: 1; clicked => { root.room-leave(); } }
+                            Button { label: root.radio != "" ? "Dejar de escuchar" : "Salir de la sala"; ground: Theme.surface; horizontal-stretch: 1; clicked => { root.room-leave(); } }
                         }
                     }
                     if !root.room && root.remote: Text {
@@ -7072,6 +7144,10 @@ export component AppWindow inherits Window {
     callback jam-join(string);
     callback jam-leave();
     callback jam-end();
+    /// The radio it is, if it is one: its name.
+    in property <string> jam-radio;
+    in property <bool> jam-owns;
+    in property <bool> jam-from-radio;
     callback jam-invite();
     callback jam-share();
     /// An invitation that came from outside waits for an answer.
@@ -8195,6 +8271,8 @@ export component AppWindow inherits Window {
                         vertical-stretch: 0;
                         property <bool> open: false;
                         property <bool> qr: false;
+                        /// Who is here, one by one.
+                        property <bool> folk: false;
                         background: root.jam-on || root.jam-pending || self.open ? Theme.surface : transparent;
                         border-width: root.jam-on || root.jam-pending || self.open ? 1px : 0px;
                         border-color: Theme.line;
@@ -8207,9 +8285,9 @@ export component AppWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: 10px;
                                     if root.jam-from != "": VerticalLayout { alignment: center; Face { size: 36px; name: root.jam-from; } }
-                                    Text { text: root.jam-from != "" ? root.jam-from + " te invita a escuchar juntos" : "Te invitan a escuchar juntos"; color: Theme.text; font-size: Font.body; font-weight: 700; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+                                    Text { text: (root.jam-from != "" ? root.jam-from + " te invita a " : "Te invitan a ") + (root.jam-from-radio ? "su radio" : "escuchar juntos"); color: Theme.text; font-size: Font.body; font-weight: 700; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
                                 }
-                                Text { text: root.jam-on ? "Para entrar saldrás de la sala en la que estás." : "Oirás lo mismo que los demás, a la vez. Tu cola te espera para cuando salgas."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                                Text { text: root.jam-on ? "Para entrar saldrás de donde estás escuchando." : root.jam-from-radio ? "Oirás lo que suena ahora mismo, igual que los demás. Tu cola te espera para cuando salgas." : "Oirás lo mismo que los demás, a la vez. Tu cola te espera para cuando salgas."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
                                 if jam-box.nameless: JamName { value: root.jam-name; phone: root.touch; renamed(text) => { root.jam-rename(text); } }
                                 if !jam-box.nameless: Text { text: "Los demás te verán como " + root.jam-name; color: Theme.muted; font-size: Font.small; overflow: elide; }
                                 HorizontalLayout {
@@ -8229,7 +8307,7 @@ export component AppWindow inherits Window {
                                     Text { text: "Escuchar juntos"; color: Theme.text; font-size: Font.body; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
                                     IconButton { icon: @image-url("icons/x.svg"); clicked => { jam-box.open = false; } }
                                 }
-                                Text { text: "Todos oyen lo mismo a la vez, estén donde estén. Cada uno añade canciones a la cola."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                                Text { text: "Todos oyen lo mismo a la vez, estén donde estén. Cada uno añade canciones a la cola.\nPara que suene sola, elige «Crear una radio» en el menú de una lista."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
                                 if jam-box.nameless: JamName { value: root.jam-name; phone: root.touch; renamed(text) => { root.jam-rename(text); } }
                                 if !jam-box.nameless: Text { text: "Los demás te verán como " + root.jam-name; color: Theme.muted; font-size: Font.small; overflow: elide; }
                                 Button { label: "Crear una sala"; primary: true; clicked => { jam-box.open = false; root.jam-start(); } }
@@ -8241,12 +8319,12 @@ export component AppWindow inherits Window {
                                 // One line says who is here and holds everything: what can wait is in the menu.
                                 HorizontalLayout {
                                     spacing: Space.sm;
-                                    if root.jam-people != "": VerticalLayout { alignment: center; FaceStack { } }
+                                    if root.jam-people != "": VerticalLayout { alignment: center; FaceStack { TouchArea { mouse-cursor: pointer; clicked => { jam-box.folk = !jam-box.folk; } } } }
                                     VerticalLayout {
                                         alignment: center;
                                         horizontal-stretch: 1;
                                         spacing: 2px;
-                                        Text { text: "Escuchando juntos"; color: Theme.text; font-size: Font.footnote; font-weight: 700; overflow: elide; }
+                                        Text { text: root.jam-radio != "" ? root.jam-radio : "Escuchando juntos"; color: Theme.text; font-size: Font.footnote; font-weight: 700; overflow: elide; }
                                         Text { text: root.jam-status; color: Theme.muted; font-size: Font.small; overflow: elide; }
                                     }
                                     // Alone there is nobody to react for: the room offers to invite instead.
@@ -8258,20 +8336,22 @@ export component AppWindow inherits Window {
                                             size: root.touch ? 44px : 36px;
                                             clicked => { jam-menu.show-at-window(self.absolute-position.x + self.width - 290px, self.absolute-position.y + self.height); }
                                             jam-menu := ActionSheet {
-                                                heading: "Escuchando juntos";
+                                                heading: root.jam-radio != "" ? root.jam-radio : "Escuchando juntos";
                                                 detail: root.jam-people != "" ? root.jam-people : root.jam-status;
                                                 items: [
+                                                    { id: "folk", label: jam-box.folk ? "Ocultar quién está" : "Ver quién está", icon: @image-url("icons/menu/users.svg"), shown: root.jam-people != "" },
                                                     { id: "share", label: "Compartir invitación", icon: @image-url("icons/menu/export.svg"), shown: true },
                                                     { id: "friend", label: "Invitar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: true },
                                                     { id: "copy", label: "Copiar invitación", icon: @image-url("icons/menu/link.svg"), shown: true },
                                                     { id: "qr", label: "Mostrar código QR", icon: @image-url("icons/menu/qr-code.svg"), shown: !jam-box.qr },
-                                                    { id: "votes", label: "Decidir la cola por votos", icon: @image-url("icons/menu/arrow-up.svg"), shown: root.jam-leads && root.jam-mode != 1 },
-                                                    { id: "all", label: "Que todos ordenen, pausen y salten", icon: @image-url("icons/menu/users.svg"), shown: root.jam-leads && root.jam-mode != 2 },
-                                                    { id: "alone", label: "Decidir solo yo", icon: @image-url("icons/menu/push-pin.svg"), shown: root.jam-leads && root.jam-mode != 0 },
-                                                    { id: "leave", label: "Salir de la sala", icon: @image-url("icons/menu/sign-out.svg"), shown: true },
-                                                    { id: "end", label: "Terminar para todos", icon: @image-url("icons/menu/stop-circle.svg"), shown: root.jam-leads && root.jam-people != "" },
+                                                    { id: "votes", label: "Decidir la cola por votos", icon: @image-url("icons/menu/arrow-up.svg"), shown: root.jam-owns && root.jam-mode != 1 },
+                                                    { id: "all", label: "Que todos ordenen, pausen y salten", icon: @image-url("icons/menu/users.svg"), shown: root.jam-owns && root.jam-mode != 2 && root.jam-radio == "" },
+                                                    { id: "alone", label: root.jam-radio != "" ? "Sin votos" : "Decidir solo yo", icon: @image-url("icons/menu/push-pin.svg"), shown: root.jam-owns && root.jam-mode != 0 },
+                                                    { id: "leave", label: root.jam-radio != "" ? "Dejar de escuchar" : "Salir de la sala", icon: @image-url("icons/menu/sign-out.svg"), shown: true },
+                                                    { id: "end", label: root.jam-radio != "" ? "Cerrar la radio para siempre" : "Terminar para todos", icon: @image-url("icons/menu/stop-circle.svg"), shown: root.jam-owns && (root.jam-people != "" || root.jam-radio != "") },
                                                 ];
                                                 pick(id) => {
+                                                    if (id == "folk") { jam-box.folk = !jam-box.folk; }
                                                     if (id == "share") { root.jam-share(); }
                                                     if (id == "copy") { root.jam-invite(); }
                                                     if (id == "friend") { root.jam-ask-friend(); }
@@ -8284,6 +8364,14 @@ export component AppWindow inherits Window {
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                                if jam-box.folk && root.jam-people != "": Flickable {
+                                    height: min(self.content-height, 236px);
+                                    content-height: folk.preferred-height;
+                                    folk := VerticalLayout {
+                                        alignment: start;
+                                        for p in Live.people: PersonRow { person: p; radio: root.jam-radio != ""; }
                                     }
                                 }
                                 if root.jam-people == "" && !jam-box.qr: HorizontalLayout {
@@ -9120,6 +9208,7 @@ export component AppWindow inherits Window {
             { id: "shuffle", label: "Aleatorio", icon: @image-url("icons/menu/shuffle.svg"), shown: root.nav-kind == "songs" || root.nav-kind == "list" },
             { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: root.nav-is-list },
             { id: "recommend", label: "Recomendar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: root.nav-is-list },
+            { id: "radio", label: "Crear una radio", icon: @image-url("icons/menu/radio.svg"), shown: root.nav-is-list },
             { id: "share-list", label: Lists.flags[root.nav-index] ? "Lista compartida" : "Compartir para editarla juntos", icon: @image-url("icons/menu/link.svg"), shown: root.nav-is-list && root.nav-index > 0 && !root.playlist-linked[root.nav-index] },
             { id: "random", label: root.nav-kind == "albums" ? "Reproducir un álbum al azar" : root.nav-kind == "artists" ? "Reproducir un artista al azar" : "Reproducir un género al azar", icon: @image-url("icons/menu/shuffle.svg"), shown: root.nav-kind == "albums" || root.nav-kind == "artists" || root.nav-kind == "genres" },
             { id: "add-folder", label: "Añadir carpeta de música", icon: @image-url("icons/menu/plus.svg"), shown: root.nav-kind == "folders" },
@@ -9218,6 +9307,7 @@ export component AppWindow inherits Window {
         peers: root.connect-peers-text;
         room: root.jam-on;
         room-status: root.jam-status;
+        radio: root.jam-radio;
         room-alone: root.jam-people == "";
         room-code: root.jam-qr;
         name: root.jam-name;

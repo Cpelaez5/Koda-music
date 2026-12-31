@@ -884,6 +884,9 @@ mod tests {
         assert_eq!(hear(reply(Some(1), "")), Some(reply(Some(1), "")));
         assert_eq!(hear(reply(Some(99), "¡Temazo!\n")), Some(reply(None, "¡Temazo!")));
         assert!(hear(reply(Some(99), " \u{202e}")).is_none());
+        // Out of the blue: it answers nothing.
+        let hello = Word::Reply { about: String::new(), kind: None, text: "¿Vienes a la radio?".into() };
+        assert_eq!(hear(hello.clone()), Some(hello));
         // A long list goes as far as it fits.
         let long = RemoteTrackSpec { title: "ñ".repeat(400), artist: "ñ".repeat(400), album: "ñ".repeat(400), ..Default::default() };
         let Parcel { sealed, .. } = luis.write(&id, Word::List { name: "Viaje".into(), songs: vec![long; 90], note: String::new() }, NOW).unwrap();

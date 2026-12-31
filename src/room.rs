@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::connect::{sanitize_str, RemoteTrackSpec};
 use crate::jam::{turns, Anchor};
+use crate::station::{length, Station, MAX_MODS, MAX_POOL};
 
 /// Songs in the room, and waiting ones by the same person unless they lead.
 const MAX_SONGS: usize = 300;
@@ -13,6 +14,10 @@ const MAX_WAITING: usize = 25;
 const MAX_PEOPLE: usize = 64;
 /// From deciding what plays until it sounds: time for the news to arrive and the song to be ready.
 pub const LEAD_TIME: f64 = 1.5;
+/// Songs a radio has ready: the next one is being prepared, the others let people see what comes.
+const READY: usize = 4;
+/// A song over for longer than this in a radio: nobody was here, and it went on without them.
+const AWAY: f64 = 6.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Song {
@@ -61,6 +66,9 @@ pub struct Room {
     /// Who wants the current song over.
     pub skip_votes: Vec<String>,
     next_id: u64,
+    /// This room is a radio.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radio: Option<Station>,
 }
 
 /// What someone asks whoever leads.
@@ -80,6 +88,8 @@ pub enum Ask {
     Vote { id: u64, up: bool },
     /// Enough is enough with the song that has this id.
     VoteSkip { id: u64, up: bool },
+    /// A radio's maker trusts someone with it, or no longer.
+    Moderate { who: String, on: bool },
 }
 
 impl Ask {
@@ -148,6 +158,14 @@ impl Room {
             *name = sanitize_str(name, 32);
         }
         room.current = room.current.filter(|id| room.place(*id).is_some());
+        if let Some(radio) = &mut room.radio {
+            radio.name = sanitize_str(&radio.name, 40);
+            radio.owner = sanitize_str(&radio.owner, 16);
+            radio.mods.truncate(MAX_MODS);
+            radio.mods.iter_mut().for_each(|m| *m = sanitize_str(m, 16));
+            radio.pool = clean(std::mem::take(&mut radio.pool), MAX_POOL);
+            room.rules.all_control = false;
+        }
         Some(room)
     }
 
@@ -176,7 +194,92 @@ impl Room {
         self.skip_votes.clear();
     }
 
+    /// Whether what they say goes. In a radio, only for whoever made it.
+    pub fn decides(&self, who: &str, leads: bool) -> bool {
+        match &self.radio {
+            Some(radio) => radio.owner == who || radio.mods.iter().any(|m| m == who),
+            None => leads || self.rules.all_control,
+        }
+    }
+
+    /// A radio always has songs to come.
+    fn fill(&mut self) {
+        let ready = self.now().map_or(0, |now| self.songs.len() - now - 1);
+        let Some(radio) = &mut self.radio else { return };
+        for _ in ready..READY {
+            let Some(song) = radio.next() else { break };
+            self.next_id += 1;
+            self.songs.push(Song { id: self.next_id, by: String::new(), song, votes: Vec::new() });
+        }
+    }
+
+    /// The radio begins, or goes on with what its maker keeps of it.
+    pub fn tune(&mut self, radio: Station, time: f64) {
+        self.radio = Some(match self.radio.take() {
+            Some(old) if old.pool == radio.pool => Station { taken: old.taken, ..radio },
+            _ => radio,
+        });
+        self.rules.all_control = false;
+        if self.current.is_none() {
+            let first = self.songs.len();
+            self.fill();
+            self.start(first, time);
+        }
+        self.fill();
+    }
+
+    /// The current song ended: whoever leads moves on, may they decide or not. A radio left alone
+    /// goes on to where it would be by now.
+    pub fn over(&mut self, id: u64, time: f64) -> bool {
+        let Some(place) = self.now().filter(|_| self.current == Some(id)) else { return false };
+        let late = self.anchor().position_at(time) - length(&self.songs[place].song);
+        if self.radio.is_some() && late > AWAY {
+            self.catch_up(place, late, time);
+        } else {
+            self.skip(place, time);
+        }
+        self.forget();
+        self.fill();
+        true
+    }
+
+    fn catch_up(&mut self, mut place: usize, late: f64, time: f64) {
+        // Years are as good as any other wrong number.
+        let mut late = late.min(1e8);
+        loop {
+            self.fill();
+            if place + 1 >= self.songs.len() {
+                return;
+            }
+            place += 1;
+            self.start(place, time);
+            // What people asked for has played: from here whole rounds go at once.
+            if self.songs[place..].iter().all(|s| s.by.is_empty()) {
+                if let Some(radio) = &mut self.radio {
+                    late = radio.skip_rounds(late, LEAD_TIME);
+                }
+            }
+            let long = length(&self.songs[place].song) + LEAD_TIME;
+            if late < long {
+                // It began in the past.
+                self.at = time - (late - LEAD_TIME).max(0.0);
+                return;
+            }
+            late -= long;
+            self.forget();
+            place = self.now().unwrap_or(place);
+        }
+    }
+
+    /// What played long ago leaves.
+    fn forget(&mut self) {
+        if let Some(now) = self.now().filter(|n| *n > 30) {
+            self.songs.drain(..now - 30);
+        }
+    }
+
     fn skip(&mut self, place: usize, time: f64) {
+        self.fill();
         if place + 1 < self.songs.len() {
             self.start(place + 1, time);
         } else {
@@ -208,6 +311,7 @@ impl Room {
         if self.rules.by_votes && !self.skip_votes.is_empty() && self.skip_votes.len() >= Self::enough(present.len()) {
             if let Some(now) = self.now() {
                 self.skip(now, time);
+                self.fill();
                 return true;
             }
         }
@@ -258,7 +362,7 @@ impl Room {
     /// Does what `from` asks, if they may. `leads`: they are who leads. `time`: the relay's. Says
     /// whether anything changed.
     pub fn apply(&mut self, ask: Ask, from: &str, leads: bool, time: f64) -> bool {
-        let control = leads || self.rules.all_control;
+        let control = self.decides(from, leads);
         let before = self.clone();
         match ask {
             Ask::Name(name) => match self.names.iter().position(|(w, _)| w == from) {
@@ -267,7 +371,8 @@ impl Room {
                 None => {}
             },
             Ask::Add { songs, next } => {
-                if !(leads || self.rules.all_add) {
+                let rules = leads && self.radio.is_none() || control && self.radio.is_some();
+                if !(rules || self.rules.all_add) {
                     return false;
                 }
                 let first = self.waiting();
@@ -287,7 +392,7 @@ impl Room {
                         false
                     });
                 }
-                let most = if leads { room } else { room.min(MAX_WAITING.saturating_sub(waiting)) };
+                let most = if rules { room } else { room.min(MAX_WAITING.saturating_sub(waiting)) };
                 let new: Vec<Song> = songs
                     .into_iter()
                     .take(most)
@@ -304,7 +409,13 @@ impl Room {
                 } else {
                     let had_next = votes && self.current.is_some() && first < self.songs.len();
                     self.songs.extend(new);
-                    self.take_turns(first + usize::from(had_next));
+                    if self.radio.is_none() {
+                        self.take_turns(first + usize::from(had_next));
+                    } else {
+                        // What people ask for goes before what the radio had thought of.
+                        let after = (first + 1).min(self.songs.len());
+                        self.songs[after..].sort_by_key(|s| s.by.is_empty());
+                    }
                     if votes {
                         self.songs[first + usize::from(had_next)..].sort_by_key(|s| std::cmp::Reverse(s.votes.len()));
                     }
@@ -347,8 +458,16 @@ impl Room {
                     return false;
                 }
             }
+            Ask::Moderate { who, on } => {
+                let Some(radio) = self.radio.as_mut().filter(|r| r.owner == from && r.owner != who) else { return false };
+                radio.mods.retain(|m| *m != who);
+                if on && radio.mods.len() < MAX_MODS {
+                    radio.mods.push(who);
+                }
+            }
             Ask::Pause(pause) => {
-                if !control || self.current.is_none() || self.playing != pause {
+                // A radio does not wait for anyone.
+                if self.radio.is_some() || !control || self.current.is_none() || self.playing != pause {
                     return false;
                 }
                 let anchor = self.anchor();
@@ -361,17 +480,15 @@ impl Room {
                 self.playing = !pause;
             }
             Ask::Seek(to) => {
-                if !control || self.current.is_none() {
+                if self.radio.is_some() || !control || self.current.is_none() {
                     return false;
                 }
                 self.position = to.max(0.0);
                 self.at = time + if self.playing { 0.5 } else { 0.0 };
             }
         }
-        // What played long ago leaves.
-        if let Some(now) = self.now().filter(|n| *n > 30) {
-            self.songs.drain(..now - 30);
-        }
+        self.forget();
+        self.fill();
         *self != before
     }
 }
@@ -395,6 +512,135 @@ mod tests {
     }
     fn id(room: &Room, title: &str) -> u64 {
         room.songs.iter().find(|s| s.song.title == title).unwrap().id
+    }
+
+    fn on_air() -> Room {
+        let mut room = Room::default();
+        room.tune(crate::station::tests::station(20, 7), 1000.0);
+        room
+    }
+
+    #[test]
+    fn a_radio_never_runs_out() {
+        let mut room = on_air();
+        let mut time = 1000.0;
+        for _ in 0..100 {
+            assert_eq!(room.songs.len() - room.now().unwrap() - 1, READY);
+            time = room.at + 100.0;
+            assert!(room.over(room.current.unwrap(), time));
+            assert!(room.playing && room.songs.len() <= 31 + READY);
+        }
+        // Someone else's news of the same end does not skip another.
+        assert!(!room.over(1, time));
+    }
+
+    #[test]
+    fn a_radio_left_alone_goes_on_as_if_someone_had_stayed() {
+        for away in [7.0, 250.0, 3_600.0, 90_000.0, 3_000_000.0] {
+            let (mut stayed, mut left) = (on_air(), on_air());
+            let back = stayed.at + 100.0 + away;
+            while stayed.anchor().position_at(back) > 100.0 {
+                let end = stayed.at + 100.0;
+                stayed.over(stayed.current.unwrap(), end);
+            }
+            left.over(left.current.unwrap(), back);
+            let song = |r: &Room| r.songs[r.now().unwrap()].song.title.clone();
+            // After whole rounds the mix may be another; the place in time is the same.
+            if away < 2000.0 {
+                assert_eq!(song(&stayed), song(&left), "{away}");
+            }
+            assert!((stayed.anchor().position_at(back) - left.anchor().position_at(back)).abs() < 0.01, "{away}");
+            assert_eq!(left.songs.len() - left.now().unwrap() - 1, READY);
+        }
+    }
+
+    #[test]
+    fn a_wrong_clock_does_not_hang_a_radio() {
+        for at in [-1e300, -1e12, f64::MIN] {
+            let mut room = on_air();
+            room.at = at;
+            room.over(room.current.unwrap(), 1000.0);
+            assert!((0.0..=100.0).contains(&room.anchor().position_at(1000.0).max(0.0)));
+        }
+        let mut room = on_air();
+        room.radio.as_mut().unwrap().pool.clear();
+        room.songs.truncate(1);
+        room.over(1, 9e9);
+        assert!(!room.playing || room.current.is_some());
+    }
+
+    #[test]
+    fn listeners_ask_for_songs_and_only_its_maker_decides() {
+        let mut room = on_air();
+        let (now, next) = (room.current.unwrap(), room.songs[1].id);
+        // Luis leads while Ana is away: it is still her radio.
+        assert!(room.apply(add(&["una"]), "luis", true, 1010.0));
+        assert_eq!(room.songs[2].song.title, "una");
+        for ask in [Ask::Skip(now), Ask::Play(next), Ask::Remove(next), Ask::Pause(true), Ask::Seek(3.0), Ask::Move { id: next, after: None }] {
+            assert!(!room.apply(ask, "luis", true, 1010.0));
+        }
+        room.apply(add(&["dos", "tres"]), "eva", false, 1010.0);
+        assert!(room.apply(Ask::Vote { id: id(&room, "tres"), up: true }, "luis", true, 1010.0));
+        assert_eq!(titles(&room)[2..5], ["tres", "una", "dos"]);
+        assert!(!room.apply(Ask::Pause(true), "ana", false, 1010.0));
+        assert!(room.apply(Ask::Skip(now), "ana", false, 1010.0));
+        assert_eq!(room.current, Some(next));
+        // Half of those here can also be tired of a song.
+        assert!(room.apply(Ask::VoteSkip { id: next, up: true }, "luis", true, 1011.0));
+        assert!(room.settle(&["luis".into(), "eva".into()], 1011.0));
+        assert_eq!(room.songs[room.now().unwrap()].song.title, "tres");
+        room.rules.all_add = false;
+        assert!(!room.apply(add(&["no"]), "luis", true, 1012.0));
+    }
+
+    #[test]
+    fn a_maker_names_who_decides_too() {
+        let mut room = on_air();
+        let name = |who: &str, on| Ask::Moderate { who: who.into(), on };
+        let now = room.current.unwrap();
+        // Nobody names themselves, not even leading.
+        assert!(!room.apply(name("luis", true), "luis", true, 1001.0));
+        assert!(room.apply(name("luis", true), "ana", true, 1001.0));
+        assert!(!room.apply(name("luis", true), "ana", true, 1001.0), "already");
+        // He decides what sounds, not who decides, and a radio still waits for nobody.
+        assert!(!room.apply(name("eva", true), "luis", true, 1002.0));
+        assert!(!room.apply(name("ana", false), "luis", true, 1002.0));
+        assert!(!room.apply(Ask::Pause(true), "luis", true, 1002.0));
+        assert!(!room.apply(Ask::Skip(now), "eva", false, 1002.0));
+        assert!(room.apply(Ask::Skip(now), "luis", false, 1002.0));
+        // The maker is not one of them, and there is a limit.
+        assert!(!room.apply(name("ana", true), "ana", true, 1003.0));
+        (0..40).for_each(|i| drop(room.apply(name(&format!("m{i}"), true), "ana", true, 1003.0)));
+        assert_eq!(room.radio.as_ref().unwrap().mods.len(), MAX_MODS);
+        assert!(room.apply(name("luis", false), "ana", true, 1004.0));
+        let now = room.current.unwrap();
+        assert!(!room.apply(Ask::Skip(now), "luis", false, 1004.0));
+        // A common room has none.
+        assert!(!Room::default().apply(name("luis", true), "ana", true, 0.0));
+        room.radio.as_mut().unwrap().mods = vec!["x".repeat(90); 90];
+        let room = Room::received(&serde_json::to_vec(&room).unwrap()).unwrap();
+        let mods = &room.radio.as_ref().unwrap().mods;
+        assert!(mods.len() == MAX_MODS && mods[0].len() == 16);
+    }
+
+    #[test]
+    fn a_radio_from_outside_is_cleaned_and_its_maker_renews_it() {
+        let mut room = on_air();
+        room.rules.all_control = true;
+        let radio = room.radio.as_mut().unwrap();
+        radio.name = "x".repeat(500);
+        radio.pool = vec![radio.pool[0].clone(); 900];
+        radio.pool[0].thumbnail = Some("http://192.168.1.1/x".into());
+        let room = Room::received(&serde_json::to_vec(&room).unwrap()).unwrap();
+        let radio = room.radio.as_ref().unwrap();
+        assert!(radio.name.chars().count() <= 40 && radio.pool.len() == MAX_POOL && radio.pool[0].thumbnail.is_none() && !room.rules.all_control);
+        let mut room = on_air();
+        let (current, taken) = (room.current, room.radio.as_ref().unwrap().taken);
+        room.tune(Station { name: "Otra".into(), ..crate::station::tests::station(20, 7) }, 1010.0);
+        let radio = room.radio.as_ref().unwrap();
+        assert_eq!((room.current, radio.taken, radio.name.as_str()), (current, taken, "Otra"));
+        // A room that is not a radio says nothing of it.
+        assert!(!serde_json::to_string(&Room::default()).unwrap().contains("radio"));
     }
 
     #[test]

@@ -52,6 +52,10 @@ pub(crate) struct Jam {
     room: Room,
     /// What a new room begins with.
     first: Option<(Vec<connect::RemoteTrackSpec>, f64)>,
+    /// Entered as a radio: an empty room means it is off the air, not that a room begins.
+    radio: bool,
+    /// One's own, to be put on the air as soon as there is a clock.
+    station: Option<station::Station>,
     inside: bool,
     lost: bool,
     own: Own,
@@ -97,6 +101,25 @@ impl Jam {
         self.inside && self.me == self.leader
     }
 
+    /// May pause, skip and order. In a radio, only its maker.
+    fn decides(&self) -> bool {
+        self.inside && self.room.decides(&self.me, self.leads())
+    }
+
+    /// The one who can close it and say who decides.
+    fn owns(&self) -> bool {
+        self.inside && self.room.radio.as_ref().map_or(self.leads(), |r| r.owner == self.me)
+    }
+
+    fn is_radio(&self) -> bool {
+        self.radio || self.room.radio.is_some()
+    }
+
+    /// The room or the radio, in a sentence.
+    fn place(&self) -> &'static str {
+        if self.is_radio() { "la radio" } else { "la sala" }
+    }
+
     fn name(&self, who: &str) -> String {
         if who == self.me {
             return "Tú".into();
@@ -115,6 +138,12 @@ pub(crate) fn invitation(text: &str) -> Option<Invite> {
 /// Who invites, as the link says it: only a name to show, nothing proves it.
 fn inviter(text: &str) -> String {
     name_in(text, MARK)
+}
+
+/// The link says it opens a radio.
+pub(crate) fn is_radio(text: &str) -> bool {
+    let link = text.find(MARK).and_then(|at| text[at..].split_whitespace().next()).unwrap_or(text);
+    link.split('&').skip(1).any(|part| part == "r=1")
 }
 
 pub(crate) fn name_in(text: &str, mark: &str) -> String {
@@ -145,6 +174,11 @@ pub(crate) fn device() -> Option<[u8; 32]> {
     Some(key)
 }
 
+/// The same song for whoever looks for it.
+fn song_key(song: &connect::RemoteTrackSpec) -> String {
+    format!("{}\n{}", song.title.to_lowercase(), song.artist.to_lowercase())
+}
+
 /// One pixel per square, with the white margin readers need.
 pub(crate) fn qr(text: &str) -> Option<Image> {
     let code = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).ok()?;
@@ -168,7 +202,7 @@ mod tests {
         let code = format!("{LINK}{}", invite.code());
         assert!(invitation(&format!("koda-jam#{}", invite.code())).is_some());
         assert!(invitation(&format!("koda://jam#{}", invite.code())).is_some());
-        assert!(invitation(&code) == Some(invite));
+        assert!(invitation(&code) == Some(invite.clone()));
         assert!(invitation(&format!("Escucha conmigo:\n\n{code}\n¡Ven!")).is_some());
         assert!(invitation("koda-jam#").is_none());
         assert!(inviter(&code).is_empty());
@@ -177,6 +211,10 @@ mod tests {
         assert_eq!(inviter(&named), "Lucía");
         assert!(inviter(&format!("{code}&n=%%%")).is_empty());
         assert!(invitation("koda jam").is_none());
+        let radio = format!("Escucha mi radio «Noche»: {code}&r=1&n={}", B64_URL.encode("Lucía"));
+        assert!(is_radio(&radio) && is_radio(&format!("{}&r=1", invite.code())) && !is_radio(&named) && !is_radio(&code));
+        assert_eq!(inviter(&radio), "Lucía");
+        assert!(invitation(&radio).is_some());
     }
 }
 
@@ -193,10 +231,21 @@ impl App {
 
     pub(crate) fn jam_join(&mut self, text: &str) {
         match invitation(text) {
+            Some(invite) if is_radio(text) => self.jam_enter_radio(invite, None),
             Some(invite) => self.jam_enter(invite, None),
             None if self.pals_invited(text) || self.list_invited(text) => {}
             None => self.notify("Eso no es una invitación de Koda. Copia el enlace entero".into()),
         }
+    }
+
+    /// `mine`: what this person's own radio plays.
+    pub(crate) fn jam_enter_radio(&mut self, invite: Invite, mine: Option<station::Station>) {
+        self.jam_enter(invite.clone(), None);
+        if let Some(jam) = self.jam.as_mut().filter(|j| j.invite == invite && !j.inside) {
+            jam.radio = true;
+            jam.station = mine;
+        }
+        self.push_jam();
     }
 
     pub(crate) fn jam_enter(&mut self, invite: Invite, first: Option<(Vec<connect::RemoteTrackSpec>, f64)>) {
@@ -223,6 +272,8 @@ impl App {
             people: Vec::new(),
             room: Room::default(),
             first,
+            radio: false,
+            station: None,
             inside: false,
             lost: false,
             own,
@@ -273,14 +324,26 @@ impl App {
                 self.engine.send(Command::Load { id, source, autoplay, start_at });
                 self.set_current(row);
                 self.render_queue();
+            } else {
+                self.show_nothing();
+                #[cfg(any(feature = "desktop", target_os = "android"))]
+                self.update_system_media();
             }
         }
+        self.radio_sounds("");
         self.push_jam();
     }
 
     /// Whoever leads closes the room for everyone.
     pub(crate) fn jam_end(&mut self) {
-        if let Some(jam) = self.jam.as_ref().filter(|j| j.leads()) {
+        let radio = self.jam.as_ref().and_then(|j| j.room.radio.as_ref()).map(|r| r.name.clone());
+        if radio.is_none_or(|name| self.radio_sure(&name)) {
+            self.jam_close();
+        }
+    }
+
+    pub(crate) fn jam_close(&mut self) {
+        if let Some(jam) = self.jam.as_ref().filter(|j| j.owns()) {
             jam.relay.end();
         }
     }
@@ -297,6 +360,11 @@ impl App {
                 if let Some(room) = state.as_deref().and_then(Room::received) {
                     jam.room = room;
                 }
+                // Nobody has it on the air. Going in made it this person's: that is undone.
+                if jam.radio && jam.station.is_none() && jam.room.radio.is_none() && jam.leads() {
+                    jam.inside = !first_time;
+                    return jam.relay.end();
+                }
                 if first_time {
                     self.index = None;
                     self.engine.send(Command::Stop);
@@ -304,6 +372,7 @@ impl App {
                 self.jam_ask(Ask::Name(named));
                 self.jam_show_face(None);
                 self.jam_show();
+                self.jam_learn();
             }
             E::Came(who) => {
                 if !jam.people.contains(&who) {
@@ -317,7 +386,8 @@ impl App {
                 jam.faces.remove(&who);
                 jam.paces.remove(&who);
                 let name = jam.name(&who);
-                self.notify(format!("{name} salió de la sala"));
+                let place = jam.place();
+                self.notify(format!("{name} salió de {place}"));
                 self.jam_settle();
             }
             E::Leader(who) => {
@@ -326,7 +396,7 @@ impl App {
                     // The room goes on from what this device knew.
                     let took_over = !before.is_empty();
                     self.jam_keep();
-                    if took_over {
+                    if took_over && !self.jam.as_ref().is_some_and(Jam::is_radio) {
                         self.notify("Ahora diriges tú la sala".into());
                     }
                 }
@@ -349,23 +419,40 @@ impl App {
                     self.jam_keep();
                     self.jam_show();
                     if new_name {
-                        self.notify(format!("{name} entró en la sala"));
+                        let place = self.jam.as_ref().map_or("la sala", Jam::place);
+                        self.notify(format!("{name} entró en {place}"));
                     }
                 }
                 return;
             }
             E::State(text) => {
                 if let Some(room) = Room::received(&text).filter(|_| !jam.leads()) {
+                    let before = jam.room.radio.is_some().then(|| jam.decides());
                     jam.room = room;
+                    let now = jam.decides();
                     self.jam_show();
+                    self.jam_learn();
+                    match before {
+                        Some(false) if now => self.notify("Ahora moderas esta radio: puedes saltar, ordenar y quitar canciones".into()),
+                        Some(true) if !now => self.notify("Ya no moderas esta radio".into()),
+                        _ => {}
+                    }
                 }
                 return;
             }
             E::Lost => jam.lost = true,
             E::Out(why) => {
+                let radio = jam.is_radio().then(|| (jam.invite.code(), jam.room.radio.is_some()));
                 self.jam_leave();
+                if let (Some((code, on_air)), Why::Ended) = (&radio, &why) {
+                    if *on_air {
+                        self.radio_gone(code);
+                    }
+                    return self.notify(if *on_air { "La radio se cerró" } else { "Esta radio está apagada. Sonará cuando la encienda quien la creó" }.into());
+                }
                 return self.notify(
                     match why {
+                        Why::PutOut | Why::Full if radio.is_some() => if why == Why::Full { "La radio está llena" } else { "Te sacaron de la radio" },
                         Why::Ended => "La sala terminó",
                         Why::PutOut => "Quien dirige te sacó de la sala",
                         Why::Full => "La sala está llena",
@@ -461,7 +548,10 @@ impl App {
     /// The same, for what only some may do.
     fn jam_control(&mut self, ask: Ask) {
         let Some(jam) = &self.jam else { return };
-        if !jam.leads() && !jam.room.rules.all_control {
+        if jam.is_radio() && !jam.decides() {
+            return self.notify("Aquí deciden quien creó la radio y sus moderadores. Tú puedes pedir canciones".into());
+        }
+        if !jam.decides() {
             let name = jam.name(&jam.leader);
             let votes = jam.room.rules.by_votes && matches!(ask, Ask::Move { .. } | Ask::Play(_));
             return self.notify(if votes { "La cola va por votos: usa la flecha de la canción".into() } else { format!("La sala la dirige {name}") });
@@ -470,9 +560,48 @@ impl App {
     }
 
     /// Who decides what plays: 0 whoever leads, 1 the votes, 2 everyone.
+    /// Something about someone who is here: "mod", "unmod" or "out".
+    pub(crate) fn jam_person(&mut self, who: &str, action: &str) {
+        let Some(jam) = self.jam.as_ref() else { return };
+        if who == jam.me || !jam.people.iter().any(|p| p == who) {
+            return;
+        }
+        let name = jam.name(who);
+        let place = jam.place();
+        if action == "out" {
+            jam.relay.put_out(who);
+            if jam.room.radio.is_some() && jam.owns() {
+                self.jam_moderate(who, false);
+            }
+            return self.notify(format!("{name} ya no está en {place}"));
+        }
+        if !jam.owns() {
+            return;
+        }
+        let on = action == "mod";
+        self.jam_moderate(who, on);
+        let named = self.jam.as_ref().and_then(|j| j.room.radio.as_ref()).is_some_and(|r| r.mods.iter().any(|m| m == who));
+        self.notify(match (on, named) {
+            (true, true) => format!("{name} ahora modera la radio contigo"),
+            (true, false) => format!("Una radio puede tener hasta {} moderadores", station::MAX_MODS),
+            _ => format!("{name} ya no es moderador"),
+        });
+    }
+
+    fn jam_moderate(&mut self, who: &str, on: bool) {
+        self.jam_ask(Ask::Moderate { who: who.into(), on });
+        let Some(jam) = self.jam.as_ref() else { return };
+        let Some(mods) = jam.room.radio.as_ref().map(|r| r.mods.clone()) else { return };
+        jam.relay.mods(mods.clone());
+        let code = jam.invite.code();
+        self.radio_mods(&code, mods);
+        self.push_jam();
+    }
+
     pub(crate) fn jam_rules(&mut self, mode: i32) {
-        let Some(jam) = self.jam.as_mut().filter(|j| j.leads()) else { return };
-        jam.room.rules.all_control = mode == 2;
+        let Some(jam) = self.jam.as_mut().filter(|j| j.leads() && j.decides()) else { return };
+        let radio = jam.room.radio.is_some();
+        jam.room.rules.all_control = mode == 2 && !radio;
         jam.room.rules.by_votes = mode == 1;
         jam.room.skip_votes.clear();
         self.jam_keep();
@@ -481,6 +610,7 @@ impl App {
             match mode {
                 1 => "La cola va por votos",
                 2 => "Todos pueden ordenar, pausar y saltar",
+                _ if radio => "La cola ya no va por votos",
                 _ => "Solo tú ordenas, pausas y saltas",
             }
             .into(),
@@ -492,28 +622,32 @@ impl App {
     pub(crate) fn jam_adds(&mut self, tracks: &[Track], next: bool) -> bool {
         let Some(jam) = &self.jam else { return false };
         if !jam.inside {
-            self.notify("Entrando en la sala…".into());
+            let place = jam.place();
+            self.notify(format!("Entrando en {place}…"));
             return true;
         }
         let songs: Vec<_> = tracks.iter().take(25).map(|t| self.track_to_remote_spec(t)).collect();
-        let jumps = next && (jam.leads() || jam.room.rules.all_control);
+        let jumps = next && jam.decides();
+        let radio = jam.is_radio() && !jumps;
         let n = if jam.room.rules.by_votes && !jumps { songs.iter().filter(|s| jam.room.waiting_like(s).is_none()).count() } else { songs.len() };
         self.jam_ask(Ask::Add { songs, next });
-        self.notify(if n == 0 { "Ya estaba en la cola: tiene tu voto".into() } else { format!("{} en la sala", count(n, "canción añadida", "canciones añadidas")) });
+        self.notify(if n == 0 { "Ya estaba en la cola: tiene tu voto".into() } else if radio { format!("{} a la radio", count(n, "canción pedida", "canciones pedidas")) } else { format!("{} en la sala", count(n, "canción añadida", "canciones añadidas")) });
         true
     }
 
     pub(crate) fn jam_toggles(&mut self) -> bool {
         let Some(jam) = self.jam.as_mut() else { return false };
         let playing = jam.room.playing;
-        let may = jam.leads() || jam.room.rules.all_control;
+        // A radio waits for nobody: a pause is only one's own.
+        let radio = jam.is_radio();
+        let may = !radio && jam.decides();
         if std::mem::take(&mut jam.held) && (playing || !may) {
             self.push_jam();
         } else if may {
             self.jam_ask(Ask::Pause(playing));
         } else if playing {
             self.jam_hold();
-            self.notify("En pausa solo para ti. La sala sigue".into());
+            self.notify(if radio { "En pausa solo para ti. La radio sigue" } else { "En pausa solo para ti. La sala sigue" }.into());
         } else {
             self.notify("Quien dirige la sala la tiene en pausa".into());
         }
@@ -532,7 +666,7 @@ impl App {
     pub(crate) fn jam_skips(&mut self) -> bool {
         let Some(jam) = &self.jam else { return false };
         if let Some(id) = jam.room.current {
-            if jam.room.rules.by_votes && !jam.leads() {
+            if jam.room.rules.by_votes && !jam.decides() {
                 let up = !jam.room.skip_votes.contains(&jam.me);
                 self.jam_ask(Ask::VoteSkip { id, up });
                 self.notify(if up { "Votaste por saltar esta canción" } else { "Quitaste tu voto para saltar" }.into());
@@ -544,8 +678,10 @@ impl App {
     }
 
     pub(crate) fn jam_seeks(&mut self, to: f64) -> bool {
-        if self.jam.is_none() {
-            return false;
+        let Some(jam) = &self.jam else { return false };
+        if jam.is_radio() {
+            self.notify("La radio suena en directo: no se puede adelantar ni atrasar".into());
+            return true;
         }
         self.jam_control(Ask::Seek(to));
         true
@@ -607,7 +743,8 @@ impl App {
             .into_iter()
             .map(|s| {
                 let spec = s.song;
-                self.resolve_remote_spec(spec.clone()).unwrap_or_else(|| {
+                let found = self.jam_found.get(&song_key(&spec)).cloned().flatten();
+                self.resolve_remote_spec(spec.clone()).or_else(|| found.map(|t| self.yt_track(&t))).unwrap_or_else(|| {
                     // Only on the disk of whoever added it.
                     let item = Item::Local { path: PathBuf::new(), title: spec.title, artist: spec.artist, album: spec.album, duration: spec.duration, art_key: String::new() };
                     Track::from_item(&item, self.settings.prefer_opus, &HashMap::new())
@@ -626,11 +763,71 @@ impl App {
         }
         self.render_queue();
         self.push_jam();
+        self.jam_seek();
+    }
+
+    /// A song that is only a file of someone else's may be on YouTube Music: it is looked for a
+    /// little before its turn.
+    fn jam_seek(&mut self) {
+        let Some(jam) = self.jam.as_ref().filter(|_| !self.jam_seeking) else { return };
+        let songs: Vec<connect::RemoteTrackSpec> = jam.room.now().map_or(&[][..], |now| &jam.room.songs[now..]).iter().take(4).map(|s| s.song.clone()).filter(|s| s.yt_id.is_none()).collect();
+        let missing: Vec<_> = songs.into_iter().filter(|s| !self.jam_found.contains_key(&song_key(s)) && self.resolve_remote_spec(s.clone()).is_none()).collect();
+        if missing.is_empty() {
+            return;
+        }
+        self.jam_seeking = true;
+        let asked = missing.iter().map(|s| spotify::Song { title: s.title.clone(), artists: s.artist.split(", ").map(str::to_string).collect(), duration: s.duration }).collect();
+        online::match_songs(asked, move |result| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.jam_seeking = false;
+                    let Ok(found) = result else { return };
+                    let keys: Vec<String> = missing.iter().map(song_key).collect();
+                    for (song, track) in missing.into_iter().zip(found) {
+                        let track = track.map(|t| YtTrack { title: song.title.clone(), artist: song.artist.clone(), ..t });
+                        app.jam_found.insert(song_key(&song), track);
+                    }
+                    // The one that should be sounding was among them.
+                    if let Some(jam) = app.jam.as_mut() {
+                        let now = jam.room.now().map(|n| song_key(&jam.room.songs[n].song));
+                        if jam.failed && !jam.ready && now.is_some_and(|n| keys.contains(&n) && app.jam_found.get(&n).is_some_and(Option::is_some)) {
+                            jam.loaded = None;
+                        }
+                        app.jam_show();
+                    }
+                })
+            });
+        });
+    }
+
+    /// What a radio says of itself is remembered, to come back to it.
+    fn jam_learn(&mut self) {
+        let Some(jam) = self.jam.as_ref() else { return };
+        let Some(radio) = &jam.room.radio else { return };
+        let (code, name) = (jam.invite.code(), radio.name.clone());
+        let cover = jam.room.songs.iter().find_map(|s| s.song.thumbnail.clone());
+        self.radio_heard(&code, &name, cover);
+        self.radio_sounds(&code);
+    }
+
+    /// The song is over for everyone.
+    fn jam_over(&mut self, id: u64) {
+        let Some(jam) = self.jam.as_mut().filter(|j| j.leads()) else { return };
+        let Some(time) = jam.relay.time() else { return };
+        if jam.room.over(id, time) {
+            self.jam_keep();
+            self.jam_show();
+        }
     }
 
     fn jam_load(&mut self, current: Option<u64>, now: Option<usize>) {
         let time = self.jam.as_ref().and_then(|j| j.relay.time());
         let Some(jam) = self.jam.as_mut() else { return };
+        // What a radio left written may have ended hours ago: with the clock it is known.
+        if jam.room.radio.is_some() && time.is_none() {
+            jam.loaded = None;
+            return;
+        }
         jam.loaded = current;
         (jam.ready, jam.failed) = (false, false);
         jam.ahead.clear();
@@ -649,7 +846,8 @@ impl App {
                 jam.failed = true;
             }
             self.engine.send(Command::Stop);
-            return self.notify(format!("«{}» no está en este equipo. Vuelves a oír la sala en la siguiente", track.title));
+            let sought = self.jam.as_ref().and_then(|j| j.room.now().map(|n| song_key(&j.room.songs[n].song))).is_some_and(|k| self.jam_found.contains_key(&k));
+            return self.notify(if sought { format!("«{}» no está disponible aquí. Vuelves a oír en la siguiente", track.title) } else { format!("Buscando «{}»…", track.title) });
         }
         let id = self.new_id(index);
         self.engine.send(Command::Load { id, source: track.source, autoplay: false, start_at });
@@ -692,14 +890,29 @@ impl App {
             }
             return;
         }
+        if jam.leads() {
+            if let Some(mut station) = jam.station.take() {
+                station.owner = jam.me.clone();
+                jam.room.tune(station, time);
+                jam.relay.stay();
+                jam.relay.mods(jam.room.radio.as_ref().map(|r| r.mods.clone()).unwrap_or_default());
+                self.jam_keep();
+                self.jam_show();
+                return;
+            }
+        }
         let anchor = jam.room.anchor();
         let target = anchor.position_at(time);
-        let length = jam.room.now().map_or(0.0, |n| jam.room.songs[n].song.duration);
+        let radio = jam.room.radio.is_some();
+        let length = jam.room.now().map(|n| &jam.room.songs[n].song).map_or(0.0, |s| if radio { station::length(s) } else { s.duration });
         // Whoever leads moves on even if the song did not sound here.
         if jam.leads() && anchor.playing && (jam.failed && length <= 0.0 || length > 0.0 && target > length + 1.0) {
             if let Some(id) = jam.room.current {
-                return self.jam_ask(Ask::Skip(id));
+                return self.jam_over(id);
             }
+        }
+        if radio && jam.loaded.is_none() && jam.room.current.is_some() {
+            return self.jam_show();
         }
         if !jam.ready || jam.failed || jam.loaded.is_none() {
             return;
@@ -771,7 +984,7 @@ impl App {
         jam.failed = true;
         if jam.leads() {
             if let Some(id) = jam.loaded.filter(|id| jam.room.current == Some(*id)) {
-                self.jam_ask(Ask::Skip(id));
+                self.jam_over(id);
             }
         }
         true
@@ -782,13 +995,20 @@ impl App {
     /// The invitation, with the name this person chose, if any, so that the page can say who invites.
     /// The name goes after the `#` too: no server sees it.
     fn jam_link(&self) -> Option<String> {
-        let code = self.jam.as_ref()?.invite.code();
+        Some(self.link_of(&self.jam_code()?))
+    }
+
+    fn link_of(&self, code: &str) -> String {
         let name = self.settings.jam_name.trim();
-        Some(if name.is_empty() { format!("{LINK}{code}") } else { format!("{LINK}{code}&n={}", B64_URL.encode(name)) })
+        if name.is_empty() { format!("{LINK}{code}") } else { format!("{LINK}{code}&n={}", B64_URL.encode(name)) }
+    }
+
+    pub(crate) fn radio_link(&self, code: &str) -> String {
+        self.link_of(&format!("{code}&r=1"))
     }
 
     pub(crate) fn jam_code(&self) -> Option<String> {
-        self.jam.as_ref().map(|j| j.invite.code())
+        self.jam.as_ref().map(|j| if j.is_radio() { format!("{}&r=1", j.invite.code()) } else { j.invite.code() })
     }
 
     pub(crate) fn jam_invite(&mut self) {
@@ -800,8 +1020,9 @@ impl App {
     pub(crate) fn copy_link(&mut self, text: &str) {
         #[cfg(target_os = "android")]
         let copied = android::copy_to_clipboard(text).is_ok();
+        // A test profile leaves the clipboard alone.
         #[cfg(feature = "desktop")]
-        let copied = arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok();
+        let copied = if paths::instance().is_empty() { arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok() } else { std::fs::write(paths::config().join("link.txt"), text).is_ok() };
         #[cfg(all(not(feature = "desktop"), not(target_os = "android")))]
         let copied = { let _ = text; false };
         self.notify(if copied { "Invitación copiada. Mándala a quien quieras" } else { "No se pudo copiar la invitación" }.into());
@@ -814,12 +1035,13 @@ impl App {
         }
         let Some(invite) = invitation(text) else { return false };
         if self.jam.as_ref().is_some_and(|j| j.invite == invite) {
-            self.notify("Ya estás en esta sala".into());
+            self.notify("Ya estás dentro".into());
             return true;
         }
-        self.jam_pending = Some(invite);
+        self.jam_pending = Some((invite, is_radio(text)));
         if let Some(ui) = self.ui() {
             ui.set_jam_from(inviter(text).into());
+            ui.set_jam_from_radio(is_radio(text));
             ui.set_jam_pending(true);
             ui.set_effects_open(false);
             ui.set_queue_compact(false);
@@ -840,8 +1062,10 @@ impl App {
         if let Some(ui) = self.ui() {
             ui.set_jam_pending(false);
         }
-        if let Some(invite) = self.jam_pending.take().filter(|_| yes) {
-            self.jam_enter(invite, None);
+        match self.jam_pending.take().filter(|_| yes) {
+            Some((invite, true)) => self.jam_enter_radio(invite, None),
+            Some((invite, false)) => self.jam_enter(invite, None),
+            None => {}
         }
     }
 
@@ -856,7 +1080,9 @@ impl App {
     /// The system's share menu, on the phone and on the computer; the clipboard if there is none.
     pub(crate) fn jam_share(&mut self) {
         let Some(link) = self.jam_link() else { return };
-        self.share_link("Escuchar juntos en Koda", &format!("Escucha música conmigo en Koda: {link}"), &link);
+        let radio = self.jam.as_ref().and_then(|j| j.room.radio.as_ref()).map(|r| r.name.clone());
+        let text = radio.map_or_else(|| format!("Escucha música conmigo en Koda: {link}"), |name| format!("Escucha la radio «{name}» en Koda: {link}"));
+        self.share_link("Escuchar juntos en Koda", &text, &link);
     }
 
     pub(crate) fn share_link(&mut self, title: &str, text: &str, link: &str) {
@@ -881,18 +1107,24 @@ impl App {
         };
         ui.set_jam_on(true);
         ui.global::<Live>().set_on(jam.inside);
-        ui.set_jam_leads(jam.leads());
+        ui.set_jam_leads(jam.decides());
+        ui.set_jam_owns(jam.owns());
+        ui.set_jam_radio(jam.room.radio.as_ref().map(|r| r.name.as_str()).unwrap_or_default().into());
         ui.set_jam_mode(if jam.room.rules.all_control { 2 } else { jam.room.rules.by_votes as i32 });
         let status = match (jam.inside, jam.lost) {
-            (false, _) => "Entrando…".to_string(),
+            (false, _) if jam.radio => "Sintonizando…".to_string(),
+            (false, _) => "Entrando…".into(),
             (true, true) => "Sin conexión. Reintentando…".into(),
             (true, false) if !jam.room.skip_votes.is_empty() => {
                 format!("Saltar: {} de {} votos", jam.room.skip_votes.len(), Room::enough(jam.people.len()))
             }
             (true, false) if jam.held => "En pausa solo para ti".into(),
+            (true, false) if jam.failed && !jam.ready && self.jam_seeking => "Buscando esta canción…".into(),
+            (true, false) if jam.failed && !jam.ready => "No tienes esta canción".into(),
             (true, false) => {
                 let others: Vec<String> = jam.people.iter().filter(|p| **p != jam.me).map(|p| jam.name(p)).collect();
                 match others.as_slice() {
+                    [] if jam.is_radio() => "Suena aunque no haya nadie".into(),
                     [] => "Invita a alguien".into(),
                     [one] => format!("Con {one}"),
                     [one, two] => format!("Con {one} y {two}"),
@@ -901,18 +1133,33 @@ impl App {
             }
         };
         ui.set_jam_status(status.into());
-        let people: Vec<Person> = jam
+        let mut people: Vec<Person> = jam
             .people
             .iter()
             .map(|p| {
                 let photo = if *p == jam.me { self.photo.clone() } else { jam.faces.get(p).cloned() };
                 let name = if *p == jam.me { self.jam_name() } else { jam.name(p) };
-                Person { name: name.into(), has_photo: photo.is_some(), photo: photo.unwrap_or_default() }
+                let maker = jam.room.radio.as_ref().map_or(*p == jam.leader, |r| r.owner == *p);
+                let helps = jam.room.radio.as_ref().is_some_and(|r| r.mods.contains(p));
+                Person {
+                    id: p.as_str().into(),
+                    me: *p == jam.me,
+                    role: if maker { 2 } else { helps as i32 },
+                    can_name: jam.owns() && jam.room.radio.is_some() && !maker,
+                    can_out: *p != jam.me && !maker && (jam.owns() || jam.decides() && jam.room.radio.is_some() && !helps),
+                    name: name.into(),
+                    has_photo: photo.is_some(),
+                    photo: photo.unwrap_or_default(),
+                }
             })
             .collect();
+        // Who decides, first.
+        people.sort_by_key(|p| -p.role);
         ui.global::<Live>().set_people(ModelRc::new(VecModel::from(people)));
         let names: Vec<String> = jam.people.iter().map(|p| jam.name(p)).collect();
-        let led = if jam.leads() { "Diriges tú".to_string() } else { format!("Dirige {}", jam.name(&jam.leader)) };
+        let led = if let Some(radio) = &jam.room.radio {
+            if jam.owns() { "Tu radio".to_string() } else { jam.room.name(&radio.owner).map_or("Radio".into(), |n| format!("La radio de {n}")) }
+        } else if jam.leads() { "Diriges tú".to_string() } else { format!("Dirige {}", jam.name(&jam.leader)) };
         ui.set_jam_people(if names.len() > 1 { format!("{led} · {}", names.join(", ")) } else { String::new() }.into());
     }
 

@@ -145,6 +145,8 @@ enum Order {
     To(String, Vec<u8>),
     Keep(Vec<u8>),
     Kick(String),
+    Stay,
+    Mods(Vec<String>),
     End,
 }
 
@@ -194,6 +196,16 @@ impl Relay {
 
     pub fn put_out(&self, who: &str) {
         let _ = self.orders.send(Order::Kick(who.into()));
+    }
+
+    /// The room is a radio: it is not forgotten when it is left empty. Only counts from its maker.
+    pub fn stay(&self) {
+        let _ = self.orders.send(Order::Stay);
+    }
+
+    /// Who else may put someone out of this radio. Only counts from its maker.
+    pub fn mods(&self, who: Vec<String>) {
+        let _ = self.orders.send(Order::Mods(who));
     }
 
     /// Closes the room for everyone.
@@ -354,6 +366,8 @@ impl Line {
             Order::To(who, text) => serde_json::json!({ "t": "to", "p": who, "d": mine(&text)? }),
             Order::Keep(text) => serde_json::json!({ "t": "keep", "d": seal(&self.cipher, &self.about("state"), &text).ok()? }),
             Order::Kick(who) => serde_json::json!({ "t": "kick", "p": who }),
+            Order::Mods(who) => serde_json::json!({ "t": "mods", "p": who }),
+            Order::Stay => serde_json::json!({ "t": "stay" }),
             Order::End => serde_json::json!({ "t": "end" }),
         };
         Some(json.to_string())

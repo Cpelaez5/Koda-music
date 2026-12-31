@@ -26,6 +26,8 @@ is always encrypted.
 |---|---|
 | `{t:"all", d}` | To everyone else (64 KB at most) |
 | `{t:"to", p, d}` | To one person |
+| `{t:"mods", p:[…]}` | Who opened the room only: up to 16 people who may also put someone out of a radio, but not each other nor its maker |
+| `{t:"stay"}` | Who opened the room only: it is a radio. It waits 60 days empty instead of six hours, and nobody else can end it or put people out |
 | `{t:"keep", d}` | Leader only: the state of the room, kept and sent to all (512 KB) |
 | `{t:"time", c}` | What time is it? |
 | `{t:"kick", p}`, `{t:"end"}` | Leader only |

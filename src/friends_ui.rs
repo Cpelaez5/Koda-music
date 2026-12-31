@@ -85,7 +85,7 @@ fn notice_of(book: &Book, news: News, now: u64) -> Option<Notice> {
         }
         News::Friends(id) => {
             let name = name_of(book, &id);
-            notice(format!("friends:{id}:{now}"), Kind::Friend, id, format!("{name} y tú ya son amigos"), "Recomiéndale una canción desde su menú.".into(), None)
+            notice(format!("friends:{id}:{now}"), Kind::Friend, id, format!("{name} y tú ya son amigos"), "Escríbele algo o recomiéndale una canción.".into(), None)
         }
         News::Word { from, id, at, word } => {
             let name = name_of(book, &from);
@@ -103,7 +103,7 @@ fn notice_of(book: &Book, news: News, now: u64) -> Option<Notice> {
                     (Kind::Gift, format!("{name} te manda la lista «{list}»"), says(&count, note), songs.iter().find_map(|s| s.thumbnail.clone()))
                 }
                 Word::Reply { about, kind: Some(kind), .. } => (Kind::Friend, felt(&name, *kind, about), String::new(), None),
-                Word::Reply { about, text, .. } => (Kind::Friend, if about.is_empty() { format!("{name} te respondió") } else { format!("{name} responde a «{about}»") }, text.clone(), None),
+                Word::Reply { about, text, .. } => (Kind::Friend, if about.is_empty() { format!("{name} te escribió") } else { format!("{name} responde a «{about}»") }, text.clone(), None),
                 Word::Room { .. } if at + ROOM_FOR < now => return None,
                 Word::Room { .. } => (Kind::Room, format!("{name} te invita a escuchar juntos"), "Oirán lo mismo a la vez.".into(), None),
                 Word::Shared { was: Some(_), .. } => return None,
@@ -445,6 +445,7 @@ impl App {
     pub(crate) fn pals_action(&mut self, id: &str, action: &str) {
         let now = stats::now();
         match action {
+            "write" => self.write_open(id),
             "link" => {
                 if self.pals_link().is_none() {
                     self.notify("No se pudo crear la invitación".into());
@@ -665,6 +666,18 @@ impl App {
         self.pals_do(Errands { post, ..Default::default() });
     }
 
+    /// To write to a friend out of the blue: an answer to nothing, which every Koda understands.
+    fn write_open(&mut self, id: &str) {
+        let Some(name) = self.pals.book.friend(id).map(|f| f.name.clone()) else { return };
+        self.pals.reply = Some((id.into(), String::new()));
+        if let Some(ui) = self.ui() {
+            let pals = ui.global::<crate::Pals>();
+            pals.set_reply_title(format!("Escribir a {name}").into());
+            pals.set_reply_text("Un saludo, una reacción o unas palabras.".into());
+            pals.set_replying(true);
+        }
+    }
+
     /// To answer what a friend sent.
     pub(crate) fn reply_open(&mut self, notice: &str) {
         let Some(notice) = self.mail.notices.iter_mut().find(|n| n.id == notice) else { return };
@@ -685,7 +698,7 @@ impl App {
         if let Some(ui) = self.ui() {
             let pals = ui.global::<crate::Pals>();
             pals.set_reply_title(format!("Responder a {}", self.pals_name(&from)).into());
-            pals.set_reply_text(format!("«{about}»").into());
+            pals.set_reply_text(if about.is_empty() { String::new() } else { format!("«{about}»") }.into());
             pals.set_replying(true);
         }
         self.pals.reply = Some((from, about));
@@ -751,7 +764,7 @@ impl App {
             }
             Word::Room { code } => {
                 if let Some(invite) = relay::Invite::parse(&code) {
-                    self.jam_enter(invite, None);
+                    if jam_ui::is_radio(&code) { self.jam_enter_radio(invite, None) } else { self.jam_enter(invite, None) }
                     if let Some(ui) = self.ui() {
                         ui.set_queue_compact(false);
                         ui.set_queue_open(true);
@@ -996,6 +1009,9 @@ impl App {
 
 /// What each reaction says, for a system notice and for whoever cannot see the drawing.
 fn felt(name: &str, kind: u8, about: &str) -> String {
+    if about.is_empty() {
+        return format!("{name} te manda una reacción");
+    }
     match kind {
         0 => format!("A {name} le encanta «{about}»"),
         1 => format!("Para {name}, «{about}» es puro fuego"),
@@ -1012,5 +1028,23 @@ fn says(what: &str, note: &str) -> String {
         (_, true) => what.into(),
         (true, false) => format!("«{note}»"),
         _ => format!("{what} · «{note}»"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_answers_nothing_is_told_as_a_message() {
+        let told = |about: &str, kind, text: &str| {
+            let word = Word::Reply { about: about.into(), kind, text: text.into() };
+            let notice = notice_of(&Book::default(), News::Word { from: "x".into(), id: "1".into(), at: 5, word }, 5).unwrap();
+            (notice.title, notice.text)
+        };
+        assert_eq!(told("", None, "Hola"), ("Alguien te escribió".into(), "Hola".into()));
+        assert_eq!(told("Peaje", None, "Hola"), ("Alguien responde a «Peaje»".into(), "Hola".into()));
+        assert_eq!(told("", Some(1), "").0, "Alguien te manda una reacción");
+        assert_eq!(told("Peaje", Some(1), "").0, "Para Alguien, «Peaje» es puro fuego");
     }
 }

@@ -59,6 +59,24 @@ calcula qué toca en este momento y en qué segundo va. Consecuencias:
 - Quien llega tarde entra por la mitad de la canción.
 - El servidor no trabaja mientras suena; solo entrega el horario y avisa de los cambios.
 
+### 4.1 bis Cómo quedó hecha (0.4.9)
+
+- Una radio es **una sala** (`room.rs`) con una emisora dentro (`station.rs`): nombre, quién la creó y
+  hasta 300 canciones de una de sus listas. Votos, peticiones, reacciones y mensajes son los de la sala.
+- Se rellena sola: siempre hay cuatro canciones por delante, mezcladas por vueltas, separando artistas.
+- **Nadie dentro:** el servidor guarda el estado cifrado 60 días. Quien llega adelanta el reloj con la
+  duración de cada canción y entra donde iría. El servidor no sabe qué suena.
+- **Moderadores** (pedido el 31/12/2026): quien la creó nombra hasta 16 desde «Ver quién está». Saltan,
+  ordenan, quitan canciones y sacan gente, pero no entre ellos, ni nombran a otros, ni cierran la radio.
+- **Manda quien la creó**, aunque otra persona lleve el reloj mientras no está. Nadie puede pausarla ni
+  moverla para los demás: la pausa es de cada uno.
+- Las canciones que son archivos de quien la creó se buscan en YouTube Music en los demás equipos.
+- Si su lista cambia, la radio la toma al volver a encenderla.
+- Límite: la radio es del **equipo** donde se creó (su clave no va en la copia de «Tu Koda»).
+- Cerrarla es para todos y para siempre: se pide dos veces.
+- El enlace lleva `&r=1`. Un Koda anterior a la 0.4.9 la oye como una sala, pero no sabe rellenarla.
+- Falta: cuñas, franjas horarias y directorio público.
+
 ### 4.2 Programar sin complicarse
 
 - **Automática (de serie).** Eliges una o varias listas y Koda hace el resto: mezcla, no repite
