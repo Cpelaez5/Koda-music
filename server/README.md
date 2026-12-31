@@ -128,3 +128,20 @@ A list that several friends edit (`src/list.js`, and `src/shared.rs` in the app)
   after it stay until the next one.
 - Taking someone out means a new key and a new address for the rest: the old key stops being used.
 - It is erased after 400 days without anyone reading it.
+
+## Lists of the community
+
+`src/open.js`. A public list that anyone with its link opens, follows and feeds. It is **not** sealed,
+so it keeps little: YouTube's ids, who added each one, votes, names, and the name, description and
+image (a small JPEG) that its owner gives it. The address is the first half of the SHA-256 of the
+owner's secret, so nobody can take it. Every request says who asks with `X-Koda-Me`, a secret made
+for that list alone; the others only see a mark derived from it. The owner adds `X-Koda-Owner`.
+
+- `PUT /open/<address>` `{name, about, image, asks}`: makes it or changes it. Only its owner.
+- `GET /open/<address>?after=<v>`: what is new since `v`. `more`: ask again from the last one.
+- `POST /open/<address>` `{do, …}`: `add` (up to 50 `ids`), `vote` (`n`, 1, 0 or -1), `remove`, `allow`,
+  `bar` and `unbar` (someone, with all they added), `mod` (only the owner), `name`.
+- `DELETE /open/<address>`: for everyone. Only its owner.
+
+One person adds up to 100 songs and votes 500 times a day, and one connection twice that; the address
+of the connection is only counted in memory, hashed. A list nobody opens is erased after 400 days.
