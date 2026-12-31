@@ -22,7 +22,7 @@ pub(crate) enum Do {
 }
 
 /// How well `text` answers `needle` (both already plain): 0 is not at all.
-fn score(text: &str, needle: &str) -> u32 {
+pub(crate) fn score(text: &str, needle: &str) -> u32 {
     if needle.is_empty() {
         return 0;
     }
@@ -44,7 +44,7 @@ fn score(text: &str, needle: &str) -> u32 {
 }
 
 /// Without accents or capitals: people type quickly here.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     text.to_lowercase()
         .chars()
         .map(|c| match c {
@@ -84,14 +84,15 @@ fn commands() -> Vec<(&'static str, &'static str, Do)> {
     ];
     for (name, words, tab) in [
         ("Ajustes", "configuracion opciones copia de seguridad", 0),
-        ("Ajustes: Cuentas", "google youtube sesion", 10),
-        ("Ajustes: Audio", "salida dispositivo dac bit-perfect opus", 9),
+        ("Ajustes: Perfil y cuentas", "google youtube sesion", 10),
+        ("Ajustes: Sonido", "audio salida dispositivo dac bit-perfect opus", 9),
         ("Ajustes: Apariencia", "color tema", 1),
         ("Ajustes: Pantalla completa", "visualizador espectro", 5),
-        ("Ajustes: Biblioteca", "carpetas", 4),
-        ("Ajustes: Almacenamiento", "cache descargas espacio", 3),
+        ("Ajustes: Tu música", "biblioteca carpetas", 4),
+        ("Ajustes: Descargas y espacio", "almacenamiento cache descargas espacio", 3),
         ("Ajustes: Control remoto", "telefono conectar", 8),
         ("Ajustes: Isla dinámica", "", 2),
+        ("Ajustes: Avisos", "notificaciones silencio", 11),
         ("Ajustes: Asistente", "voz microfono", 6),
         ("Ajustes: Actualizaciones", "version", 7),
     ] {

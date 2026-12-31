@@ -408,6 +408,16 @@ pub fn request_storage_permission() {
     });
 }
 
+/// Asks only for what is about to be used: to read the music, to show notices, or both.
+pub fn request_permissions(music: bool, notices: bool) {
+    let flag = |on: bool| JValue::Bool(if on { JNI_TRUE } else { JNI_FALSE });
+    let _ = with_bridge(|env, bridge, _| {
+        env.call_static_method(bridge, jni_str!("requestPermissions"), jni_sig!("(ZZ)V"), &[flag(music), flag(notices)])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
 pub fn request_insets_refresh() {
     let _ = with_bridge(|env, bridge, _| {
         env.call_static_method(bridge, jni_str!("requestInsetsRefresh"), jni_sig!("()V"), &[])

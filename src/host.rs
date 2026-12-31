@@ -54,7 +54,7 @@ impl App {
         }
         self.in_front
             && self.ui().is_some_and(|ui| {
-                self.view == View::Settings && ui.get_settings_tab() == 8 || ui.get_link_open() && ui.get_link_step() == 5
+                self.view == View::Settings && matches!(ui.get_settings_tab(), 8 | 6) || ui.get_link_open() && ui.get_link_step() == 5
             })
     }
 

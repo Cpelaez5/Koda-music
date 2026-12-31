@@ -356,7 +356,7 @@ impl App {
         if ours && self.view == View::Settings && self.ui().is_some_and(|ui| ui.get_settings_tab() == 10 && ui.global::<Safe>().get_bringing()) {
             self.copy_find(text);
         } else if ours {
-            self.notify("Eso es la clave de una copia. Para usarla: Ajustes › Cuentas › Recuperar mi Koda".into());
+            self.notify("Eso es la clave de una copia. Para usarla: Ajustes › Perfil y cuentas › Recuperar mi Koda".into());
         }
         ours
     }

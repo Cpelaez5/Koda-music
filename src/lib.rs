@@ -192,6 +192,8 @@ struct Settings {
     performance_mode: bool,
     /// Follow the Windows accent colour instead of `accent_color`.
     windows_accent: bool,
+    /// The step of the guided start, or `start_ui::DONE`.
+    guide: i32,
     /// The app's accent as "#rrggbb".
     accent_color: String,
     auto_save_youtube: bool,
@@ -319,6 +321,7 @@ impl Default for Settings {
             // A modest PC or phone starts light; Ajustes can change it.
             performance_mode: platform::modest_device(),
             windows_accent: false,
+            guide: start_ui::DONE,
             accent_color: "#2dd4bf".into(),
             auto_save_youtube: false,
             save_format: if cfg!(target_os = "android") { 1 } else { 0 },
@@ -367,7 +370,10 @@ fn settings_path() -> PathBuf {
 
 impl Settings {
     fn load() -> Self {
-        let mut settings: Self = std::fs::read(settings_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let kept = std::fs::read(settings_path());
+        let had_settings = kept.is_ok();
+        let mut settings: Self = kept.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        settings.guide = start_ui::first_step(had_settings, settings.guide);
         // "Fondo animado Órbita" is now the Órbita scene of the visualizer setting.
         if settings.orbit {
             if settings.visualizer == visual::NONE as i32 {
@@ -1392,6 +1398,8 @@ mod copy_ui;
 mod community_ui;
 mod share_ui;
 mod shared_ui;
+mod settings_find;
+mod start_ui;
 
 /// The id the remote control uses for a PC-local cover: a hash of its art key, so the song's path
 /// never leaves the PC.
@@ -3329,6 +3337,9 @@ impl App {
     /// Android's Back button. Whatever covers the page closes first: a new screen of that kind has
     /// to be here too, or Back leaves Koda with it open.
     fn system_back(&mut self) -> bool {
+        if self.start_on() {
+            return self.start_back();
+        }
         if self.recap.is_some() {
             self.close_recap();
             return true;
@@ -3413,6 +3424,11 @@ impl App {
                 self.lyrics_toggled(false);
                 return true;
             }
+        }
+        // Out of a section of «Ajustes», to the list of them.
+        if let Some(ui) = self.ui().filter(|ui| ui.get_settings_inside()) {
+            ui.set_settings_tab(-1);
+            return true;
         }
         if !self.history.is_empty() {
             self.back();
@@ -4621,6 +4637,7 @@ impl App {
             return;
         }
         self.scanning = true;
+        self.start_push();
         self.render();
         let roots = self.settings.library_roots.clone();
         let known = self.songs.clone();
@@ -4647,6 +4664,7 @@ impl App {
         self.songs = songs;
         self.smart_stale = true;
         self.scanning = false;
+        self.start_push();
         self.rebuild_fingerprints();
         if !matches!(self.view, View::Folders | View::YouTube | View::Settings | View::Stats) {
             self.render();
@@ -11065,6 +11083,8 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     safe.on_restore(|i| with_app(|app| app.copy_restore(i as usize)));
     Timer::single_shot(Duration::from_millis(1800), || with_app(App::copy_load));
     with_app(App::radios_load);
+    with_app(App::start_load);
+    ui.global::<SettingsFind>().on_search(|text| with_app(|app| app.settings_search(&text)));
     Timer::single_shot(Duration::from_millis(1600), || with_app(App::lists_load));
     Timer::single_shot(Duration::from_millis(1900), || with_app(App::commons_load));
     ui.global::<Commons>().on_act(|id, action| with_app(|app| app.commons_action(&id, &action)));
@@ -11456,7 +11476,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
         // «Tu 2026» on Inicio, in December and January.
         app.refresh_recap_periods();
         // Ajustes > Al abrir Koda > Poner música (once the library is in; a file opened wins).
-        if app.settings.start_music == 1 && launch_files.is_empty() {
+        if app.settings.start_music == 1 && !app.start_on() && launch_files.is_empty() {
             Timer::single_shot(Duration::from_millis(2500), || {
                 with_app(|app| {
                     if !app.playing && !app.connect_remote_active {
@@ -11573,7 +11593,10 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             Timer::single_shot(Duration::from_millis(350), || android::request_insets_refresh());
             Timer::single_shot(Duration::from_millis(1000), || android::request_insets_refresh());
             if !android::has_audio_permission() {
-                Timer::single_shot(Duration::from_millis(450), || android::request_storage_permission());
+                // The guided start asks when it has said what for.
+                if !app.start_on() {
+                    Timer::single_shot(Duration::from_millis(450), || android::request_storage_permission());
+                }
             } else {
                 let dirs = android::music_dirs();
                 let mut added = false;

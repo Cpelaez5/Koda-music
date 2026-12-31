@@ -147,6 +147,8 @@ global GestureLock {
 component PageScroll {
     out property <length> visible-width: max(50px, flick.width - (Device.touch ? 0px : 10px));
     in-out property <length> content-y <=> flick.content-y;
+    /// Brings what is at that height of the window near the top.
+    public function reveal(y: length) { flick.content-y = max(min(0px, flick.height - flick.content-height), min(0px, flick.content-y - (y - flick.absolute-position.y) + 72px)); }
     horizontal-stretch: 1;
     vertical-stretch: 1;
     min-height: 0px;
@@ -3745,17 +3747,6 @@ component LyricsView inherits Rectangle {
     }
 }
 
-component SettingsTab inherits Pill {
-    callback reveal(length, length);
-    // A moment later: when the page opens nothing has its place yet.
-    property <bool> due: self.selected;
-    changed selected => { root.due = root.selected; }
-    Timer {
-        interval: 120ms;
-        running: root.due;
-        triggered => { root.due = false; root.reveal(root.x, root.x + root.width); }
-    }
-}
 
 /// A friend, or someone about to be one.
 export struct Pal { id: string, name: string, photo: image, has-photo: bool, picked: bool, muted: bool, code: string }
@@ -4112,7 +4103,7 @@ export global Safe {
     callback restore(int);
 }
 
-/// «Tu Koda» in Ajustes › Cuentas.
+/// «Tu Koda» in Ajustes › Perfil y cuentas.
 component SafeCard inherits Rectangle {
     in property <bool> phone;
     callback scan();
@@ -4395,7 +4386,7 @@ component LinkSheet inherits Rectangle {
                     LinkHead { title: "Conectar un equipo"; back: true; go-back => { root.step = 0; } close => { root.open = false; } }
                     Text {
                         width: root.inner;
-                        text: "En el otro equipo abre Koda y ve a Ajustes › Control remoto. Actívalo y verás un código.";
+                        text: "En el otro equipo abre Koda y ve a Ajustes › Dispositivos. Actívalo y verás un código.";
                         color: Theme.muted;
                         wrap: word-wrap;
                     }
@@ -4429,7 +4420,7 @@ component LinkSheet inherits Rectangle {
                     LinkHead { title: root.picked == "" ? "Escribir su dirección" : root.picked; back: true; go-back => { root.step = 1; } close => { root.open = false; } }
                     Text {
                         width: root.inner;
-                        text: root.picked == "" ? "La dirección y el PIN aparecen en el otro equipo, en Ajustes › Control remoto." : "Escribe el PIN de 6 cifras que aparece en su pantalla, en Ajustes › Control remoto.";
+                        text: root.picked == "" ? "La dirección y el PIN aparecen en el otro equipo, en Ajustes › Dispositivos." : "Escribe el PIN de 6 cifras que aparece en su pantalla, en Ajustes › Dispositivos.";
                         color: Theme.muted;
                         wrap: word-wrap;
                     }
@@ -5109,6 +5100,142 @@ component MailRow inherits Rectangle {
     }
 }
 
+/// The sections of «Ajustes». A place inside them keeps its own number (`tab`), so that whoever
+/// opens one from elsewhere arrives at it. -1 is the list of sections, on a narrow window.
+export global Sections {
+    pure public function of(tab: int) -> int {
+        return tab == 4 || tab == 3 ? 1 : tab == 9 ? 2 : tab == 1 || tab == 5 || tab == 2 ? 3 : tab == 11 ? 4 : tab == 8 || tab == 6 ? 5 : tab == 0 || tab == 7 ? 6 : 0;
+    }
+    pure public function tab(section: int) -> int {
+        return section == 1 ? 4 : section == 2 ? 9 : section == 3 ? 1 : section == 4 ? 11 : section == 5 ? 8 : section == 6 ? 0 : 10;
+    }
+    pure public function name(section: int) -> string {
+        return section == 1 ? "Tu música" : section == 2 ? "Sonido" : section == 3 ? "Apariencia" : section == 4 ? "Avisos" : section == 5 ? "Dispositivos" : section == 6 ? "Koda" : "Perfil y cuentas";
+    }
+    pure public function about(section: int) -> string {
+        return section == 1 ? "Carpetas, listas, descargas y espacio" : section == 2 ? "Paso entre canciones y calidad" : section == 3 ? "Color, animaciones y pantalla completa" : section == 4 ? "Qué te avisa Koda y cuándo" : section == 5 ? "Control remoto desde otro equipo" : section == 6 ? "Al abrir, estadísticas y actualizaciones" : "Tu nombre, YouTube Music y «Tu Koda»";
+    }
+    /// The heading of a place that is not the first of its section.
+    pure public function part(tab: int) -> string {
+        return tab == 3 ? "Descargas y espacio" : tab == 5 ? "Pantalla completa" : tab == 2 ? "Isla dinámica" : tab == 6 ? "Asistente de voz" : tab == 7 ? "Actualizaciones" : "";
+    }
+    pure public function icon(section: int) -> image {
+        return section == 1 ? @image-url("icons/music-notes.svg") : section == 2 ? @image-url("icons/waveform.svg") : section == 3 ? @image-url("icons/drop.svg") : section == 4 ? @image-url("icons/bell.svg") : section == 5 ? @image-url("icons/device-mobile.svg") : section == 6 ? @image-url("icons/gear-six.svg") : @image-url("icons/users.svg");
+    }
+}
+
+/// An answer of the search in «Ajustes».
+export struct SettingHit { title: string, place: string, tab: int, deep: bool }
+
+export global SettingsFind {
+    in property <[SettingHit]> hits;
+    /// The setting being looked for: it comes into view and stands out for a moment.
+    in-out property <string> target;
+    in-out property <bool> found;
+    in-out property <length> spot: -1px;
+    /// It is one of those folded in «Avanzado».
+    in-out property <bool> deep;
+    callback search(string);
+    public function look(title: string) { self.found = false; self.spot = -1px; self.target = title; }
+    public function at(y: length) { self.found = true; self.spot = y; }
+}
+
+component SettingsHead inherits VerticalLayout {
+    in property <string> title;
+    padding-top: Space.md;
+    Text { text: root.title; color: Theme.text; font-size: Font.headline; font-weight: 700; }
+    Timer { interval: 80ms; running: SettingsFind.target == root.title && !SettingsFind.found; triggered => { SettingsFind.at(root.absolute-position.y); } }
+}
+
+/// What only some people need, folded.
+component Advanced inherits Rectangle {
+    property <bool> pressed-open;
+    out property <bool> open: self.pressed-open;
+    property <bool> asked: SettingsFind.deep;
+    changed asked => { if (root.asked) { root.pressed-open = true; SettingsFind.deep = false; } }
+    init => { if (SettingsFind.deep) { root.pressed-open = true; SettingsFind.deep = false; } }
+    accessible-role: button;
+    accessible-label: "Avanzado";
+    accessible-action-default => { root.pressed-open = !root.pressed-open; }
+    preferred-height: Device.touch ? 44px : 36px;
+    TouchArea { mouse-cursor: pointer; clicked => { root.pressed-open = !root.pressed-open; } }
+    HorizontalLayout {
+        spacing: Space.sm;
+        alignment: start;
+        Text { text: "Avanzado"; color: Theme.muted; font-weight: 600; vertical-alignment: center; }
+        Icon { y: (parent.height - self.height) / 2; width: 16px; height: 16px; source: @image-url("icons/caret-right.svg"); tint: Theme.muted; transform-rotation: root.open ? 90deg : 0deg; animate transform-rotation { duration: Motion.base; easing: Motion.ease-out; } }
+    }
+}
+
+component SettingsRow inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <string> about;
+    in property <bool> selected;
+    in property <bool> roomy;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    height: root.about != "" ? (root.roomy ? 64px : 52px) : 40px;
+    border-radius: root.roomy ? Radius.lg : Radius.sm;
+    background: root.selected ? Theme.raised : row-touch.pressed ? Theme.hover : row-touch.has-hover ? Theme.surface.brighter(20%) : root.roomy ? Theme.raised : transparent;
+    animate background { duration: Motion.fast; easing: Motion.ease-out; }
+    row-touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: root.roomy ? Space.lg : Space.md;
+        padding-right: Space.md;
+        spacing: root.roomy ? Space.lg : Space.md;
+        Icon { y: (parent.height - self.height) / 2; source: root.icon; tint: root.selected || root.roomy ? Theme.accent : Theme.muted; }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: Space.xxs;
+            Text { text: root.label; color: root.selected || root.roomy || root.about != "" ? Theme.text : Theme.muted; font-weight: root.selected || root.roomy ? 600 : 400; overflow: elide; }
+            if root.about != "": Text { text: root.about; color: Theme.muted; font-size: Font.small; overflow: elide; }
+        }
+        if root.roomy: Icon { y: (parent.height - self.height) / 2; width: 16px; height: 16px; source: @image-url("icons/caret-right.svg"); tint: Theme.faint; }
+    }
+}
+
+/// The sections and the search: beside the settings, or on their own where there is no room.
+component SettingsNav inherits PageScroll {
+    in property <bool> narrow;
+    in-out property <int> tab;
+    property <string> asked: field.text;
+    changed asked => { SettingsFind.search(root.asked); }
+    VerticalLayout {
+        x: 0;
+        width: root.visible-width;
+        spacing: root.narrow ? Space.sm : Space.xs;
+        alignment: start;
+        padding-bottom: Space.xxl;
+        field := Field { placeholder-text: "Buscar un ajuste"; touch: Device.touch; icon: @image-url("icons/magnifying-glass.svg"); has-icon: true; }
+        Rectangle { height: Space.xs; }
+        if root.asked == "": VerticalLayout {
+            spacing: parent.spacing;
+            for section in 7: SettingsRow {
+                icon: Sections.icon(section);
+                label: Sections.name(section);
+                about: root.narrow ? Sections.about(section) : "";
+                roomy: root.narrow;
+                selected: !root.narrow && Sections.of(root.tab) == section;
+                clicked => { SettingsFind.target = ""; root.tab = Sections.tab(section); }
+            }
+        }
+        if root.asked != "": VerticalLayout {
+            spacing: parent.spacing;
+            for hit in SettingsFind.hits: SettingsRow {
+                icon: Sections.icon(Sections.of(hit.tab));
+                label: hit.title;
+                about: hit.place;
+                clicked => { SettingsFind.look(hit.title); SettingsFind.deep = hit.deep; root.tab = hit.tab; field.text = ""; field.clear-focus(); }
+            }
+            if SettingsFind.hits.length == 0: Text { text: "Nada con ese nombre. Prueba con otra palabra."; color: Theme.muted; wrap: word-wrap; }
+        }
+    }
+}
+
 component SettingRow inherits HorizontalLayout {
     in property <string> title;
     in property <string> hint;
@@ -5120,11 +5247,12 @@ component SettingRow inherits HorizontalLayout {
         HorizontalLayout {
             spacing: 6px;
             alignment: start;
-            Text { text: root.title; color: Theme.text; font-weight: 600; vertical-alignment: center; }
+            Text { text: root.title; color: SettingsFind.target == root.title ? Theme.accent : Theme.text; animate color { duration: Motion.slow; } font-weight: 600; vertical-alignment: center; }
             if root.info != "": VerticalLayout { alignment: center; InfoTip { text: root.info; } }
         }
         if root.hint != "": Text { text: root.hint; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
     }
+    Timer { interval: 80ms; running: SettingsFind.target == root.title && !SettingsFind.found; triggered => { SettingsFind.at(root.absolute-position.y); } }
     @children
 }
 
@@ -5251,6 +5379,7 @@ component VoiceSettings inherits VerticalLayout {
     callback setting-bool(string, bool);
     callback setting-int(string, int);
     spacing: 22px;
+    SettingsHead { title: "Asistente de voz"; }
     Rectangle {
         border-radius: Radius.lg;
         background: Theme.raised;
@@ -5309,9 +5438,173 @@ component VoiceSettings inherits VerticalLayout {
     if root.size != "": Text { text: "Modelos de voz en tu equipo: " + root.size; color: Theme.faint; font-size: Font.small; }
 }
 
+/// The guided start, only on a new installation.
+export global Start {
+    in-out property <bool> open;
+    in-out property <int> step;          // 0 hello, 1 music, 2 look, 3 notices
+    in property <string> found;          // «214 canciones encontradas»; empty: nothing yet
+    in property <bool> modest;           // this device is better off in performance mode
+    callback moved(int);                 // kept, so closing halfway comes back here
+    callback music();                    // PC: choose a folder. Android: ask for the permission
+    callback done(string);               // whether to notify: "yes", "no", "" skipped
+    callback again();
+}
+
+component StartRow inherits Rectangle {
+    in property <image> icon;
+    in property <string> title;
+    in property <string> hint;
+    in property <bool> ready;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: root.title + ". " + root.hint;
+    accessible-action-default => { root.clicked(); }
+    border-radius: Radius.lg;
+    background: touch.pressed ? Theme.line : touch.has-hover ? Theme.hover : Theme.raised;
+    animate background { duration: Motion.fast; easing: Motion.ease-out; }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding: Space.lg;
+        spacing: Space.lg;
+        VerticalLayout { alignment: center; Image { source: root.icon; width: 24px; height: 24px; colorize: root.ready ? Theme.accent : Theme.text; } }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: Space.xxs;
+            Text { text: root.title; color: Theme.text; font-size: Font.callout; font-weight: 600; wrap: word-wrap; }
+            Text { text: root.hint; color: root.ready ? Theme.accent : Theme.muted; font-size: Font.footnote; wrap: word-wrap; }
+        }
+    }
+}
+
+component StartView inherits Rectangle {
+    in property <bool> desktop;
+    in property <string> name;
+    in property <color> tint;
+    in property <bool> low;
+    in property <bool> ytm-connected;
+    callback renamed(string);
+    callback recover();
+    callback ytm();
+    in property <bool> bringing;
+    in property <string> bring-status;
+    callback bring-link(string);
+    in property <length> top;
+    in property <length> bottom;
+    property <bool> linking;
+    callback set-color(color);
+    callback set-low(bool);
+    property <length> column: min(460px, self.width - 2 * Space.xl);
+    function go(to: int) { Start.step = to; Start.moved(to); page.content-y = 0; keys.focus(); }
+    // It may open after the window is made.
+    property <bool> asked: Start.open;
+    changed asked => { if (root.asked) { keys.focus(); } }
+    property <bool> late;
+    Timer { interval: 300ms; running: Start.open && !root.late; triggered => { root.late = true; keys.focus(); } }
+    background: Theme.bg;
+    visible: self.opacity > 0.01;
+    opacity: Start.open ? 1 : 0;
+    animate opacity { duration: Motion.slow; easing: Motion.ease-out; }
+    TouchArea { }   // nothing underneath can be pressed
+    init => { if (Start.open) { keys.focus(); } }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return) { if (Start.step < 3) { root.go(Start.step + 1); } else { Start.done(""); } }
+            else if (event.text == Key.Escape && Start.step > 0) { root.go(Start.step - 1); }
+            return accept;   // nor the shortcuts of the player
+        }
+    }
+
+    page := Flickable {
+        width: parent.width;
+        height: parent.height - foot.height;
+        content-width: self.width;
+        content-height: max(self.height, box.preferred-height);
+        box := VerticalLayout {
+            x: (page.width - root.column) / 2;
+            width: root.column;
+            padding-top: root.top + (root.height < 680px ? Space.lg : Space.xxxl);
+            padding-bottom: Space.xl;
+            spacing: Space.lg;
+            alignment: start;
+            y: max(0px, (page.height - self.preferred-height) / 2.4);
+            height: self.preferred-height;
+            if Start.step == 0: VerticalLayout {
+                spacing: Space.lg;
+                HorizontalLayout { alignment: start; Logo { width: 56px; height: 56px; } }
+                Text { text: "Hola, esto es Koda"; color: Theme.text; font-size: Font.display; font-weight: 700; letter-spacing: Font.tight; wrap: word-wrap; }
+                Text { text: "Dejémosla a tu gusto en menos de un minuto. Todo se puede cambiar después."; color: Theme.muted; font-size: Font.callout; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: Space.lg;
+                    Face { size: 64px; name: root.name; photo: Live.photo; has-photo: Live.has-photo; TouchArea { mouse-cursor: pointer; clicked => { Live.choose-photo(); } } }
+                    VerticalLayout { alignment: center; horizontal-stretch: 1; JamName { value: root.name; phone: !root.desktop; hint: "Tu nombre (opcional)"; ground: Theme.surface; renamed(t) => { root.renamed(t); } } }
+                }
+                StartRow { icon: @image-url("icons/download-simple.svg"); title: "Ya usaba Koda"; hint: "Recupera tus listas, amigos y ajustes"; clicked => { Start.done(""); root.recover(); } }
+            }
+            if Start.step == 1: VerticalLayout {
+                spacing: Space.md;
+                Text { text: "¿Dónde está tu música?"; color: Theme.text; font-size: Font.display; font-weight: 700; letter-spacing: Font.tight; wrap: word-wrap; }
+                Text { text: "Elige una, varias o ninguna. Sin nada de esto también puedes buscar y escuchar."; color: Theme.muted; font-size: Font.callout; wrap: word-wrap; }
+                StartRow { icon: @image-url("icons/music-notes.svg"); title: root.desktop ? "En este equipo" : "En este teléfono"; hint: Start.found != "" ? Start.found + (root.desktop ? ". Pulsa para añadir otra carpeta" : "") : root.desktop ? "Elige la carpeta donde la guardas" : "Android te pedirá permiso para leer tu música"; ready: Start.found != ""; clicked => { Start.music(); } }
+                StartRow { icon: @image-url("icons/youtube-logo.svg"); title: "En YouTube Music"; hint: root.ytm-connected ? "Conectado" : "Trae tus listas y «Me gusta» con tu cuenta de Google"; ready: root.ytm-connected; clicked => { root.ytm(); } }
+                StartRow { icon: @image-url("icons/playlist.svg"); title: "Tengo el enlace de una lista"; hint: root.bring-status != "" ? root.bring-status : "De YouTube Music o de Spotify"; ready: root.bring-status != ""; clicked => { root.linking = !root.linking; } }
+                if root.linking: HorizontalLayout {
+                    spacing: Space.sm;
+                    link := Field { horizontal-stretch: 1; placeholder-text: "Pega el enlace aquí"; accepted(u) => { if (!root.bringing && u != "") { link.clear-focus(); root.bring-link(u); } } }
+                    VerticalLayout { alignment: center; Button { label: root.bringing ? "Trayendo…" : "Traer"; primary: true; enabled: !root.bringing && link.text != ""; clicked => { link.clear-focus(); root.bring-link(link.text); } } }
+                }
+            }
+            if Start.step == 2: VerticalLayout {
+                spacing: Space.lg;
+                Text { text: "Ponla a tu gusto"; color: Theme.text; font-size: Font.display; font-weight: 700; letter-spacing: Font.tight; wrap: word-wrap; }
+                HorizontalLayout {
+                    alignment: space-between;
+                    for c[i] in [#2dd4bf, #0078d7, #8e8cd8, #e3008c, #e74856, #f7630c, #ffb900]: Rectangle {
+                        width: 44px; height: 44px; border-radius: 22px; background: c;
+                        border-width: c == root.tint ? 3px : 0px; border-color: Theme.text;
+                        accessible-role: button; accessible-label: "Color " + (i + 1); accessible-action-default => { root.set-color(c); }
+                        TouchArea { mouse-cursor: pointer; clicked => { root.set-color(c); } }
+                    }
+                }
+                SettingRow { title: "Modo rendimiento"; hint: Start.modest ? "Recomendado en este equipo: menos animaciones, más fluidez y batería." : "Menos animaciones. Útil si el equipo va lento o para ahorrar batería."; Switch { checked: root.low; toggled(on) => { root.set-low(on); } } }
+            }
+            if Start.step == 3: VerticalLayout {
+                spacing: Space.lg;
+                Text { text: "¿Te avisamos?"; color: Theme.text; font-size: Font.display; font-weight: 700; letter-spacing: Font.tight; wrap: word-wrap; }
+                Text { text: "Solo si un amigo te escribe o te recomienda música, si hay discos nuevos de tus artistas o una versión nueva de Koda. Nada de publicidad."; color: Theme.muted; font-size: Font.callout; wrap: word-wrap; }
+                StartRow { icon: @image-url("icons/bell.svg"); title: "Sí, avísame"; hint: "Puedes elegir cuáles en Ajustes"; clicked => { Start.done("yes"); } }
+                StartRow { icon: @image-url("icons/x.svg"); title: "No, gracias"; hint: "Los verás al abrir Koda"; clicked => { Start.done("no"); } }
+            }
+        }
+    }
+    foot := HorizontalLayout {
+        x: (root.width - root.column) / 2;
+        y: root.height - self.height;
+        width: root.column;
+        height: 72px + root.bottom;
+        padding-top: Space.lg;
+        padding-bottom: Space.lg + root.bottom;
+        spacing: Space.md;
+        Button { label: Start.step == 0 ? "Saltar todo" : "Atrás"; clicked => { if (Start.step == 0) { Start.done(""); } else { root.go(Start.step - 1); } } }
+        Rectangle { horizontal-stretch: 1; }
+        if Start.step < 3: Button { label: "Continuar"; primary: true; clicked => { root.go(Start.step + 1); } }
+    }
+}
+
 component SettingsView inherits PageScroll {
+    /// Its name on top, where the page's header does not say it.
+    in property <bool> titled;
+    out property <int> section: Sections.of(root.tab);
+    property <length> spot: SettingsFind.spot;
+    changed spot => { if (root.spot >= 0px) { root.reveal(root.spot); } }
+    function arrive() {
+        root.content-y = 0px;
+        if (SettingsFind.target == "") { SettingsFind.look(Sections.part(root.tab)); }
+    }
+    changed tab => { root.arrive(); }
+    init => { root.arrive(); }
+    Timer { interval: 2600ms; running: SettingsFind.target != ""; triggered => { SettingsFind.target = ""; } }
     in-out property <int> tab;
-    changed tab => { root.content-y = 0px; }
     /// How others see you: in a room, for now.
     in property <string> profile-name;
     callback profile-renamed(string);
@@ -5453,41 +5746,546 @@ component SettingsView inherits PageScroll {
         padding-bottom: Device.touch ? 56px : Space.xxl;
         spacing: 22px;
         alignment: start;
-        strip := Flickable {
-            /// A tab opened from elsewhere is brought into view.
-            function reveal(from: length, to: length) {
-                if (from + self.content-x < 0px) { self.content-x = -max(0px, from - 24px); }
-                if (to + self.content-x > self.width) { self.content-x = -min(self.content-width - self.width, to + 24px - self.width); }
+        if root.titled: Text { text: Sections.name(root.section); color: Theme.text; font-size: Font.title-large; font-weight: 700; letter-spacing: Font.tight; }
+        if root.section == 0: VerticalLayout {
+            spacing: 22px;
+            Rectangle {
+                border-radius: Radius.lg;
+                background: Theme.raised;
+                HorizontalLayout {
+                    padding: Space.lg;
+                    spacing: Space.lg;
+                    VerticalLayout {
+                        alignment: start;
+                        Face {
+                            size: 72px;
+                            name: root.profile-name;
+                            photo: Live.photo;
+                            has-photo: Live.has-photo;
+                            TouchArea { mouse-cursor: pointer; clicked => { Live.choose-photo(); } }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: Space.sm;
+                        horizontal-stretch: 1;
+                        Text { text: "Tu perfil"; color: Theme.text; font-size: Font.headline; font-weight: 700; }
+                        JamName { value: root.profile-name; phone: !root.desktop; hint: "Tu nombre"; ground: Theme.surface; renamed(text) => { root.profile-renamed(text); } }
+                        HorizontalLayout {
+                            spacing: Space.sm;
+                            alignment: start;
+                            Button { label: Live.has-photo ? "Cambiar foto" : "Poner foto"; ground: Theme.surface; clicked => { Live.choose-photo(); } }
+                            if Live.has-photo: Button { label: "Quitar"; ground: Theme.surface; clicked => { Live.remove-photo(); } }
+                        }
+                        Text { text: "Así te ven los demás cuando escuchan contigo. Se queda en este equipo hasta que entras en una sala."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: Space.md;
+                            Text { text: "Ver las reacciones y los mensajes de la sala"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+                            VerticalLayout { alignment: center; Switch { checked: Live.shown; toggled(on) => { Live.shown-changed(on); } } }
+                        }
+                    }
+                }
             }
-            width: 100%;
-            height: 34px;
-            content-width: max(self.width, tabs.preferred-width);
-            interactive: self.content-width > self.width;
-            mouse-drag-pan-enabled: true;
-                flicked => { GestureLock.lock(); }
-            tabs := HorizontalLayout {
+            SafeCard { phone: !root.desktop; scan => { root.scan(); } }
+            ytm-card := Rectangle {
+                property <bool> narrow: self.width < 520px;
+                border-radius: Radius.lg;
+                background: Theme.raised;
+                VerticalLayout {
+                    padding: Space.lg;
+                    spacing: Space.md;
+                    Text { text: "YouTube Music"; color: Theme.text; font-size: Font.headline; font-weight: 700; }
+                    Text {
+                        width: root.visible-width - 2 * Space.lg;
+                        text: root.ytm-status != "" ? root.ytm-status
+                            : "Trae a Koda tus listas y tus «Me gusta» de YouTube Music. Se mantienen al día solas.";
+                        color: root.ytm-connected && !root.ytm-busy ? Theme.accent : Theme.muted;
+                        wrap: word-wrap;
+                    }
+                    if !root.ytm-connected: HorizontalLayout {
+                        alignment: ytm-card.narrow ? stretch : start;
+                        Button {
+                            label: root.ytm-busy ? "Esperando a Google…" : "Conectar con Google";
+                            primary: true;
+                            enabled: !root.ytm-busy;
+                            clicked => { root.ytm-connect(); }
+                        }
+                    }
+                    if root.ytm-connected && !ytm-card.narrow: HorizontalLayout {
+                        spacing: Space.sm;
+                        alignment: start;
+                        Button { label: "Sincronizar ahora"; primary: true; enabled: !root.ytm-busy; clicked => { root.ytm-sync(); } }
+                        Button { label: "Desconectar"; enabled: !root.ytm-busy; clicked => { root.ytm-disconnect(); } }
+                    }
+                    if root.ytm-connected && ytm-card.narrow: VerticalLayout {
+                        spacing: Space.sm;
+                        Button { label: "Sincronizar ahora"; primary: true; enabled: !root.ytm-busy; clicked => { root.ytm-sync(); } }
+                        Button { label: "Desconectar"; enabled: !root.ytm-busy; clicked => { root.ytm-disconnect(); } }
+                    }
+                }
+            }
+            if root.ytm-connected && root.ytm-lists.length > 0: VerticalLayout {
+                spacing: 16px;
+                Text { text: "Listas de tu cuenta"; color: Theme.text; font-size: Font.headline; font-weight: 700; }
+                Text {
+                    x: 0;
+                    width: root.visible-width;
+                    text: "Elige cuáles traer a Koda. Las que parecen de vídeos (cursos, charlas…) empiezan desactivadas.";
+                    color: Theme.muted;
+                    font-size: Font.small;
+                    wrap: word-wrap;
+                }
+                for list in root.ytm-lists: SettingRow {
+                    title: list.name;
+                    hint: list.detail;
+                    Switch { checked: list.on; toggled(on) => { root.ytm-list-toggled(list.id, on); } }
+                }
+            }
+            Text {
                 x: 0;
-                y: 0;
-                width: max(parent.width, self.preferred-width);
-                height: parent.height;
-                spacing: Space.sm;
-                alignment: start;
-                SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "General"; selected: root.tab == 0; clicked => { root.tab = 0; } }
-                SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Cuentas"; selected: root.tab == 10; clicked => { root.tab = 10; } }
-                SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Audio"; selected: root.tab == 9; clicked => { root.tab = 9; } }
-                SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Apariencia"; selected: root.tab == 1; clicked => { root.tab = 1; } }
-                if root.desktop || root.visualizer-available: SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Pantalla completa"; selected: root.tab == 5; clicked => { root.tab = 5; } }
-                SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Notificaciones"; selected: root.tab == 11; clicked => { root.tab = 11; } }
-                SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Biblioteca"; selected: root.tab == 4; clicked => { root.tab = 4; } }
-                SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Almacenamiento"; selected: root.tab == 3; clicked => { root.tab = 3; } }
-                SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Control remoto"; selected: root.tab == 8; clicked => { root.tab = 8; } }
-                if root.desktop: SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Isla dinámica"; selected: root.tab == 2; clicked => { root.tab = 2; } }
-                if root.voice-available: SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Asistente"; selected: root.tab == 6; clicked => { root.tab = 6; } }
-                SettingsTab { y: (parent.height - self.height) / 2; reveal(from, to) => { strip.reveal(from, to); } label: "Actualizaciones"; selected: root.tab == 7; clicked => { root.tab = 7; } }
+                width: root.visible-width;
+                text: "Se abre la página oficial de Google: escribes tu contraseña allí y Koda nunca la ve. Koda guarda solo la sesión, cifrada en este equipo, y la usa únicamente para leer tu biblioteca: las búsquedas y la reproducción siguen siendo anónimas.";
+                color: Theme.muted;
+                font-size: Font.small;
+                wrap: word-wrap;
+            }
+            Text {
+                x: 0;
+                width: root.visible-width;
+                text: "Las listas de YouTube Music se actualizan desde tu cuenta, así que no se editan en Koda. Si borras una aquí, no vuelve a aparecer. Al desconectar, tus listas se quedan en Koda.";
+                color: Theme.faint;
+                font-size: Font.small;
+                wrap: word-wrap;
+            }
+            if root.desktop: SettingRow {
+                title: "Copia de seguridad"; info: "Un archivo con tus listas, tu historial, los artistas que sigues y los ajustes. No lleva tus canciones ni tus sesiones: las cuentas se conectan otra vez en el equipo nuevo. Antes de restaurar, Koda guarda lo que tenías en «antes-de-restaurar.koda», en su carpeta de datos.";
+                hint: "Listas, historial y ajustes en un archivo.";
+                HorizontalLayout {
+                    spacing: Space.sm;
+                    Button { label: "Guardar"; clicked => { root.backup(false); } }
+                    Button { label: "Restaurar"; clicked => { root.backup(true); } }
+                }
             }
         }
-        if root.tab == 8: VerticalLayout {
+        if root.section == 1: VerticalLayout {
+            spacing: 16px;
+            SettingsHead { title: "Carpetas y listas"; }
+            if root.desktop && root.visible-width >= 520px: SettingRow {
+                title: "Carpetas de música";
+                hint: root.library-roots;
+                Button { label: "Volver a escanear"; clicked => { root.rescan(); } }
+                Button { label: "Añadir carpeta"; icon: @image-url("icons/plus.svg"); has-icon: true; clicked => { root.add-folder(); } }
+            }
+            if !root.desktop || root.visible-width < 520px: VerticalLayout {
+                spacing: Space.md;
+                Text { text: "Carpetas de música"; color: Theme.text; font-weight: 600; }
+                Text { text: root.library-roots; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: Space.sm;
+                    alignment: start;
+                    Button { label: "Escanear"; primary: true; clicked => { root.rescan(); } }
+                    Button { label: root.desktop ? "Añadir carpeta" : "Detectar"; icon: @image-url("icons/plus.svg"); has-icon: true; clicked => { root.add-folder(); } }
+                }
+            }
+            Rectangle {
+                border-radius: Radius.lg;
+                background: Theme.raised;
+                VerticalLayout {
+                    padding: Space.lg;
+                    spacing: Space.md;
+                    Text { text: "Importar listas de reproducción"; color: Theme.text; font-size: Font.callout; font-weight: 600; }
+                    Text {
+                        text: root.desktop
+                            ? "Pega el enlace de una lista pública de YouTube Music o de Spotify para traerla a Koda sin iniciar sesión, o importa un archivo .M3U / .M3U8. Las canciones de Spotify suenan desde tu música si ya las tienes, y si no, desde YouTube Music."
+                            : "Pega el enlace de una lista pública de YouTube Music o de Spotify para traerla a Koda sin iniciar sesión. Las canciones de Spotify suenan desde tu música si ya las tienes, y si no, desde YouTube Music.";
+                        color: Theme.muted;
+                        font-size: Font.small;
+                        wrap: word-wrap;
+                    }
+                    if root.visible-width >= 440px: HorizontalLayout {
+                        spacing: Space.sm;
+                        Field {
+                            horizontal-stretch: 1;
+                            placeholder-text: "Enlace de YouTube Music o de Spotify";
+                            text <=> root.import-url-input;
+                            accepted(u) => { if (!root.import-busy && u != "") { root.import-playlist-url(u); } }
+                        }
+                        Button {
+                            label: root.import-busy ? "Importando…" : "Importar URL";
+                            primary: true;
+                            enabled: !root.import-busy && root.import-url-input != "";
+                            clicked => { root.import-playlist-url(root.import-url-input); }
+                        }
+                    }
+                    if root.visible-width < 440px: VerticalLayout {
+                        spacing: Space.sm;
+                        // The keyboard closes on importing: it covers the status line below.
+                        link := Field {
+                            placeholder-text: "Enlace de YouTube Music o de Spotify";
+                            text <=> root.import-url-input;
+                            accepted(u) => { if (!root.import-busy && u != "") { link.clear-focus(); root.import-playlist-url(u); } }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            Button {
+                                label: root.import-busy ? "Importando…" : "Importar URL";
+                                primary: true;
+                                enabled: !root.import-busy && root.import-url-input != "";
+                                clicked => { link.clear-focus(); root.import-playlist-url(root.import-url-input); }
+                            }
+                        }
+                    }
+                    if root.import-status != "": HorizontalLayout {
+                        spacing: Space.md;
+                        Text { horizontal-stretch: 1; text: root.import-status; color: root.import-busy ? Theme.accent : Theme.muted; wrap: word-wrap; vertical-alignment: center; }
+                        if root.import-stoppable: VerticalLayout {
+                            alignment: center;
+                            Button { label: "Detener"; clicked => { root.import-stop(); } }
+                        }
+                    }
+                    Text {
+                        text: "¿Tus «Me gusta» de Spotify? Esa lista no tiene enlace. En Spotify para PC, ábrela, selecciona todo con Ctrl+A, haz clic derecho → «Añadir a la playlist» → «Nueva playlist», y pega aquí el enlace de esa lista.";
+                        color: Theme.muted;
+                        font-size: Font.small;
+                        wrap: word-wrap;
+                    }
+                    if root.desktop: HorizontalLayout {
+                        alignment: start;
+                        Button {
+                            label: "Importar archivo M3U / M3U8";
+                            icon: @image-url("icons/folder-open.svg");
+                            has-icon: true;
+                            clicked => { root.import-playlist-file(); }
+                        }
+                    }
+                }
+            }
+            SettingRow {
+                title: "Álbumes y artistas en YouTube Music"; info: "Con conexión, «Ir al álbum» e «Ir al artista» abren la página completa de YouTube Music (las canciones que ya tienes suenan desde tu disco). Sin conexión, o con esto apagado, se abre tu biblioteca. Siempre puedes cambiar con los botones «En tu biblioteca» y «En YouTube Music».";
+                hint: "Con conexión, «Ir al álbum» e «Ir al artista» muestran el álbum o artista completo.";
+                Switch { checked: root.open-online; toggled(on) => { root.setting-bool("open-online", on); } }
+            }
+        }
+        if root.section == 1: VerticalLayout {
+            spacing: 22px;
+            SettingsHead { title: "Descargas y espacio"; }
+            StorageCard {
+                title: "Música guardada";
+                subtitle: root.save-folder;
+                usage: root.save-usage;
+                fill: root.save-fill;
+                limit: root.save-limit;
+                limit-options: root.limit-options;
+                limit-hint: "Al llegar al límite deja de guardar; nunca borra tu música.";
+                limit-changed(i) => { root.setting-int("save-limit", i); }
+                SettingRow {
+                    title: "Guardar lo que escucho de YouTube";
+                    hint: "Cada canción que termina de cargar se copia aquí, con etiquetas y carátula.";
+                    Switch { checked: root.auto-save; toggled(on) => { root.setting-bool("auto-save", on); } }
+                }
+                SettingRow {
+                    title: "Formato"; info: "MP3: lo abre cualquier reproductor o auto. M4A (AAC): buena calidad y compatible con dispositivos Apple. Opus: el audio tal como lo entrega YouTube, sin perder calidad, pero algunos reproductores antiguos no lo abren.";
+                    hint: "";
+                    Picker { width: min(220px, root.width * 0.48); model: root.save-formats; current-index: root.save-format; selected => { root.setting-int("save-format", self.current-index); } }
+                }
+            }
+            StorageCard {
+                title: "Caché";
+                subtitle: "Audio de YouTube ya escuchado y carátulas. Borrarla no toca tu música.";
+                usage: root.cache-usage;
+                fill: root.cache-fill;
+                limit: root.cache-limit;
+                limit-options: root.limit-options;
+                limit-hint: "Al llegar al límite se borra sola lo más antiguo.";
+                limit-changed(i) => { root.setting-int("cache-limit", i); }
+                HorizontalLayout {
+                    alignment: end;
+                    Button { label: "Borrar caché"; clicked => { root.clear-cache(); } }
+                }
+            }
+        }
+        if root.section == 2: VerticalLayout {
+            spacing: 22px;
+            SettingRow {
+                title: "Crossfade"; info: "Fundido entre canciones: la que termina baja mientras la siguiente sube. En 0 pasan una tras otra sin silencio (gapless), ideal para álbumes en vivo o mezclas.";
+                hint: "Fundido entre canciones. En 0 pasa sin pausa (gapless).";
+                Text { text: round(fade.value) + " s"; color: Theme.text; font-family: Font.mono; vertical-alignment: center; width: 36px; horizontal-alignment: right; }
+                fade := WheelSlider { width: min(160px, root.visible-width * 0.38); minimum: 0; maximum: 12; step: 1; fine-step: 1; value: root.crossfade; changed(v) => { root.setting-float("crossfade", round(v)); } }
+            }
+            SettingRow {
+                title: "Saltar partes sin música"; info: "Algunos videos tienen intros habladas, escenas o silencio al final. Koda las salta usando las marcas de la comunidad SponsorBlock. Es privado: el servicio no sabe qué canción escuchas. Si retrocedes a una de esas partes, suena.";
+                hint: "En los videos de YouTube con partes habladas.";
+                Switch { checked: root.skip-talk; toggled(on) => { root.setting-bool("skip-talk", on); } }
+            }
+            if root.desktop && root.output-devices.length > 0: SettingRow {
+                title: "Dispositivo de salida";
+                info: "Elige por qué altavoces, auriculares o DAC USB suena Koda. «Predeterminado del sistema» cambia solo cuando conectas audífonos en Windows.";
+                hint: "Altavoces, auriculares o DAC USB externo.";
+                Picker {
+                    width: min(260px, root.width * 0.48);
+                    model: root.output-devices;
+                    current-index: root.output-device;
+                    selected => { root.setting-int("output-device", self.current-index); }
+                }
+            }
+            if root.desktop: SettingRow {
+                title: "Recordar el sonido de cada salida";
+                info: "Los efectos se quedan con los auriculares o altavoces en los que los ajustaste. Al conectar otros, Koda pone los suyos, o deja los de ahora si es la primera vez.";
+                hint: "Efectos distintos para altavoces y auriculares, sin cambiarlos a mano.";
+                Switch { checked: root.sound-per-output; toggled(on) => { root.setting-bool("sound-per-output", on); } }
+            }
+            fine-sound := Advanced { }
+            if fine-sound.open: SettingRow {
+                title: "Salida directa al DAC (Bit-Perfect)";
+                info: "Con todos los efectos apagados, Koda entrega el audio sin tocarlo (ni volumen digital ni procesado) y pide al sistema la frecuencia original del archivo: 44,1, 48, 96 o 192 kHz. Útil con un DAC externo. Si enciendes un efecto, se procesa como siempre.";
+                hint: "Con los efectos apagados, el audio llega al DAC intacto y a su frecuencia original.";
+                Switch { checked: root.bit-perfect; toggled(on) => { root.setting-bool("bit-perfect", on); } }
+            }
+            if fine-sound.open: SettingRow {
+                title: "Preferir Opus en YouTube"; info: "Opus y AAC son dos formas de comprimir el audio. Opus suele sonar un poco mejor al mismo tamaño; la diferencia es sutil. El formato real aparece junto al título de lo que suena.";
+                hint: "Opus suele tener mejor calidad por bit. Apagado usa AAC (M4A).";
+                Switch { checked: root.prefer-opus; toggled(on) => { root.setting-bool("opus", on); } }
+            }
+            if fine-sound.open: Text {
+                text: "Para escuchar con un DAC o auriculares de alta fidelidad. Si no sabes qué es esto, no necesitas cambiar nada aquí: Koda ya suena a la mejor calidad que permite tu equipo.";
+                color: Theme.muted;
+                font-size: Font.small;
+                wrap: word-wrap;
+            }
+        }
+        if root.section == 3: VerticalLayout {
+            spacing: 22px;
+            PreviewCard {
+                caption: root.spin-covers ? (root.spin-hole ? "La carátula gira como un disco, con el agujero del centro." : "La carátula gira como un disco, sin agujero.") : "La carátula se ve cuadrada y quieta. Enciende «Carátula giratoria» para verla girar.";
+                DiscPreview { cover: root.preview-cover; has-cover: root.preview-has-cover; spin: root.spin-covers; hole: root.spin-hole; }
+            }
+            SettingRow {
+                title: "Carátula giratoria"; info: "Como un disco de vinilo: gira mientras suena y se detiene al pausar.";
+                hint: root.desktop ? "La carátula de lo que suena gira como un disco, en la app y en la isla dinámica." : "La carátula de lo que suena gira como un disco mientras se reproduce.";
+                Switch { checked: root.spin-covers; toggled(on) => { root.setting-bool("spin", on); } }
+            }
+            SettingRow {
+                title: "Modo rendimiento"; info: "Útil en equipos modestos o con batería: quita solo animaciones decorativas. La barra de progreso y todo lo demás siguen funcionando igual.";
+                hint: "Quita las animaciones continuas: carátulas que giran, títulos que se desplazan y barritas que bailan. Útil en equipos modestos o con batería.";
+                Switch { checked: Perf.low; toggled(on) => { root.setting-bool("performance", on); } }
+            }
+            if root.desktop: SettingRow {
+                title: "Usar el color de énfasis de Windows";
+                hint: "Koda sigue el color que elegiste en Configuración de Windows > Personalización > Colores.";
+                Switch { checked: root.windows-accent; toggled(on) => { root.setting-bool("windows-accent", on); } }
+            }
+            VerticalLayout {
+                spacing: 10px;
+                opacity: root.windows-accent ? 0.4 : 1;
+                animate opacity { duration: Motion.fast; easing: Motion.ease-out; }
+                Text { text: "Color de la app"; color: Theme.text; font-weight: 600; }
+                Text { text: "El aguamarina de Koda y los colores de énfasis de Windows. Cada uno se ajusta para leerse bien sobre el fondo."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                Rectangle {
+                    // Columns from the page width, not `self.width`: the layout asks for this
+                    // height before it has given the grid its width, and a stale width made the
+                    // page shorter than its content (the last setting hid under the player bar).
+                    property <length> cell: 32px;
+                    property <int> per-row: max(6, min(13, floor(root.visible-width / self.cell)));
+                    width: self.per-row * self.cell;
+                    height: ceil(49 / self.per-row) * self.cell;
+                    for swatch[i] in [#2dd4bf, #ffb900, #ff8c00, #f7630c, #ca5010, #da3b01, #ef6950, #d13438, #ff4343, #e74856, #e81123, #ea005e, #c30052, #e3008c, #bf0077, #c239b3, #9a0089, #0078d7, #0063b1, #8e8cd8, #6b69d6, #8764b8, #744da9, #b146c2, #881798, #0099bc, #2d7d9a, #00b7c3, #038387, #00b294, #018574, #00cc6a, #10893e, #7a7574, #5d5a58, #68768a, #515c6b, #567c73, #486860, #498205, #107c10, #767676, #4c4a48, #69797e, #4a5459, #647c64, #525e54, #847545, #7e735f]: Rectangle {
+                        x: mod(i, parent.per-row) * parent.cell;
+                        y: floor(i / parent.per-row) * parent.cell;
+                        width: parent.cell - 6px;
+                        height: self.width;
+                        border-radius: 6px;
+                        background: swatch;
+                        border-width: swatch == root.app-color ? 3px : 0px;
+                        border-color: Theme.text;
+                        animate border-width { duration: Motion.fast; easing: Motion.ease-out; }
+                        TouchArea {
+                            enabled: !root.windows-accent;
+                            clicked => { root.set-app-color(swatch); }
+                        }
+                    }
+                }
+            }
+            SettingRow {
+                title: "Color de énfasis según la carátula"; info: "Toma el color más vivo de la portada que suena. Si la portada es en blanco y negro, usa el color de la app.";
+                hint: "Botones, barras y resaltados toman el color más vivo de la portada que suena.";
+                Switch { checked: root.adaptive-accent; toggled(on) => { root.setting-bool("adaptive-accent", on); } }
+            }
+            SettingRow {
+                title: "Mostrar el agujero central";
+                hint: "Con agujero se ve como un CD o vinilo; sin él, como un círculo que gira.";
+                opacity: root.spin-covers || root.spin-big ? 1 : 0.45;
+                Switch { enabled: root.spin-covers || root.spin-big; checked: root.spin-hole; toggled(on) => { root.setting-bool("spin-hole", on); } }
+            }
+        }
+        if root.section == 3 && (root.desktop || root.visualizer-available): VerticalLayout {
+            spacing: 22px;
+            SettingsHead { title: "Pantalla completa"; }
+            // The preview is a landscape desktop screen in miniature: on a phone it only got in the way.
+            if root.desktop: PreviewCard {
+                caption: root.desktop ? "Así se verá con lo que elijas abajo. Pasa el mouse por la vista previa para ver los controles" + (root.big-rest > 0 ? " (se ocultan solos al no moverlo)." : ".") : "Así se verá con lo que elijas abajo.";
+                BigPreview {
+                    cover: root.preview-cover;
+                    has-cover: root.preview-has-cover;
+                    spectrum: root.spectrum;
+                    soft: root.spectrum-soft;
+                    spin: root.spin-big;
+                    hole: root.spin-hole;
+                    orbit: root.orbit;
+                    hide-controls: root.big-rest >= 1;
+                    hide-all: root.big-rest >= 2;
+                    show-cover: root.big-cover;
+                    layout: root.big-layout;
+                    visualizer: root.visualizer;
+                    visualizer-name: root.visualizer-names.length > root.visualizer ? root.visualizer-names[root.visualizer] : "";
+                    visualizer-soft: root.visualizer-soft;
+                }
+            }
+            Text {
+                text: root.desktop ? "La canción que suena a pantalla completa, con su carátula grande. Ábrela con F11, con el botón de la barra del reproductor o haciendo clic en la carátula; sal con Esc." : "La canción que suena a pantalla completa, con su carátula grande. Ábrela tocando la carátula del reproductor; sal con Atrás.";
+                color: Theme.muted;
+                font-size: Font.small;
+                wrap: word-wrap;
+            }
+            SettingRow {
+                title: "Espectro de audio"; info: root.desktop ? "Barras que siguen las frecuencias de la música, en pantalla completa (F11 o clic en la carátula) y al desplegar la isla. Solo se mueven mientras Koda reproduce. Usa un poco más de procesador; se apaga en Modo rendimiento." : "Barras que siguen las frecuencias de la música en pantalla completa. Solo se mueven mientras Koda reproduce y se apagan en Modo rendimiento.";
+                hint: "En pantalla completa, barras al ritmo de la música en el color de énfasis.";
+                Switch { checked: root.spectrum; toggled(on) => { root.setting-bool("spectrum", on); } }
+            }
+            // On a phone (narrow) Big Picture always stacks: the layout choice does nothing there.
+            if root.desktop: SettingRow {
+                title: "Distribución"; info: "Clásica: la carátula a la izquierda y, a su lado, el título, los controles y lo que viene después. Centrada: la carátula grande arriba y el título y los controles debajo. En ventanas angostas siempre se apila.";
+                hint: "Cómo se acomodan la carátula, el título y la cola.";
+                Picker { width: min(200px, root.width * 0.42); model: ["Clásica", "Centrada"]; current-index: root.big-layout; selected => { root.setting-int("big-layout", self.current-index); } }
+            }
+            SettingRow {
+                title: "Con la letra"; info: "Al lado: la carátula, los controles y la cola a la izquierda y la letra a la derecha. Karaoke: la letra en grande al centro, con una barra abajo con la carátula, los controles y la siguiente canción. La letra se enciende con el botón de letra arriba a la derecha de la pantalla completa.";
+                hint: "Cómo se ve la pantalla completa cuando muestras la letra.";
+                Picker { width: min(200px, root.width * 0.42); model: ["Al lado", "Karaoke"]; current-index: root.big-lyrics-layout; selected => { root.setting-int("big-lyrics-layout", self.current-index); } }
+            }
+            SettingRow {
+                title: "Visualizador"; info: "Escenas animadas a pantalla completa detrás de la carátula, dibujadas por la tarjeta gráfica (nítidas a cualquier tamaño y casi sin gastar procesador). Las primeras son los clásicos de VLC hechos de nuevo: Goom, Barras, Osciloscopio y Líquido (el estilo de projectM). Les siguen Nebulosa, Halo, Túnel, Horizonte, Warp, Caleidoscopio, Orbe, Plasma y Láseres. Automático cambia de escena cuando la música vuelve a entrar con fuerza. Los colores salen de la carátula de lo que suena. Pueden ir junto al espectro de barras y a Órbita; se apagan en Modo rendimiento.";
+                hint: "Con los colores de la carátula. Automático va cambiando con la música.";
+                Picker { width: min(200px, root.width * 0.42); model: root.visualizer-names; current-index: root.visualizer; selected => { root.setting-int("visualizer", self.current-index); } }
+            }
+            SettingRow {
+                title: "Difuminar el visualizador"; info: "La escena se dibuja a un tercio del tamaño y se amplía suavizada: queda como una luz de fondo, más tenue, y gasta todavía menos.";
+                opacity: root.visualizer > 0 ? 1 : 0.45;
+                Switch { enabled: root.visualizer > 0; checked: root.visualizer-soft; toggled(on) => { root.setting-bool("visualizer-soft", on); } }
+            }
+            SettingRow {
+                title: "Mostrar la carátula"; info: "Apagado: la pantalla completa queda con el título, los controles y, detrás, el visualizador.";
+                hint: "Apágalo para dejarle todo el espacio al visualizador.";
+                Switch { checked: root.big-cover; toggled(on) => { root.setting-bool("big-cover", on); } }
+            }
+            SettingRow {
+                title: root.desktop ? "Al no mover el mouse" : "Al no tocar la pantalla";
+                info: (root.desktop ? "A los 3 segundos sin mover el mouse. " : "A los 3 segundos sin tocar la pantalla. ") + "Sin controles: se desvanecen la barra de progreso, los botones y la lista. Solo visuales: también la carátula y el título; si la letra está encendida, se queda. Todo vuelve " + (root.desktop ? "al mover el mouse." : "con un toque.");
+                hint: "Qué se queda en pantalla mientras suena la música.";
+                Picker { width: min(200px, root.width * 0.42); model: ["Dejar todo", "Sin controles", "Solo visuales"]; current-index: root.big-rest; selected => { root.setting-int("big-rest", self.current-index); } }
+            }
+            SettingRow {
+                title: "Espectro difuminado"; info: "Fuera de foco, como un resplandor detrás de la música. Apagado: barras nítidas.";
+                hint: "En pantalla completa: un resplandor suave en lugar de barras nítidas.";
+                opacity: root.spectrum ? 1 : 0.45;
+                Switch { enabled: root.spectrum; checked: root.spectrum-soft; toggled(on) => { root.setting-bool("spectrum-soft", on); } }
+            }
+            SettingRow {
+                title: "Girar la carátula en pantalla completa"; info: root.desktop ? "En la vista de pantalla completa (F11), la carátula grande gira como un disco mientras suena. El agujero central sigue el ajuste de Apariencia." : "En la vista de reproducción a pantalla completa, la carátula grande gira como un disco mientras suena.";
+                hint: "La carátula gira como un disco mientras suena. El agujero central se elige en Apariencia.";
+                Switch { checked: root.spin-big; toggled(on) => { root.setting-bool("spin-big", on); } }
+            }
+        }
+        if root.section == 3 && root.desktop: VerticalLayout {
+            PreviewCard {
+                caption: !root.island ? "La isla está apagada." : (root.island-movable ? "Pasa el mouse por la pantallita para abrirla. Puedes arrastrarla a donde quieras." : "Pasa el mouse por la pantallita para abrirla. Se queda en: " + root.island-positions[root.island-position] + ".");
+                IslandPreview {
+                    on: root.island;
+                    position: root.island-position;
+                    movable: root.island-movable;
+                    spectrum: root.spectrum && root.island-spectrum;
+                    cover: root.preview-cover;
+                    has-cover: root.preview-has-cover;
+                    title: root.preview-title;
+                }
+            }
+            spacing: 22px;
+            SettingsHead { title: "Isla dinámica"; }
+            SettingRow {
+                title: "Mostrar la isla dinámica";
+                hint: "Una píldora flotante siempre visible. Pasa el mouse encima para ver los controles.";
+                Switch { checked: root.island; toggled(on) => { root.setting-bool("island", on); } }
+            }
+            SettingRow {
+                title: "Posición";
+                hint: root.island-movable ? "Elegir una posición la devuelve a ese lugar." : "";
+                Picker { width: 180px; model: root.island-positions; current-index: root.island-position; selected => { root.setting-int("island-position", self.current-index); } }
+            }
+            SettingRow {
+                title: "Moverla con el mouse"; info: "Encendido: arrástrala desde cualquier parte de la píldora y queda donde la sueltes, también en otra pantalla. Apagado: se queda fija en la posición elegida.";
+                hint: root.island-movable ? "Arrástrala a donde quieras; recuerda el lugar." : "Fija en la posición elegida.";
+                Switch { checked: root.island-movable; toggled(on) => { root.setting-bool("island-movable", on); } }
+            }
+            SettingRow {
+                title: "Espectro al desplegarla"; info: "Al pasar el mouse por la isla, el espectro de la música se ve difuminado detrás de los controles. Necesita el espectro de audio encendido (Apariencia).";
+                opacity: root.spectrum ? 1 : 0.45;
+                Switch { enabled: root.spectrum; checked: root.island-spectrum; toggled(on) => { root.setting-bool("island-spectrum", on); } }
+            }
+            SettingRow {
+                title: "Ocultarla cuando no suena nada"; info: "La isla desaparece cuando no hay ninguna canción y vuelve sola al reproducir.";
+                Switch { checked: root.island-hide-idle; toggled(on) => { root.setting-bool("island-hide-idle", on); } }
+            }
+        }
+        if root.section == 4: VerticalLayout {
             spacing: 20px;
+            SettingRow {
+                title: "Notificaciones del sistema";
+                hint: "Con Koda a la vista no salen: basta la campana de Inicio, que lo guarda todo.";
+                Switch { checked: root.notices; toggled(on) => { root.setting-bool("notices", on); } }
+            }
+            if root.notices: SettingRow {
+                title: "Versiones nuevas de Koda";
+                hint: !root.update-auto ? "Para recibirlas, enciende «Buscar actualizaciones automáticamente» en Actualizaciones." : root.desktop ? "Una por versión, con Koda abierta o en la bandeja." : "Una por versión, también con Koda cerrada.";
+                Switch { checked: root.notices-updates; toggled(on) => { root.setting-bool("notices-updates", on); } }
+            }
+            if root.notices: SettingRow {
+                title: "Discos nuevos de tus artistas";
+                hint: "De los artistas que sigues. Koda los busca una vez al día mientras está abierta.";
+                Switch { checked: root.notices-albums; toggled(on) => { root.setting-bool("notices-albums", on); } }
+            }
+            if root.notices: SettingRow {
+                title: "Amigos y recomendaciones";
+                hint: "Quién quiere ser tu amigo y lo que te mandan. A cada uno lo puedes silenciar en Amigos.";
+                Switch { checked: root.notices-friends; toggled(on) => { root.setting-bool("notices-friends", on); } }
+            }
+            if root.notices: SettingRow {
+                title: "Invitaciones a escuchar juntos";
+                Switch { checked: root.notices-rooms; toggled(on) => { root.setting-bool("notices-rooms", on); } }
+            }
+            if root.notices: SettingRow {
+                title: "Sonido";
+                Switch { checked: root.notices-sound; toggled(on) => { root.setting-bool("notices-sound", on); } }
+            }
+            if root.notices && !root.desktop: SettingRow {
+                title: "Ocultar en la pantalla bloqueada";
+                hint: "Verás que hay un aviso, pero no de qué es.";
+                Switch { checked: root.notices-hide; toggled(on) => { root.setting-bool("notices-hide", on); } }
+            }
+            if root.notices: SettingRow {
+                title: "Horas de silencio";
+                hint: "Lo que llegue entonces te espera en la campana.";
+                Switch { checked: root.notices-quiet; toggled(on) => { root.setting-bool("notices-quiet", on); } }
+            }
+            if root.notices && root.notices-quiet: HorizontalLayout {
+                spacing: Space.sm;
+                alignment: start;
+                Text { text: "De"; color: Theme.muted; vertical-alignment: center; }
+                Picker { width: 100px; model: ["00:00", "01:00", "02:00", "03:00", "04:00", "05:00", "06:00", "07:00", "08:00", "09:00", "10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00", "17:00", "18:00", "19:00", "20:00", "21:00", "22:00", "23:00"]; current-index: root.notices-from; selected => { root.setting-int("notices-from", self.current-index); } }
+                Text { text: "a"; color: Theme.muted; vertical-alignment: center; }
+                Picker { width: 100px; model: ["00:00", "01:00", "02:00", "03:00", "04:00", "05:00", "06:00", "07:00", "08:00", "09:00", "10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00", "17:00", "18:00", "19:00", "20:00", "21:00", "22:00", "23:00"]; current-index: root.notices-to; selected => { root.setting-int("notices-to", self.current-index); } }
+            }
+        }
+        if root.section == 5: VerticalLayout {
+            spacing: 20px;
+            SettingsHead { title: "Control remoto"; }
             if !root.desktop: Flickable {
                 height: 34px;
                 content-width: max(self.width, sides.preferred-width);
@@ -5507,11 +6305,6 @@ component SettingsView inherits PageScroll {
                 hint: root.desktop ? "Deja que Koda en tu teléfono controle este equipo y sincronice listas, favoritos y estadísticas por Wi-Fi."
                     : "La música suena aquí y la manejas desde otros teléfonos con Koda en la misma Wi-Fi, uno o varios a la vez. Si pasa 15 minutos en pausa y sin uso, el teléfono vuelve a dormir para ahorrar batería.";
                 Switch { checked: root.connect-enabled; toggled(on) => { root.setting-bool("connect-enabled", on); } }
-            }
-            if root.desktop && root.connect-enabled: SettingRow {
-                title: "Conexión por cable USB (desarrolladores)";
-                hint: "Llega al teléfono por USB aunque una VPN o la Wi-Fi lo impidan. Requiere la depuración USB activada en el teléfono y adb (Android platform-tools) en este PC.";
-                Switch { checked: root.connect-usb; toggled(on) => { root.setting-bool("connect-usb", on); } }
             }
             if root.desktop || (root.host-side && root.connect-enabled): Rectangle {
                 border-radius: Radius.lg;
@@ -5647,119 +6440,73 @@ component SettingsView inherits PageScroll {
                     }
                 }
             }
-        }
-        if root.tab == 10: VerticalLayout {
-            spacing: 22px;
-            Rectangle {
-                border-radius: Radius.lg;
-                background: Theme.raised;
-                HorizontalLayout {
-                    padding: Space.lg;
-                    spacing: Space.lg;
-                    VerticalLayout {
-                        alignment: start;
-                        Face {
-                            size: 72px;
-                            name: root.profile-name;
-                            photo: Live.photo;
-                            has-photo: Live.has-photo;
-                            TouchArea { mouse-cursor: pointer; clicked => { Live.choose-photo(); } }
-                        }
-                    }
-                    VerticalLayout {
-                        spacing: Space.sm;
-                        horizontal-stretch: 1;
-                        Text { text: "Tu perfil"; color: Theme.text; font-size: Font.headline; font-weight: 700; }
-                        JamName { value: root.profile-name; phone: !root.desktop; hint: "Tu nombre"; ground: Theme.surface; renamed(text) => { root.profile-renamed(text); } }
-                        HorizontalLayout {
-                            spacing: Space.sm;
-                            alignment: start;
-                            Button { label: Live.has-photo ? "Cambiar foto" : "Poner foto"; ground: Theme.surface; clicked => { Live.choose-photo(); } }
-                            if Live.has-photo: Button { label: "Quitar"; ground: Theme.surface; clicked => { Live.remove-photo(); } }
-                        }
-                        Text { text: "Así te ven los demás cuando escuchan contigo. Se queda en este equipo hasta que entras en una sala."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
-                        HorizontalLayout {
-                            spacing: Space.md;
-                            Text { text: "Ver las reacciones y los mensajes de la sala"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
-                            VerticalLayout { alignment: center; Switch { checked: Live.shown; toggled(on) => { Live.shown-changed(on); } } }
-                        }
-                    }
-                }
-            }
-            SafeCard { phone: !root.desktop; scan => { root.scan(); } }
-            ytm-card := Rectangle {
-                property <bool> narrow: self.width < 520px;
-                border-radius: Radius.lg;
-                background: Theme.raised;
-                VerticalLayout {
-                    padding: Space.lg;
-                    spacing: Space.md;
-                    Text { text: "YouTube Music"; color: Theme.text; font-size: Font.headline; font-weight: 700; }
-                    Text {
-                        width: root.visible-width - 2 * Space.lg;
-                        text: root.ytm-status != "" ? root.ytm-status
-                            : "Trae a Koda tus listas y tus «Me gusta» de YouTube Music. Se mantienen al día solas.";
-                        color: root.ytm-connected && !root.ytm-busy ? Theme.accent : Theme.muted;
-                        wrap: word-wrap;
-                    }
-                    if !root.ytm-connected: HorizontalLayout {
-                        alignment: ytm-card.narrow ? stretch : start;
-                        Button {
-                            label: root.ytm-busy ? "Esperando a Google…" : "Conectar con Google";
-                            primary: true;
-                            enabled: !root.ytm-busy;
-                            clicked => { root.ytm-connect(); }
-                        }
-                    }
-                    if root.ytm-connected && !ytm-card.narrow: HorizontalLayout {
-                        spacing: Space.sm;
-                        alignment: start;
-                        Button { label: "Sincronizar ahora"; primary: true; enabled: !root.ytm-busy; clicked => { root.ytm-sync(); } }
-                        Button { label: "Desconectar"; enabled: !root.ytm-busy; clicked => { root.ytm-disconnect(); } }
-                    }
-                    if root.ytm-connected && ytm-card.narrow: VerticalLayout {
-                        spacing: Space.sm;
-                        Button { label: "Sincronizar ahora"; primary: true; enabled: !root.ytm-busy; clicked => { root.ytm-sync(); } }
-                        Button { label: "Desconectar"; enabled: !root.ytm-busy; clicked => { root.ytm-disconnect(); } }
-                    }
-                }
-            }
-            if root.ytm-connected && root.ytm-lists.length > 0: VerticalLayout {
-                spacing: 16px;
-                Text { text: "Listas de tu cuenta"; color: Theme.text; font-size: Font.headline; font-weight: 700; }
-                Text {
-                    x: 0;
-                    width: root.visible-width;
-                    text: "Elige cuáles traer a Koda. Las que parecen de vídeos (cursos, charlas…) empiezan desactivadas.";
-                    color: Theme.muted;
-                    font-size: Font.small;
-                    wrap: word-wrap;
-                }
-                for list in root.ytm-lists: SettingRow {
-                    title: list.name;
-                    hint: list.detail;
-                    Switch { checked: list.on; toggled(on) => { root.ytm-list-toggled(list.id, on); } }
-                }
-            }
-            Text {
-                x: 0;
-                width: root.visible-width;
-                text: "Se abre la página oficial de Google: escribes tu contraseña allí y Koda nunca la ve. Koda guarda solo la sesión, cifrada en este equipo, y la usa únicamente para leer tu biblioteca: las búsquedas y la reproducción siguen siendo anónimas.";
-                color: Theme.muted;
-                font-size: Font.small;
-                wrap: word-wrap;
-            }
-            Text {
-                x: 0;
-                width: root.visible-width;
-                text: "Las listas de YouTube Music se actualizan desde tu cuenta, así que no se editan en Koda. Si borras una aquí, no vuelve a aparecer. Al desconectar, tus listas se quedan en Koda.";
-                color: Theme.faint;
-                font-size: Font.small;
-                wrap: word-wrap;
+            fine-link := Advanced { visible: root.desktop && root.connect-enabled; height: self.visible ? self.preferred-height : 0px; }
+            if fine-link.open && root.desktop && root.connect-enabled: SettingRow {
+                title: "Conexión por cable USB (desarrolladores)";
+                hint: "Llega al teléfono por USB aunque una VPN o la Wi-Fi lo impidan. Requiere la depuración USB activada en el teléfono y adb (Android platform-tools) en este PC.";
+                Switch { checked: root.connect-usb; toggled(on) => { root.setting-bool("connect-usb", on); } }
             }
         }
-        if root.tab == 7: VerticalLayout {
+        if root.section == 5 && root.voice-available: VoiceSettings {
+            enabled: root.voice;
+            duck: root.voice-duck;
+            hotkey: root.voice-hotkey;
+            status: root.voice-status;
+            progress: root.voice-progress;
+            mics: root.voice-mics;
+            mic: root.voice-mic;
+            size: root.voice-size;
+            setting-bool(key, on) => { root.setting-bool(key, on); }
+            setting-int(key, v) => { root.setting-int(key, v); }
+        }
+        if root.section == 6: VerticalLayout {
             spacing: 22px;
+            SettingRow {
+                title: "Al abrir Koda";
+                info: "«Sorpréndeme» elige por ti: lo que sueles oír a esta hora, tus favoritos y canciones de tu biblioteca que aún no has escuchado.";
+                hint: "Ofrecer «Sorpréndeme» en Inicio, ponerlo directamente o nada.";
+                Picker { width: min(220px, root.width * 0.48); model: ["Ofrecer música", "Poner música", "Nada"]; current-index: root.start-music; selected => { root.setting-int("start-music", self.current-index); } }
+            }
+            if root.desktop: SettingRow {
+                title: "Abrir archivos de audio con Koda"; info: "Koda ya aparece en «Abrir con» y en el menú del Explorador («Añadir a la cola de Koda»). Para que el doble clic en una canción la abra en Koda, Windows pide que lo elijas tú: el botón abre Configuración › Aplicaciones predeterminadas en la página de Koda. Al abrir canciones, Koda vuelve al modo en que lo dejaste (normal o pantalla completa) y una segunda canción se suma a la misma ventana.";
+                hint: "Doble clic en una canción del Explorador y suena en Koda.";
+                Button { label: "Elegir en Windows"; clicked => { root.make-default(); } }
+            }
+            SettingRow {
+                title: "Estadísticas de escucha"; info: "Cuenta cuántas veces y cuánto tiempo escuchas cada canción (una escucha cuenta a los 30 segundos o a la mitad, si es corta) para la vista Estadísticas y las recomendaciones. Se guarda solo en tu equipo, unos 30 KB por cada mil escuchas.";
+                hint: "Veces, tiempo y frecuencia de cada canción, solo en tu equipo.";
+                Switch { checked: root.stats; toggled(on) => { root.setting-bool("stats", on); } }
+            }
+            SettingRow {
+                title: "Borrar historial de escucha";
+                hint: root.clear-armed ? "Pulsa otra vez para borrarlo todo. No se puede deshacer." : "Vacía las estadísticas. Tus canciones y listas no cambian.";
+                Button {
+                    label: root.clear-armed ? "Sí, borrar" : "Borrar";
+                    clicked => {
+                        if (root.clear-armed) {
+                            root.clear-armed = false;
+                            root.clear-history();
+                        } else {
+                            root.clear-armed = true;
+                        }
+                    }
+                }
+                Timer { interval: 4s; running: root.clear-armed; triggered => { root.clear-armed = false; } }
+            }
+            SettingRow {
+                title: "Guía de inicio";
+                hint: "Los cuatro pasos del primer día: tu nombre, tu música, el color y los avisos.";
+                VerticalLayout { alignment: center; Button { label: "Ver otra vez"; clicked => { Start.again(); } } }
+            }
+            if root.desktop: SettingRow {
+                title: "Reproducción en segundo plano"; info: "Cerrar la ventana no detiene la música. Para volver, haz clic en el icono de Koda junto al reloj de Windows; para salir del todo, usa Salir en su menú.";
+                hint: "Al cerrar la ventana la música sigue y la app queda en la bandeja del sistema.";
+                Switch { checked: root.background; toggled(on) => { root.setting-bool("background", on); } }
+            }
+        }
+        if root.section == 6: VerticalLayout {
+            spacing: 22px;
+            SettingsHead { title: "Actualizaciones"; }
             update-card := Rectangle {
                 property <bool> narrow: self.width < 520px;
                 border-radius: Radius.lg;
@@ -5852,479 +6599,6 @@ component SettingsView inherits PageScroll {
                 title: "Buscar actualizaciones automáticamente";
                 hint: "Koda mira de vez en cuando si hay una versión nueva. Nunca se actualiza sin preguntarte.";
                 Switch { checked: root.update-auto; toggled(on) => { root.setting-bool("update-auto", on); } }
-            }
-        }
-        if root.tab == 11: VerticalLayout {
-            spacing: 20px;
-            SettingRow {
-                title: "Notificaciones del sistema";
-                hint: "Con Koda a la vista no salen: basta la campana de Inicio, que lo guarda todo.";
-                Switch { checked: root.notices; toggled(on) => { root.setting-bool("notices", on); } }
-            }
-            if root.notices: SettingRow {
-                title: "Versiones nuevas de Koda";
-                hint: !root.update-auto ? "Para recibirlas, enciende «Buscar actualizaciones automáticamente» en Actualizaciones." : root.desktop ? "Una por versión, con Koda abierta o en la bandeja." : "Una por versión, también con Koda cerrada.";
-                Switch { checked: root.notices-updates; toggled(on) => { root.setting-bool("notices-updates", on); } }
-            }
-            if root.notices: SettingRow {
-                title: "Discos nuevos de tus artistas";
-                hint: "De los artistas que sigues. Koda los busca una vez al día mientras está abierta.";
-                Switch { checked: root.notices-albums; toggled(on) => { root.setting-bool("notices-albums", on); } }
-            }
-            if root.notices: SettingRow {
-                title: "Amigos y recomendaciones";
-                hint: "Quién quiere ser tu amigo y lo que te mandan. A cada uno lo puedes silenciar en Amigos.";
-                Switch { checked: root.notices-friends; toggled(on) => { root.setting-bool("notices-friends", on); } }
-            }
-            if root.notices: SettingRow {
-                title: "Invitaciones a escuchar juntos";
-                Switch { checked: root.notices-rooms; toggled(on) => { root.setting-bool("notices-rooms", on); } }
-            }
-            if root.notices: SettingRow {
-                title: "Sonido";
-                Switch { checked: root.notices-sound; toggled(on) => { root.setting-bool("notices-sound", on); } }
-            }
-            if root.notices && !root.desktop: SettingRow {
-                title: "Ocultar en la pantalla bloqueada";
-                hint: "Verás que hay un aviso, pero no de qué es.";
-                Switch { checked: root.notices-hide; toggled(on) => { root.setting-bool("notices-hide", on); } }
-            }
-            if root.notices: SettingRow {
-                title: "Horas de silencio";
-                hint: "Lo que llegue entonces te espera en la campana.";
-                Switch { checked: root.notices-quiet; toggled(on) => { root.setting-bool("notices-quiet", on); } }
-            }
-            if root.notices && root.notices-quiet: HorizontalLayout {
-                spacing: Space.sm;
-                alignment: start;
-                Text { text: "De"; color: Theme.muted; vertical-alignment: center; }
-                Picker { width: 100px; model: ["00:00", "01:00", "02:00", "03:00", "04:00", "05:00", "06:00", "07:00", "08:00", "09:00", "10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00", "17:00", "18:00", "19:00", "20:00", "21:00", "22:00", "23:00"]; current-index: root.notices-from; selected => { root.setting-int("notices-from", self.current-index); } }
-                Text { text: "a"; color: Theme.muted; vertical-alignment: center; }
-                Picker { width: 100px; model: ["00:00", "01:00", "02:00", "03:00", "04:00", "05:00", "06:00", "07:00", "08:00", "09:00", "10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00", "17:00", "18:00", "19:00", "20:00", "21:00", "22:00", "23:00"]; current-index: root.notices-to; selected => { root.setting-int("notices-to", self.current-index); } }
-            }
-        }
-        if root.tab == 6: VoiceSettings {
-            enabled: root.voice;
-            duck: root.voice-duck;
-            hotkey: root.voice-hotkey;
-            status: root.voice-status;
-            progress: root.voice-progress;
-            mics: root.voice-mics;
-            mic: root.voice-mic;
-            size: root.voice-size;
-            setting-bool(key, on) => { root.setting-bool(key, on); }
-            setting-int(key, v) => { root.setting-int(key, v); }
-        }
-        if root.tab == 0: VerticalLayout {
-            spacing: 22px;
-            SettingRow {
-                title: "Al abrir Koda";
-                info: "«Sorpréndeme» elige por ti: lo que sueles oír a esta hora, tus favoritos y canciones de tu biblioteca que aún no has escuchado.";
-                hint: "Ofrecer «Sorpréndeme» en Inicio, ponerlo directamente o nada.";
-                Picker { width: min(220px, root.width * 0.48); model: ["Ofrecer música", "Poner música", "Nada"]; current-index: root.start-music; selected => { root.setting-int("start-music", self.current-index); } }
-            }
-            if root.desktop: SettingRow {
-                title: "Abrir archivos de audio con Koda"; info: "Koda ya aparece en «Abrir con» y en el menú del Explorador («Añadir a la cola de Koda»). Para que el doble clic en una canción la abra en Koda, Windows pide que lo elijas tú: el botón abre Configuración › Aplicaciones predeterminadas en la página de Koda. Al abrir canciones, Koda vuelve al modo en que lo dejaste (normal o pantalla completa) y una segunda canción se suma a la misma ventana.";
-                hint: "Doble clic en una canción del Explorador y suena en Koda.";
-                Button { label: "Elegir en Windows"; clicked => { root.make-default(); } }
-            }
-            SettingRow {
-                title: "Estadísticas de escucha"; info: "Cuenta cuántas veces y cuánto tiempo escuchas cada canción (una escucha cuenta a los 30 segundos o a la mitad, si es corta) para la vista Estadísticas y las recomendaciones. Se guarda solo en tu equipo, unos 30 KB por cada mil escuchas.";
-                hint: "Veces, tiempo y frecuencia de cada canción, solo en tu equipo.";
-                Switch { checked: root.stats; toggled(on) => { root.setting-bool("stats", on); } }
-            }
-            SettingRow {
-                title: "Borrar historial de escucha";
-                hint: root.clear-armed ? "Pulsa otra vez para borrarlo todo. No se puede deshacer." : "Vacía las estadísticas. Tus canciones y listas no cambian.";
-                Button {
-                    label: root.clear-armed ? "Sí, borrar" : "Borrar";
-                    clicked => {
-                        if (root.clear-armed) {
-                            root.clear-armed = false;
-                            root.clear-history();
-                        } else {
-                            root.clear-armed = true;
-                        }
-                    }
-                }
-                Timer { interval: 4s; running: root.clear-armed; triggered => { root.clear-armed = false; } }
-            }
-            if root.desktop: SettingRow {
-                title: "Copia de seguridad"; info: "Un archivo con tus listas, tu historial, los artistas que sigues y los ajustes. No lleva tus canciones ni tus sesiones: las cuentas se conectan otra vez en el equipo nuevo. Antes de restaurar, Koda guarda lo que tenías en «antes-de-restaurar.koda», en su carpeta de datos.";
-                hint: "Listas, historial y ajustes en un archivo.";
-                HorizontalLayout {
-                    spacing: Space.sm;
-                    Button { label: "Guardar"; clicked => { root.backup(false); } }
-                    Button { label: "Restaurar"; clicked => { root.backup(true); } }
-                }
-            }
-            if root.desktop: SettingRow {
-                title: "Reproducción en segundo plano"; info: "Cerrar la ventana no detiene la música. Para volver, haz clic en el icono de Koda junto al reloj de Windows; para salir del todo, usa Salir en su menú.";
-                hint: "Al cerrar la ventana la música sigue y la app queda en la bandeja del sistema.";
-                Switch { checked: root.background; toggled(on) => { root.setting-bool("background", on); } }
-            }
-            SettingRow {
-                title: "Álbumes y artistas en YouTube Music"; info: "Con conexión, «Ir al álbum» e «Ir al artista» abren la página completa de YouTube Music (las canciones que ya tienes suenan desde tu disco). Sin conexión, o con esto apagado, se abre tu biblioteca. Siempre puedes cambiar con los botones «En tu biblioteca» y «En YouTube Music».";
-                hint: "Con conexión, «Ir al álbum» e «Ir al artista» muestran el álbum o artista completo.";
-                Switch { checked: root.open-online; toggled(on) => { root.setting-bool("open-online", on); } }
-            }
-            SettingRow {
-                title: "Saltar partes sin música"; info: "Algunos videos tienen intros habladas, escenas o silencio al final. Koda las salta usando las marcas de la comunidad SponsorBlock. Es privado: el servicio no sabe qué canción escuchas. Si retrocedes a una de esas partes, suena.";
-                hint: "En los videos de YouTube con partes habladas.";
-                Switch { checked: root.skip-talk; toggled(on) => { root.setting-bool("skip-talk", on); } }
-            }
-            SettingRow {
-                title: "Crossfade"; info: "Fundido entre canciones: la que termina baja mientras la siguiente sube. En 0 pasan una tras otra sin silencio (gapless), ideal para álbumes en vivo o mezclas.";
-                hint: "Fundido entre canciones. En 0 pasa sin pausa (gapless).";
-                Text { text: round(fade.value) + " s"; color: Theme.text; font-family: Font.mono; vertical-alignment: center; width: 36px; horizontal-alignment: right; }
-                fade := WheelSlider { width: min(160px, root.visible-width * 0.38); minimum: 0; maximum: 12; step: 1; fine-step: 1; value: root.crossfade; changed(v) => { root.setting-float("crossfade", round(v)); } }
-            }
-        }
-        if root.tab == 9: VerticalLayout {
-            spacing: 22px;
-            Text {
-                text: "Para escuchar con un DAC o auriculares de alta fidelidad. Si no sabes qué es esto, no necesitas cambiar nada aquí: Koda ya suena a la mejor calidad que permite tu equipo.";
-                color: Theme.muted;
-                font-size: Font.small;
-                wrap: word-wrap;
-            }
-            if root.desktop && root.output-devices.length > 0: SettingRow {
-                title: "Dispositivo de salida";
-                info: "Elige por qué altavoces, auriculares o DAC USB suena Koda. «Predeterminado del sistema» cambia solo cuando conectas audífonos en Windows.";
-                hint: "Altavoces, auriculares o DAC USB externo.";
-                Picker {
-                    width: min(260px, root.width * 0.48);
-                    model: root.output-devices;
-                    current-index: root.output-device;
-                    selected => { root.setting-int("output-device", self.current-index); }
-                }
-            }
-            if root.desktop: SettingRow {
-                title: "Recordar el sonido de cada salida";
-                info: "Los efectos se quedan con los auriculares o altavoces en los que los ajustaste. Al conectar otros, Koda pone los suyos, o deja los de ahora si es la primera vez.";
-                hint: "Efectos distintos para altavoces y auriculares, sin cambiarlos a mano.";
-                Switch { checked: root.sound-per-output; toggled(on) => { root.setting-bool("sound-per-output", on); } }
-            }
-            SettingRow {
-                title: "Salida directa al DAC (Bit-Perfect)";
-                info: "Con todos los efectos apagados, Koda entrega el audio sin tocarlo (ni volumen digital ni procesado) y pide al sistema la frecuencia original del archivo: 44,1, 48, 96 o 192 kHz. Útil con un DAC externo. Si enciendes un efecto, se procesa como siempre.";
-                hint: "Con los efectos apagados, el audio llega al DAC intacto y a su frecuencia original.";
-                Switch { checked: root.bit-perfect; toggled(on) => { root.setting-bool("bit-perfect", on); } }
-            }
-            SettingRow {
-                title: "Preferir Opus en YouTube"; info: "Opus y AAC son dos formas de comprimir el audio. Opus suele sonar un poco mejor al mismo tamaño; la diferencia es sutil. El formato real aparece junto al título de lo que suena.";
-                hint: "Opus suele tener mejor calidad por bit. Apagado usa AAC (M4A).";
-                Switch { checked: root.prefer-opus; toggled(on) => { root.setting-bool("opus", on); } }
-            }
-        }
-        if root.tab == 1: VerticalLayout {
-            spacing: 22px;
-            PreviewCard {
-                caption: root.spin-covers ? (root.spin-hole ? "La carátula gira como un disco, con el agujero del centro." : "La carátula gira como un disco, sin agujero.") : "La carátula se ve cuadrada y quieta. Enciende «Carátula giratoria» para verla girar.";
-                DiscPreview { cover: root.preview-cover; has-cover: root.preview-has-cover; spin: root.spin-covers; hole: root.spin-hole; }
-            }
-            SettingRow {
-                title: "Carátula giratoria"; info: "Como un disco de vinilo: gira mientras suena y se detiene al pausar.";
-                hint: root.desktop ? "La carátula de lo que suena gira como un disco, en la app y en la isla dinámica." : "La carátula de lo que suena gira como un disco mientras se reproduce.";
-                Switch { checked: root.spin-covers; toggled(on) => { root.setting-bool("spin", on); } }
-            }
-            SettingRow {
-                title: "Modo rendimiento"; info: "Útil en equipos modestos o con batería: quita solo animaciones decorativas. La barra de progreso y todo lo demás siguen funcionando igual.";
-                hint: "Quita las animaciones continuas: carátulas que giran, títulos que se desplazan y barritas que bailan. Útil en equipos modestos o con batería.";
-                Switch { checked: Perf.low; toggled(on) => { root.setting-bool("performance", on); } }
-            }
-            if root.desktop: SettingRow {
-                title: "Usar el color de énfasis de Windows";
-                hint: "Koda sigue el color que elegiste en Configuración de Windows > Personalización > Colores.";
-                Switch { checked: root.windows-accent; toggled(on) => { root.setting-bool("windows-accent", on); } }
-            }
-            VerticalLayout {
-                spacing: 10px;
-                opacity: root.windows-accent ? 0.4 : 1;
-                animate opacity { duration: Motion.fast; easing: Motion.ease-out; }
-                Text { text: "Color de la app"; color: Theme.text; font-weight: 600; }
-                Text { text: "El aguamarina de Koda y los colores de énfasis de Windows. Cada uno se ajusta para leerse bien sobre el fondo."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
-                Rectangle {
-                    // Columns from the page width, not `self.width`: the layout asks for this
-                    // height before it has given the grid its width, and a stale width made the
-                    // page shorter than its content (the last setting hid under the player bar).
-                    property <length> cell: 32px;
-                    property <int> per-row: max(6, min(13, floor(root.visible-width / self.cell)));
-                    width: self.per-row * self.cell;
-                    height: ceil(49 / self.per-row) * self.cell;
-                    for swatch[i] in [#2dd4bf, #ffb900, #ff8c00, #f7630c, #ca5010, #da3b01, #ef6950, #d13438, #ff4343, #e74856, #e81123, #ea005e, #c30052, #e3008c, #bf0077, #c239b3, #9a0089, #0078d7, #0063b1, #8e8cd8, #6b69d6, #8764b8, #744da9, #b146c2, #881798, #0099bc, #2d7d9a, #00b7c3, #038387, #00b294, #018574, #00cc6a, #10893e, #7a7574, #5d5a58, #68768a, #515c6b, #567c73, #486860, #498205, #107c10, #767676, #4c4a48, #69797e, #4a5459, #647c64, #525e54, #847545, #7e735f]: Rectangle {
-                        x: mod(i, parent.per-row) * parent.cell;
-                        y: floor(i / parent.per-row) * parent.cell;
-                        width: parent.cell - 6px;
-                        height: self.width;
-                        border-radius: 6px;
-                        background: swatch;
-                        border-width: swatch == root.app-color ? 3px : 0px;
-                        border-color: Theme.text;
-                        animate border-width { duration: Motion.fast; easing: Motion.ease-out; }
-                        TouchArea {
-                            enabled: !root.windows-accent;
-                            clicked => { root.set-app-color(swatch); }
-                        }
-                    }
-                }
-            }
-            SettingRow {
-                title: "Color de énfasis según la carátula"; info: "Toma el color más vivo de la portada que suena. Si la portada es en blanco y negro, usa el color de la app.";
-                hint: "Botones, barras y resaltados toman el color más vivo de la portada que suena.";
-                Switch { checked: root.adaptive-accent; toggled(on) => { root.setting-bool("adaptive-accent", on); } }
-            }
-            SettingRow {
-                title: "Mostrar el agujero central";
-                hint: "Con agujero se ve como un CD o vinilo; sin él, como un círculo que gira.";
-                opacity: root.spin-covers || root.spin-big ? 1 : 0.45;
-                Switch { enabled: root.spin-covers || root.spin-big; checked: root.spin-hole; toggled(on) => { root.setting-bool("spin-hole", on); } }
-            }
-        }
-        if root.tab == 3: VerticalLayout {
-            spacing: 22px;
-            StorageCard {
-                title: "Música guardada";
-                subtitle: root.save-folder;
-                usage: root.save-usage;
-                fill: root.save-fill;
-                limit: root.save-limit;
-                limit-options: root.limit-options;
-                limit-hint: "Al llegar al límite deja de guardar; nunca borra tu música.";
-                limit-changed(i) => { root.setting-int("save-limit", i); }
-                SettingRow {
-                    title: "Guardar lo que escucho de YouTube";
-                    hint: "Cada canción que termina de cargar se copia aquí, con etiquetas y carátula.";
-                    Switch { checked: root.auto-save; toggled(on) => { root.setting-bool("auto-save", on); } }
-                }
-                SettingRow {
-                    title: "Formato"; info: "MP3: lo abre cualquier reproductor o auto. M4A (AAC): buena calidad y compatible con dispositivos Apple. Opus: el audio tal como lo entrega YouTube, sin perder calidad, pero algunos reproductores antiguos no lo abren.";
-                    hint: "";
-                    Picker { width: min(220px, root.width * 0.48); model: root.save-formats; current-index: root.save-format; selected => { root.setting-int("save-format", self.current-index); } }
-                }
-            }
-            StorageCard {
-                title: "Caché";
-                subtitle: "Audio de YouTube ya escuchado y carátulas. Borrarla no toca tu música.";
-                usage: root.cache-usage;
-                fill: root.cache-fill;
-                limit: root.cache-limit;
-                limit-options: root.limit-options;
-                limit-hint: "Al llegar al límite se borra sola lo más antiguo.";
-                limit-changed(i) => { root.setting-int("cache-limit", i); }
-                HorizontalLayout {
-                    alignment: end;
-                    Button { label: "Borrar caché"; clicked => { root.clear-cache(); } }
-                }
-            }
-        }
-        if root.tab == 2: VerticalLayout {
-            PreviewCard {
-                caption: !root.island ? "La isla está apagada." : (root.island-movable ? "Pasa el mouse por la pantallita para abrirla. Puedes arrastrarla a donde quieras." : "Pasa el mouse por la pantallita para abrirla. Se queda en: " + root.island-positions[root.island-position] + ".");
-                IslandPreview {
-                    on: root.island;
-                    position: root.island-position;
-                    movable: root.island-movable;
-                    spectrum: root.spectrum && root.island-spectrum;
-                    cover: root.preview-cover;
-                    has-cover: root.preview-has-cover;
-                    title: root.preview-title;
-                }
-            }
-            spacing: 22px;
-            SettingRow {
-                title: "Mostrar la isla dinámica";
-                hint: "Una píldora flotante siempre visible. Pasa el mouse encima para ver los controles.";
-                Switch { checked: root.island; toggled(on) => { root.setting-bool("island", on); } }
-            }
-            SettingRow {
-                title: "Posición";
-                hint: root.island-movable ? "Elegir una posición la devuelve a ese lugar." : "";
-                Picker { width: 180px; model: root.island-positions; current-index: root.island-position; selected => { root.setting-int("island-position", self.current-index); } }
-            }
-            SettingRow {
-                title: "Moverla con el mouse"; info: "Encendido: arrástrala desde cualquier parte de la píldora y queda donde la sueltes, también en otra pantalla. Apagado: se queda fija en la posición elegida.";
-                hint: root.island-movable ? "Arrástrala a donde quieras; recuerda el lugar." : "Fija en la posición elegida.";
-                Switch { checked: root.island-movable; toggled(on) => { root.setting-bool("island-movable", on); } }
-            }
-            SettingRow {
-                title: "Espectro al desplegarla"; info: "Al pasar el mouse por la isla, el espectro de la música se ve difuminado detrás de los controles. Necesita el espectro de audio encendido (Apariencia).";
-                opacity: root.spectrum ? 1 : 0.45;
-                Switch { enabled: root.spectrum; checked: root.island-spectrum; toggled(on) => { root.setting-bool("island-spectrum", on); } }
-            }
-            SettingRow {
-                title: "Ocultarla cuando no suena nada"; info: "La isla desaparece cuando no hay ninguna canción y vuelve sola al reproducir.";
-                Switch { checked: root.island-hide-idle; toggled(on) => { root.setting-bool("island-hide-idle", on); } }
-            }
-        }
-        if root.tab == 5: VerticalLayout {
-            spacing: 22px;
-            // The preview is a landscape desktop screen in miniature: on a phone it only got in the way.
-            if root.desktop: PreviewCard {
-                caption: root.desktop ? "Así se verá con lo que elijas abajo. Pasa el mouse por la vista previa para ver los controles" + (root.big-rest > 0 ? " (se ocultan solos al no moverlo)." : ".") : "Así se verá con lo que elijas abajo.";
-                BigPreview {
-                    cover: root.preview-cover;
-                    has-cover: root.preview-has-cover;
-                    spectrum: root.spectrum;
-                    soft: root.spectrum-soft;
-                    spin: root.spin-big;
-                    hole: root.spin-hole;
-                    orbit: root.orbit;
-                    hide-controls: root.big-rest >= 1;
-                    hide-all: root.big-rest >= 2;
-                    show-cover: root.big-cover;
-                    layout: root.big-layout;
-                    visualizer: root.visualizer;
-                    visualizer-name: root.visualizer-names.length > root.visualizer ? root.visualizer-names[root.visualizer] : "";
-                    visualizer-soft: root.visualizer-soft;
-                }
-            }
-            Text {
-                text: root.desktop ? "La canción que suena a pantalla completa, con su carátula grande. Ábrela con F11, con el botón de la barra del reproductor o haciendo clic en la carátula; sal con Esc." : "La canción que suena a pantalla completa, con su carátula grande. Ábrela tocando la carátula del reproductor; sal con Atrás.";
-                color: Theme.muted;
-                font-size: Font.small;
-                wrap: word-wrap;
-            }
-            SettingRow {
-                title: "Espectro de audio"; info: root.desktop ? "Barras que siguen las frecuencias de la música, en pantalla completa (F11 o clic en la carátula) y al desplegar la isla. Solo se mueven mientras Koda reproduce. Usa un poco más de procesador; se apaga en Modo rendimiento." : "Barras que siguen las frecuencias de la música en pantalla completa. Solo se mueven mientras Koda reproduce y se apagan en Modo rendimiento.";
-                hint: "En pantalla completa, barras al ritmo de la música en el color de énfasis.";
-                Switch { checked: root.spectrum; toggled(on) => { root.setting-bool("spectrum", on); } }
-            }
-            // On a phone (narrow) Big Picture always stacks: the layout choice does nothing there.
-            if root.desktop: SettingRow {
-                title: "Distribución"; info: "Clásica: la carátula a la izquierda y, a su lado, el título, los controles y lo que viene después. Centrada: la carátula grande arriba y el título y los controles debajo. En ventanas angostas siempre se apila.";
-                hint: "Cómo se acomodan la carátula, el título y la cola.";
-                Picker { width: min(200px, root.width * 0.42); model: ["Clásica", "Centrada"]; current-index: root.big-layout; selected => { root.setting-int("big-layout", self.current-index); } }
-            }
-            SettingRow {
-                title: "Con la letra"; info: "Al lado: la carátula, los controles y la cola a la izquierda y la letra a la derecha. Karaoke: la letra en grande al centro, con una barra abajo con la carátula, los controles y la siguiente canción. La letra se enciende con el botón de letra arriba a la derecha de la pantalla completa.";
-                hint: "Cómo se ve la pantalla completa cuando muestras la letra.";
-                Picker { width: min(200px, root.width * 0.42); model: ["Al lado", "Karaoke"]; current-index: root.big-lyrics-layout; selected => { root.setting-int("big-lyrics-layout", self.current-index); } }
-            }
-            SettingRow {
-                title: "Visualizador"; info: "Escenas animadas a pantalla completa detrás de la carátula, dibujadas por la tarjeta gráfica (nítidas a cualquier tamaño y casi sin gastar procesador). Las primeras son los clásicos de VLC hechos de nuevo: Goom, Barras, Osciloscopio y Líquido (el estilo de projectM). Les siguen Nebulosa, Halo, Túnel, Horizonte, Warp, Caleidoscopio, Orbe, Plasma y Láseres. Automático cambia de escena cuando la música vuelve a entrar con fuerza. Los colores salen de la carátula de lo que suena. Pueden ir junto al espectro de barras y a Órbita; se apagan en Modo rendimiento.";
-                hint: "Con los colores de la carátula. Automático va cambiando con la música.";
-                Picker { width: min(200px, root.width * 0.42); model: root.visualizer-names; current-index: root.visualizer; selected => { root.setting-int("visualizer", self.current-index); } }
-            }
-            SettingRow {
-                title: "Difuminar el visualizador"; info: "La escena se dibuja a un tercio del tamaño y se amplía suavizada: queda como una luz de fondo, más tenue, y gasta todavía menos.";
-                opacity: root.visualizer > 0 ? 1 : 0.45;
-                Switch { enabled: root.visualizer > 0; checked: root.visualizer-soft; toggled(on) => { root.setting-bool("visualizer-soft", on); } }
-            }
-            SettingRow {
-                title: "Mostrar la carátula"; info: "Apagado: la pantalla completa queda con el título, los controles y, detrás, el visualizador.";
-                hint: "Apágalo para dejarle todo el espacio al visualizador.";
-                Switch { checked: root.big-cover; toggled(on) => { root.setting-bool("big-cover", on); } }
-            }
-            SettingRow {
-                title: root.desktop ? "Al no mover el mouse" : "Al no tocar la pantalla";
-                info: (root.desktop ? "A los 3 segundos sin mover el mouse. " : "A los 3 segundos sin tocar la pantalla. ") + "Sin controles: se desvanecen la barra de progreso, los botones y la lista. Solo visuales: también la carátula y el título; si la letra está encendida, se queda. Todo vuelve " + (root.desktop ? "al mover el mouse." : "con un toque.");
-                hint: "Qué se queda en pantalla mientras suena la música.";
-                Picker { width: min(200px, root.width * 0.42); model: ["Dejar todo", "Sin controles", "Solo visuales"]; current-index: root.big-rest; selected => { root.setting-int("big-rest", self.current-index); } }
-            }
-            SettingRow {
-                title: "Espectro difuminado"; info: "Fuera de foco, como un resplandor detrás de la música. Apagado: barras nítidas.";
-                hint: "En pantalla completa: un resplandor suave en lugar de barras nítidas.";
-                opacity: root.spectrum ? 1 : 0.45;
-                Switch { enabled: root.spectrum; checked: root.spectrum-soft; toggled(on) => { root.setting-bool("spectrum-soft", on); } }
-            }
-            SettingRow {
-                title: "Carátula giratoria"; info: root.desktop ? "En la vista de pantalla completa (F11), la carátula grande gira como un disco mientras suena. El agujero central sigue el ajuste de Apariencia." : "En la vista de reproducción a pantalla completa, la carátula grande gira como un disco mientras suena.";
-                hint: "La carátula gira como un disco mientras suena. El agujero central se elige en Apariencia.";
-                Switch { checked: root.spin-big; toggled(on) => { root.setting-bool("spin-big", on); } }
-            }
-        }
-        if root.tab == 4: VerticalLayout {
-            spacing: 16px;
-            if root.desktop && root.visible-width >= 520px: SettingRow {
-                title: "Carpetas de música";
-                hint: root.library-roots;
-                Button { label: "Volver a escanear"; clicked => { root.rescan(); } }
-                Button { label: "Añadir carpeta"; icon: @image-url("icons/plus.svg"); has-icon: true; clicked => { root.add-folder(); } }
-            }
-            if !root.desktop || root.visible-width < 520px: VerticalLayout {
-                spacing: Space.md;
-                Text { text: "Carpetas de música"; color: Theme.text; font-weight: 600; }
-                Text { text: root.library-roots; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
-                HorizontalLayout {
-                    spacing: Space.sm;
-                    alignment: start;
-                    Button { label: "Escanear"; primary: true; clicked => { root.rescan(); } }
-                    Button { label: root.desktop ? "Añadir carpeta" : "Detectar"; icon: @image-url("icons/plus.svg"); has-icon: true; clicked => { root.add-folder(); } }
-                }
-            }
-            Rectangle {
-                border-radius: Radius.lg;
-                background: Theme.raised;
-                VerticalLayout {
-                    padding: Space.lg;
-                    spacing: Space.md;
-                    Text { text: "Importar listas de reproducción"; color: Theme.text; font-size: Font.callout; font-weight: 600; }
-                    Text {
-                        text: root.desktop
-                            ? "Pega el enlace de una lista pública de YouTube Music o de Spotify para traerla a Koda sin iniciar sesión, o importa un archivo .M3U / .M3U8. Las canciones de Spotify suenan desde tu música si ya las tienes, y si no, desde YouTube Music."
-                            : "Pega el enlace de una lista pública de YouTube Music o de Spotify para traerla a Koda sin iniciar sesión. Las canciones de Spotify suenan desde tu música si ya las tienes, y si no, desde YouTube Music.";
-                        color: Theme.muted;
-                        font-size: Font.small;
-                        wrap: word-wrap;
-                    }
-                    if root.visible-width >= 440px: HorizontalLayout {
-                        spacing: Space.sm;
-                        Field {
-                            horizontal-stretch: 1;
-                            placeholder-text: "Enlace de YouTube Music o de Spotify";
-                            text <=> root.import-url-input;
-                            accepted(u) => { if (!root.import-busy && u != "") { root.import-playlist-url(u); } }
-                        }
-                        Button {
-                            label: root.import-busy ? "Importando…" : "Importar URL";
-                            primary: true;
-                            enabled: !root.import-busy && root.import-url-input != "";
-                            clicked => { root.import-playlist-url(root.import-url-input); }
-                        }
-                    }
-                    if root.visible-width < 440px: VerticalLayout {
-                        spacing: Space.sm;
-                        // The keyboard closes on importing: it covers the status line below.
-                        link := Field {
-                            placeholder-text: "Enlace de YouTube Music o de Spotify";
-                            text <=> root.import-url-input;
-                            accepted(u) => { if (!root.import-busy && u != "") { link.clear-focus(); root.import-playlist-url(u); } }
-                        }
-                        HorizontalLayout {
-                            alignment: start;
-                            Button {
-                                label: root.import-busy ? "Importando…" : "Importar URL";
-                                primary: true;
-                                enabled: !root.import-busy && root.import-url-input != "";
-                                clicked => { link.clear-focus(); root.import-playlist-url(root.import-url-input); }
-                            }
-                        }
-                    }
-                    if root.import-status != "": HorizontalLayout {
-                        spacing: Space.md;
-                        Text { horizontal-stretch: 1; text: root.import-status; color: root.import-busy ? Theme.accent : Theme.muted; wrap: word-wrap; vertical-alignment: center; }
-                        if root.import-stoppable: VerticalLayout {
-                            alignment: center;
-                            Button { label: "Detener"; clicked => { root.import-stop(); } }
-                        }
-                    }
-                    Text {
-                        text: "¿Tus «Me gusta» de Spotify? Esa lista no tiene enlace. En Spotify para PC, ábrela, selecciona todo con Ctrl+A, haz clic derecho → «Añadir a la playlist» → «Nueva playlist», y pega aquí el enlace de esa lista.";
-                        color: Theme.muted;
-                        font-size: Font.small;
-                        wrap: word-wrap;
-                    }
-                    if root.desktop: HorizontalLayout {
-                        alignment: start;
-                        Button {
-                            label: "Importar archivo M3U / M3U8";
-                            icon: @image-url("icons/folder-open.svg");
-                            has-icon: true;
-                            clicked => { root.import-playlist-file(); }
-                        }
-                    }
-                }
             }
         }
     }
@@ -7389,7 +7663,9 @@ export component AppWindow inherits Window {
     in property <string> now-badge;
 
     // Koda Connect (remote control + LAN sync)
-    in-out property <int> settings-tab: 0;
+    in-out property <int> settings-tab: -1;
+    /// Inside a section, on a narrow window: Back returns to the sections.
+    out property <bool> settings-inside: root.page == "settings" && root.tiny && root.settings-tab >= 0;
     in property <bool> set-connect-enabled;
     in property <bool> set-connect-usb;
     in property <string> connect-local-addr;
@@ -7855,15 +8131,15 @@ export component AppWindow inherits Window {
                     // Top bar
                     HorizontalLayout {
                         spacing: root.tiny ? Space.sm : 10px;
-                        if root.detail || root.page == "folders" || root.can-back: IconButton {
+                        if root.detail || root.page == "folders" || root.can-back || root.settings-inside: IconButton {
                             icon: root.page == "folders" && !root.detail ? @image-url("icons/arrow-up.svg") : @image-url("icons/arrow-left.svg");
                             size: root.touch ? 40px : 36px;
                             y: (parent.height - self.height) / 2;
-                            clicked => { root.back(); }
+                            clicked => { if (root.settings-inside) { root.settings-tab = -1; } else { root.back(); } }
                         }
                         if !root.detail && !(root.tiny && root.searchable && root.page == "youtube"): Text {
                             // "Buenas tardes" does not fit beside the search in a narrow window.
-                            text: root.in-library ? "Biblioteca" : root.page == "home" && Device.win-width < 460px ? "Inicio" : root.view-title;
+                            text: root.settings-inside ? Sections.name(Sections.of(root.settings-tab)) : root.in-library ? "Biblioteca" : root.page == "home" && Device.win-width < 460px ? "Inicio" : root.view-title;
                             min-width: min(self.preferred-width, root.tiny ? 96px : 120px);
                             color: Theme.text;
                             font-size: root.tiny ? Font.title-large : Font.display;
@@ -8147,137 +8423,148 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if root.page == "settings": SettingsView {
-                        tab <=> root.settings-tab;
-                        profile-name: root.jam-name;
-                        profile-renamed(text) => { root.jam-rename(text); }
+                    if root.page == "settings": HorizontalLayout {
                         vertical-stretch: 1;
-                        desktop: root.desktop;
-                        visualizer-available: root.visualizer-available;
-                        connect-enabled: root.set-connect-enabled;
-                        connect-usb: root.set-connect-usb;
-                        connect-local-addr: root.connect-local-addr;
-                        connect-pin: root.connect-pin;
-                        connect-code: root.connect-code;
-                        connect-has-code: root.connect-has-code;
-                        link(step) => { root.open-link(step); }
-                        scan => { root.jam-scan(); }
-                        connect-peers-text: root.connect-peers-text;
-                        connect-paired-name: root.connect-paired-name;
-                        connect-paired-addr: root.connect-paired-addr;
-                        connect-paired-phone: root.connect-paired-phone;
-                        connect-remote-active: root.connect-remote-active;
-                        connect-busy: root.connect-busy;
-                        volume: root.volume;
-                        connect-rotate-pin => { root.connect-rotate-pin(); }
-                        connect-revoke => { root.connect-revoke(); }
-                        connect-unpair => { root.connect-unpair(); }
-                        connect-set-remote(on) => { root.connect-set-remote(on); }
-                        connect-sync => { root.connect-sync(); }
-                        volume-changed(v) => { root.volume-changed(v); }
-                        voice-available: root.voice-available;
-                        background: root.set-background;
-                        island: root.set-island;
-                        island-hide-idle: root.set-island-hide-idle;
-                        island-position: root.set-island-position;
-                        island-positions: root.island-positions;
-                        island-movable: root.set-island-movable;
-                        spectrum: root.set-spectrum;
-                        spectrum-soft: root.set-spectrum-soft;
-                        spin-big: root.set-spin-big;
-                        orbit: root.set-orbit;
-                        big-rest: root.set-big-rest;
-                        start-music: root.set-start-music;
-                        skip-talk: root.set-skip-talk;
-                        sound-per-output: root.set-sound-per-output;
-                        big-cover: root.set-big-cover;
-                        stats: root.set-stats;
-                        preview-cover: root.now-cover;
-                        preview-has-cover: root.has-now-cover;
-                        preview-title: root.has-now ? root.now-title : "Tu canción";
-                        visualizer: root.set-visualizer;
-                        big-layout: root.set-big-layout;
-                        big-lyrics-layout: root.set-big-lyrics-layout;
-                        voice: root.set-voice;
-                        voice-duck: root.set-voice-duck;
-                        voice-hotkey: root.set-voice-hotkey;
-                        voice-status: root.voice-status;
-                        voice-progress: root.voice-progress;
-                        voice-mics: root.voice-mics;
-                        voice-mic: root.set-voice-mic;
-                        voice-size: root.voice-size;
-                        visualizer-soft: root.set-visualizer-soft;
-                        visualizer-names: root.visualizer-names;
-                        clear-history => { root.clear-history(); }
-                        backup(r) => { root.backup(r); }
-                        island-spectrum: root.set-island-spectrum;
-                        crossfade: root.set-crossfade;
-                        prefer-opus: root.prefer-opus;
-                        open-online: root.open-online;
-                        output-devices: root.output-devices;
-                        output-device: root.set-output-device;
-                        bit-perfect: root.set-bit-perfect;
-                        import-url-input <=> root.import-url-input;
-                        import-busy: root.import-busy;
-                        import-status: root.import-status;
-                        import-stoppable: root.import-stoppable;
-                        import-stop => { root.import-stop(); }
-                        import-playlist-file => { root.import-playlist-file(); }
-                        import-playlist-url(u) => { root.import-playlist-url(u); }
-                        library-roots: root.library-roots;
-                        spin-covers: Spin.enabled;
-                        spin-hole: Spin.hole;
-                        adaptive-accent: root.set-adaptive-accent;
-                        app-color: root.app-color;
-                        windows-accent: root.set-windows-accent;
-                        set-app-color(c) => { root.set-app-color(c); }
-                        auto-save: root.set-auto-save;
-                        save-format: root.set-save-format;
-                        save-formats: root.save-formats;
-                        save-folder: root.save-folder;
-                        cache-size: root.cache-size;
-                        clear-cache => { root.clear-cache(); }
-                        make-default => { root.make-default(); }
-                        cache-usage: root.cache-usage;
-                        cache-fill: root.cache-fill;
-                        cache-limit: root.cache-limit;
-                        save-usage: root.save-usage;
-                        save-fill: root.save-fill;
-                        save-limit: root.save-limit;
-                        limit-options: root.limit-options;
-                        setting-bool(k, v) => { root.setting-bool(k, v); }
-                        setting-int(k, v) => { root.setting-int(k, v); }
-                        setting-float(k, v) => { root.setting-float(k, v); }
-                        add-folder => { root.add-library-folder(); }
-                        rescan => { root.rescan(); }
-                        app-version: root.app-version;
-                        update-state: root.update-state;
-                        ytm-connected: root.ytm-connected;
-                        ytm-busy: root.ytm-busy;
-                        ytm-status: root.ytm-status;
-                        ytm-connect => { root.ytm-connect(); }
-                        ytm-disconnect => { root.ytm-disconnect(); }
-                        ytm-sync => { root.ytm-sync(); }
-                        ytm-lists: root.ytm-lists;
-                        ytm-list-toggled(id, on) => { root.ytm-list-toggled(id, on); }
-                        update-version: root.update-version;
-                        update-notes: root.update-notes;
-                        update-progress: root.update-progress;
-                        update-error: root.update-error;
-                        update-auto: root.set-update-auto;
-                        notices: root.notices;
-                        notices-updates: root.notices-updates;
-                        notices-albums: root.notices-albums;
-                        notices-friends: root.notices-friends;
-                        notices-rooms: root.notices-rooms;
-                        notices-sound: root.notices-sound;
-                        notices-hide: root.notices-hide;
-                        notices-quiet: root.notices-quiet;
-                        notices-from: root.notices-from;
-                        notices-to: root.notices-to;
-                        check-updates => { root.check-updates(); }
-                        download-update => { root.download-update(); }
-                        install-update => { root.install-update(); }
+                        spacing: Space.xxl;
+                        if !root.tiny || root.settings-tab < 0: SettingsNav {
+                            tab <=> root.settings-tab;
+                            narrow: root.tiny;
+                            max-width: root.tiny ? 100000px : 216px;
+                            min-width: root.tiny ? 50px : 216px;
+                        }
+                        if !root.tiny || root.settings-tab >= 0: SettingsView {
+                            titled: !root.tiny;
+                            tab <=> root.settings-tab;
+                            profile-name: root.jam-name;
+                            profile-renamed(text) => { root.jam-rename(text); }
+                            vertical-stretch: 1;
+                            desktop: root.desktop;
+                            visualizer-available: root.visualizer-available;
+                            connect-enabled: root.set-connect-enabled;
+                            connect-usb: root.set-connect-usb;
+                            connect-local-addr: root.connect-local-addr;
+                            connect-pin: root.connect-pin;
+                            connect-code: root.connect-code;
+                            connect-has-code: root.connect-has-code;
+                            link(step) => { root.open-link(step); }
+                            scan => { root.jam-scan(); }
+                            connect-peers-text: root.connect-peers-text;
+                            connect-paired-name: root.connect-paired-name;
+                            connect-paired-addr: root.connect-paired-addr;
+                            connect-paired-phone: root.connect-paired-phone;
+                            connect-remote-active: root.connect-remote-active;
+                            connect-busy: root.connect-busy;
+                            volume: root.volume;
+                            connect-rotate-pin => { root.connect-rotate-pin(); }
+                            connect-revoke => { root.connect-revoke(); }
+                            connect-unpair => { root.connect-unpair(); }
+                            connect-set-remote(on) => { root.connect-set-remote(on); }
+                            connect-sync => { root.connect-sync(); }
+                            volume-changed(v) => { root.volume-changed(v); }
+                            voice-available: root.voice-available;
+                            background: root.set-background;
+                            island: root.set-island;
+                            island-hide-idle: root.set-island-hide-idle;
+                            island-position: root.set-island-position;
+                            island-positions: root.island-positions;
+                            island-movable: root.set-island-movable;
+                            spectrum: root.set-spectrum;
+                            spectrum-soft: root.set-spectrum-soft;
+                            spin-big: root.set-spin-big;
+                            orbit: root.set-orbit;
+                            big-rest: root.set-big-rest;
+                            start-music: root.set-start-music;
+                            skip-talk: root.set-skip-talk;
+                            sound-per-output: root.set-sound-per-output;
+                            big-cover: root.set-big-cover;
+                            stats: root.set-stats;
+                            preview-cover: root.now-cover;
+                            preview-has-cover: root.has-now-cover;
+                            preview-title: root.has-now ? root.now-title : "Tu canción";
+                            visualizer: root.set-visualizer;
+                            big-layout: root.set-big-layout;
+                            big-lyrics-layout: root.set-big-lyrics-layout;
+                            voice: root.set-voice;
+                            voice-duck: root.set-voice-duck;
+                            voice-hotkey: root.set-voice-hotkey;
+                            voice-status: root.voice-status;
+                            voice-progress: root.voice-progress;
+                            voice-mics: root.voice-mics;
+                            voice-mic: root.set-voice-mic;
+                            voice-size: root.voice-size;
+                            visualizer-soft: root.set-visualizer-soft;
+                            visualizer-names: root.visualizer-names;
+                            clear-history => { root.clear-history(); }
+                            backup(r) => { root.backup(r); }
+                            island-spectrum: root.set-island-spectrum;
+                            crossfade: root.set-crossfade;
+                            prefer-opus: root.prefer-opus;
+                            open-online: root.open-online;
+                            output-devices: root.output-devices;
+                            output-device: root.set-output-device;
+                            bit-perfect: root.set-bit-perfect;
+                            import-url-input <=> root.import-url-input;
+                            import-busy: root.import-busy;
+                            import-status: root.import-status;
+                            import-stoppable: root.import-stoppable;
+                            import-stop => { root.import-stop(); }
+                            import-playlist-file => { root.import-playlist-file(); }
+                            import-playlist-url(u) => { root.import-playlist-url(u); }
+                            library-roots: root.library-roots;
+                            spin-covers: Spin.enabled;
+                            spin-hole: Spin.hole;
+                            adaptive-accent: root.set-adaptive-accent;
+                            app-color: root.app-color;
+                            windows-accent: root.set-windows-accent;
+                            set-app-color(c) => { root.set-app-color(c); }
+                            auto-save: root.set-auto-save;
+                            save-format: root.set-save-format;
+                            save-formats: root.save-formats;
+                            save-folder: root.save-folder;
+                            cache-size: root.cache-size;
+                            clear-cache => { root.clear-cache(); }
+                            make-default => { root.make-default(); }
+                            cache-usage: root.cache-usage;
+                            cache-fill: root.cache-fill;
+                            cache-limit: root.cache-limit;
+                            save-usage: root.save-usage;
+                            save-fill: root.save-fill;
+                            save-limit: root.save-limit;
+                            limit-options: root.limit-options;
+                            setting-bool(k, v) => { root.setting-bool(k, v); }
+                            setting-int(k, v) => { root.setting-int(k, v); }
+                            setting-float(k, v) => { root.setting-float(k, v); }
+                            add-folder => { root.add-library-folder(); }
+                            rescan => { root.rescan(); }
+                            app-version: root.app-version;
+                            update-state: root.update-state;
+                            ytm-connected: root.ytm-connected;
+                            ytm-busy: root.ytm-busy;
+                            ytm-status: root.ytm-status;
+                            ytm-connect => { root.ytm-connect(); }
+                            ytm-disconnect => { root.ytm-disconnect(); }
+                            ytm-sync => { root.ytm-sync(); }
+                            ytm-lists: root.ytm-lists;
+                            ytm-list-toggled(id, on) => { root.ytm-list-toggled(id, on); }
+                            update-version: root.update-version;
+                            update-notes: root.update-notes;
+                            update-progress: root.update-progress;
+                            update-error: root.update-error;
+                            update-auto: root.set-update-auto;
+                            notices: root.notices;
+                            notices-updates: root.notices-updates;
+                            notices-albums: root.notices-albums;
+                            notices-friends: root.notices-friends;
+                            notices-rooms: root.notices-rooms;
+                            notices-sound: root.notices-sound;
+                            notices-hide: root.notices-hide;
+                            notices-quiet: root.notices-quiet;
+                            notices-from: root.notices-from;
+                            notices-to: root.notices-to;
+                            check-updates => { root.check-updates(); }
+                            download-update => { root.download-update(); }
+                            install-update => { root.install-update(); }
+                        }
                     }
                     if root.page == "home" || root.page == "mood": HomeView {
                         can-recover: !Safe.on;
@@ -9483,7 +9770,7 @@ export component AppWindow inherits Window {
                     NavItem { icon: @image-url("icons/lyrics.svg"); label: "Letra"; selected: root.lyrics-open && !root.queue-open; clicked => { root.more-open = false; root.effects-open = false; root.queue-open = false; root.lyrics-open = true; root.lyrics-toggled(true); } }
                     NavItem { icon: @image-url("icons/sliders-horizontal.svg"); label: "Efectos"; selected: root.effects-open; clicked => { root.more-open = false; root.queue-open = false; root.effects-open = true; } }
                     if !root.connect-remote-active: NavItem { icon: @image-url("icons/timer.svg"); label: root.sleep-text != "" ? "Temporizador · " + root.sleep-text : "Temporizador y repetir tramo"; selected: root.sleep-text != "" || root.stretch-text != ""; clicked => { root.more-open = false; root.tools-open = true; } }
-                    NavItem { icon: @image-url("icons/gear-six.svg"); label: "Ajustes"; selected: root.page == "settings"; clicked => { root.go-tab("settings"); } }
+                    NavItem { icon: @image-url("icons/gear-six.svg"); label: "Ajustes"; selected: root.page == "settings"; clicked => { root.settings-tab = -1; root.go-tab("settings"); } }
                 }
             }
         }
@@ -9829,6 +10116,25 @@ export component AppWindow inherits Window {
             send(text) => { if (answering.to-room) { Live.writing = false; Live.talk(text); } else { Pals.reply(-1, text); } }
             cancel => { Pals.replying = false; Live.writing = false; }
         }
+    }
+    StartView {
+        width: 100%;
+        height: 100%;
+        desktop: root.desktop;
+        name: root.jam-name;
+        tint: root.app-color;
+        low: Perf.low;
+        ytm-connected: root.ytm-connected;
+        top: root.inset-top;
+        bottom: root.inset-bottom;
+        bringing: root.import-busy;
+        bring-status: root.import-status;
+        renamed(text) => { root.jam-rename(text); }
+        recover => { Safe.bringing = true; root.settings-tab = 10; if (root.panel-fills) { root.go-tab("settings"); } else { root.navigate("settings"); } }
+        ytm => { root.ytm-connect(); }
+        bring-link(link) => { root.import-playlist-url(link); }
+        set-color(c) => { root.set-app-color(c); }
+        set-low(on) => { root.setting-bool("performance", on); }
     }
     // What just happened ("Añadida a Mis favoritos"): over the page, so nothing moves to make room.
     toast := Rectangle {

@@ -11,8 +11,8 @@ use serde_json::{Map, Value};
 /// paths that mean nothing elsewhere: they stay out.
 const FILES: [&str; 5] = ["settings.json", "playlists.json", "history.jsonl", "artists.json", "artist-channels.json"];
 /// Settings that belong to this computer, not to the user.
-const OF_THIS_DEVICE: [&str; 12] = [
-    "library_roots", "last_dir", "output_device", "voice_mic", "island_custom", "mini_position", "connect_enabled", "connect_usb",
+const OF_THIS_DEVICE: [&str; 13] = [
+    "guide", "library_roots", "last_dir", "output_device", "voice_mic", "island_custom", "mini_position", "connect_enabled", "connect_usb",
     "update_skipped", "update_last_check", "ytm_last_sync", "last_output",
 ];
 const VERSION: u32 = 1;

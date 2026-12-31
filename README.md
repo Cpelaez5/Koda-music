@@ -45,6 +45,7 @@ Koda combina la inmediatez y ligereza de un reproductor de escritorio nativo (si
 
 - **Arranque instantáneo y consumo mínimo**: interfaz nativa renderizada con **Slint 1.18** a altos fotogramas por segundo y binario portable en Windows con el runtime de C++ enlazado estáticamente (sin instalador).
 - **Privacidad *local-first* sin cuentas obligatorias**: cero telemetría, cero rastreadores ocultos; tu biblioteca, favoritos, listas e historial se guardan únicamente en tus dispositivos, salvo que actives «Tu Koda».
+- **Fácil desde el primer minuto**: una guía de cuatro pasos deja Koda a tu gusto la primera vez, y los ajustes están en siete secciones con un buscador que entiende tus palabras («batería», «no molestar», «audífonos»).
 - **Tu Koda, para no perder nada**: si quieres, Koda guarda una copia de tus listas, estadísticas, artistas, ajustes y amigos para recuperarla en otro equipo. Se cifra antes de salir con una clave de 12 palabras que solo tienes tú: ni el servidor ni nadie más puede abrirla.
 - **Escuchar juntos por internet**: una sala que se abre con un enlace o un código QR, sin registrarse, con reacciones y mensajes que flotan mientras suena la música. Todos oyen lo mismo a la vez y lo que viaja va cifrado de extremo a extremo.
 - **Amigos, sin cuentas**: agrégalos con un enlace o un código QR, recomiéndales canciones, discos y listas, respóndeles con una reacción o unas palabras, e invítalos a tu sala. Lo que se mandan va cifrado de extremo a extremo y el servidor lo borra al entregarlo, o a los 30 días.
@@ -169,8 +170,8 @@ Descarga la última versión compilada automáticamente por GitHub Actions desde
 
 ### Vincular Koda Windows y Android con Koda Connect
 1. Conecta tu PC con Windows y tu teléfono Android a la **misma red Wi-Fi / LAN**.
-2. En **Koda para Windows**, abre **Ajustes → Control remoto**, activa **Permitir conexiones en red local** y consulta el **PIN de 6 dígitos**.
-3. En **Koda para Android**, abre **Más → Ajustes → Control remoto**, toca **Buscar en mi red**, introduce el PIN de 6 dígitos y pulsa **Vincular**.
+2. En **Koda para Windows**, abre **Ajustes → Dispositivos**, activa **Permitir control remoto en red local** y consulta el **PIN de 6 dígitos**.
+3. En **Koda para Android**, abre **Más → Ajustes → Dispositivos**, toca **Buscar en mi red**, introduce el PIN de 6 dígitos y pulsa **Vincular**.
 
 ---
 

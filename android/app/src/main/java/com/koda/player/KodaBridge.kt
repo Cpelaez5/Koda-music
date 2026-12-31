@@ -377,10 +377,13 @@ object KodaBridge {
     }
 
     @JvmStatic
-    fun requestAudioPermission() {
+    fun requestAudioPermission() = requestPermissions(true, true)
+
+    @JvmStatic
+    fun requestPermissions(music: Boolean, notices: Boolean) {
         val activity = activityRef?.get() ?: return
         activity.runOnUiThread {
-            activity.requestMediaAndNotificationPermissions()
+            activity.requestMediaAndNotificationPermissions(music, notices)
         }
     }
 

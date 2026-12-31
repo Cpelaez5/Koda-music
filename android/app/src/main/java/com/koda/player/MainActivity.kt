@@ -37,6 +37,12 @@ class MainActivity : NativeActivity() {
         KodaBridge.attachActivity(this)
         hadAudioPermission = KodaBridge.hasAudioPermission()
         super.onCreate(savedInstanceState)
+        // NativeActivity asks for STATE_UNSPECIFIED, whatever the manifest says: coming back from a
+        // permission dialog, Android then opened the keyboard over the page.
+        window.setSoftInputMode(
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        )
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -171,24 +177,24 @@ class MainActivity : NativeActivity() {
         }
     }
 
-    fun requestMediaAndNotificationPermissions() {
+    fun requestMediaAndNotificationPermissions(music: Boolean, notices: Boolean) {
         val missing = mutableListOf<String>()
         val audioPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             Manifest.permission.READ_MEDIA_AUDIO
         } else {
             Manifest.permission.READ_EXTERNAL_STORAGE
         }
-        if (ContextCompat.checkSelfPermission(this, audioPerm) != PackageManager.PERMISSION_GRANTED) {
+        if (music && ContextCompat.checkSelfPermission(this, audioPerm) != PackageManager.PERMISSION_GRANTED) {
             missing += audioPerm
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        if (notices && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 missing += Manifest.permission.POST_NOTIFICATIONS
             }
         }
         if (missing.isNotEmpty()) {
             ActivityCompat.requestPermissions(this, missing.toTypedArray(), REQ_MEDIA_PERMISSIONS)
-        } else {
+        } else if (music) {
             KodaBridge.safeOnLibraryPermissionGranted()
         }
     }

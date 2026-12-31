@@ -1014,7 +1014,7 @@ fn handle_tcp_connection(
             let resp = if may_pair() {
                 process_pair_request(&sec, &body)
             } else {
-                PairResponse::Error { message: "Abre en ese teléfono Ajustes › Control remoto, donde se ve el PIN, y vuelve a intentarlo".into() }
+                PairResponse::Error { message: "Abre en ese teléfono Ajustes › Dispositivos, donde se ve el PIN, y vuelve a intentarlo".into() }
             };
             write_http_json(&mut stream, 200, &resp)
         }
@@ -2240,7 +2240,7 @@ mod tests {
         )
         .unwrap();
         let addr = format!("127.0.0.1:{}", server.port());
-        assert!(pair_with_host(&addr, "654321", "Otro teléfono").unwrap_err().contains("Control remoto"));
+        assert!(pair_with_host(&addr, "654321", "Otro teléfono").unwrap_err().contains("Dispositivos"));
         open.store(true, Ordering::SeqCst);
         let target = pair_with_host(&addr, "654321", "Otro teléfono").unwrap();
         // Those already paired go on with the screen closed.
