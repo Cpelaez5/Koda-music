@@ -171,11 +171,12 @@ impl App {
         self.copies.trouble.clear();
         self.push_copy();
         self.settings.save();
+        let commons = self.commons_kept();
         let (lists, friends, last, server) = (self.lists_kept(), self.pals.book.for_another(), self.copies.note.print.clone(), jam_ui::server());
         later(
             move || {
                 let photo = std::fs::read(people::own_file()).ok().map(|b| B64.encode(b));
-                let contents = Contents { files: backup::text(&paths::config())?, friends, device: connect::default_device_name(), photo, lists };
+                let contents = Contents { files: backup::text(&paths::config())?, friends, device: connect::default_device_name(), photo, lists, commons };
                 let print = relay::hex(&relay::mac(key.bytes(), &serde_json::to_string(&contents).map_err(|e| e.to_string())?));
                 if print == last && !asked {
                     return Ok(print);
@@ -317,6 +318,7 @@ impl App {
         bundle.playlists = own;
         let mut counts = self.merge_sync_bundle(bundle);
         counts.playlists += self.lists_bring(contents.lists, shared);
+        self.commons_bring(contents.commons);
         let friends = self.pals_join(contents.friends);
         if let Some(photo) = contents.photo.filter(|_| !people::own_file().exists()).and_then(|p| B64.decode(p).ok()) {
             // Through the same door as any other picture: it is decoded and written again.

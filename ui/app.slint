@@ -292,6 +292,24 @@ export global Device {
 /// The user's lists, for the menus that can save a song in one.
 export global Mine {
     in property <[string]> lists;
+    /// What each one is, for `Marks`.
+    in property <[string]> kinds;
+}
+
+/// The icon that tells where a list comes from, the same one everywhere.
+global Marks {
+    pure public function icon(kind: string) -> image {
+        return kind == "favorites" ? @image-url("icons/heart-fill.svg")
+            : kind == "ytlist" || kind == "youtube" ? @image-url("icons/youtube-logo.svg")
+            : kind == "spotify" ? @image-url("icons/spotify-logo.svg")
+            : kind == "shared" ? @image-url("icons/users.svg")
+            : kind == "community" ? @image-url("icons/globe.svg")
+            : kind == "radio" ? @image-url("icons/radio.svg")
+            : @image-url("icons/playlist.svg");
+    }
+    pure public function has(kind: string) -> bool {
+        return kind == "mylist" || kind == "favorites" || kind == "ytlist" || kind == "youtube" || kind == "spotify" || kind == "shared" || kind == "community" || kind == "radio";
+    }
 }
 
 /// Clock for decorative motion: scrolling titles, the «now playing» bars, spinning covers and the
@@ -1754,7 +1772,7 @@ component ActionSheet {
                     if root.lists: SheetRow { label: "Volver"; icon: @image-url("icons/arrow-left.svg"); clicked => { root.lists = false; } }
                     if root.lists: SheetRow { label: "Nueva lista"; icon: @image-url("icons/menu/plus.svg"); clicked => { root.pick-playlist(-1); root.done(); } }
                     if root.lists: VerticalLayout {
-                        for name[p] in root.playlists: SheetRow { label: name; icon: @image-url("icons/menu/playlist.svg"); clicked => { root.pick-playlist(p); root.done(); } }
+                        for name[p] in root.playlists: SheetRow { label: name; icon: Marks.icon(Mine.kinds[p]); clicked => { root.pick-playlist(p); root.done(); } }
                     }
                     if !root.lists: VerticalLayout {
                       for item in root.items: VerticalLayout {
@@ -2194,7 +2212,7 @@ component TrackList inherits ListView {
                 }
                 if root.offer-download && !entry.local && !entry.downloaded: IconButton { icon: @image-url("icons/download-simple.svg"); size: 32px; glyph: 18px; clicked => { root.action(i, "download"); } }
             }
-            if root.touch && !entry.is-dir && root.offer-download && !entry.local && !entry.downloaded: VerticalLayout {
+            if root.touch && !entry.is-dir && root.offer-download && !entry.local && !entry.downloaded && (!entry.votable || root.width > 480px): VerticalLayout {
                 alignment: center;
                 IconButton {
                     icon: @image-url("icons/download-simple.svg");
@@ -2204,7 +2222,7 @@ component TrackList inherits ListView {
                 }
             }
             // The heart shows on hover (or always on touch), and stays (filled) on favourites.
-            if root.hearts && !root.arranging && !entry.is-dir && (root.touch || root.width > 380px || entry.favorite): VerticalLayout {
+            if root.hearts && !root.arranging && !entry.is-dir && (root.touch || root.width > 380px || entry.favorite) && (!entry.votable || !root.touch || root.width > 480px): VerticalLayout {
                 alignment: center;
                 HeartButton {
                     liked: entry.favorite;
@@ -2214,7 +2232,7 @@ component TrackList inherits ListView {
                     toggled => { root.action(i, "favorite"); }
                 }
             }
-            if root.in-queue && entry.votable: VerticalLayout {
+            if entry.votable && !root.arranging: VerticalLayout {
                 alignment: center;
                 VoteButton { votes: entry.votes; voted: entry.voted; toggled => { root.action(i, "vote"); } }
             }
@@ -2268,6 +2286,7 @@ component TrackList inherits ListView {
                 { id: "open-folder", label: "Abrir ubicación del archivo", icon: @image-url("icons/menu/folder-open.svg"), shown: !root.touch && entry.local && root.page == "folders" },
                 { id: "trash", label: "Enviar a la papelera", icon: @image-url("icons/menu/trash.svg"), shown: entry.local && root.page == "folders" },
                 { id: "delete", label: "Eliminar del disco…", icon: @image-url("icons/menu/x.svg"), shown: entry.local && root.page == "folders" },
+                { id: "vote-against", label: "No encaja aquí", icon: @image-url("icons/menu/arrow-down.svg"), shown: entry.votable && !root.in-queue },
                 { id: "remove", label: "Quitar de esta lista", icon: @image-url("icons/menu/x.svg"), shown: root.in-playlist },
             ];
             pick(id) => {
@@ -2283,7 +2302,7 @@ component CardTile inherits Rectangle {
     in property <[string]> playlists;
     /// One of the user's lists ("Tus listas"): its own menu.
     property <bool> is-list: root.card.kind == "favorites" || root.own-list;
-    property <bool> own-list: root.card.kind == "mylist" || root.card.kind == "ytlist";
+    property <bool> own-list: Marks.has(root.card.kind) && root.card.kind != "favorites" && root.card.kind != "radio";
     callback activate();
     callback action(string);
     callback add-to-playlist(int);
@@ -2317,7 +2336,7 @@ component CardTile inherits Rectangle {
                 }
                 VerticalLayout {
                     Text { text: root.card.title; color: Theme.text; font-weight: 600; overflow: elide; horizontal-alignment: root.card.round ? center : left; }
-                    Text { text: root.card.subtitle; color: Theme.muted; font-size: Font.small; overflow: elide; horizontal-alignment: root.card.round ? center : left; }
+                    HorizontalLayout { spacing: Space.xs; if Marks.has(root.card.kind): VerticalLayout { alignment: center; Icon { source: Marks.icon(root.card.kind); width: 14px; height: 14px; tint: Theme.muted; } } Text { horizontal-stretch: 1; vertical-alignment: center; text: root.card.subtitle; color: Theme.muted; font-size: Font.small; overflow: elide; horizontal-alignment: root.card.round ? center : left; } }
                 }
             }
         }
@@ -2341,7 +2360,7 @@ component CardTile inherits Rectangle {
                 { id: "pin", label: Device.touch ? "Mostrar en el menú Más" : "Anclar a la barra lateral", icon: @image-url("icons/menu/push-pin.svg"), shown: root.own-list && !root.card.on },
                 { id: "unpin", label: Device.touch ? "Quitar del menú Más" : "Quitar de la barra lateral", icon: @image-url("icons/menu/push-pin-slash.svg"), shown: root.own-list && root.card.on },
                 { id: "export", label: "Exportar M3U8", icon: @image-url("icons/menu/export.svg"), shown: root.is-list && !Device.touch },
-                { id: "delete", label: root.card.kind == "ytlist" ? "Quitar de Koda" : "Eliminar lista", icon: @image-url("icons/menu/trash.svg"), shown: root.own-list },
+                { id: "delete", label: root.card.kind == "shared" ? "Salir de la lista" : root.card.kind == "ytlist" || root.card.kind == "community" ? "Quitar de Koda" : "Eliminar lista", icon: @image-url("icons/menu/trash.svg"), shown: root.own-list },
             ];
             pick(id) => { if (id == "open") { root.activate(); } else { root.action(id); } }
             pick-playlist(p) => { root.add-to-playlist(p); }
@@ -2396,7 +2415,7 @@ component MediaTile inherits Rectangle {
             }
             VerticalLayout {
                 Text { text: root.card.title; color: Theme.text; font-weight: 600; font-size: Font.small; overflow: elide; horizontal-alignment: root.card.round ? center : left; }
-                Text { text: root.card.subtitle; color: Theme.muted; font-size: Font.micro; overflow: elide; horizontal-alignment: root.card.round ? center : left; }
+                HorizontalLayout { spacing: Space.xs; if Marks.has(root.card.kind): VerticalLayout { alignment: center; Icon { source: Marks.icon(root.card.kind); width: 14px; height: 14px; tint: Theme.muted; } } Text { horizontal-stretch: 1; vertical-alignment: center; text: root.card.subtitle; color: Theme.muted; font-size: Font.micro; overflow: elide; horizontal-alignment: root.card.round ? center : left; } }
             }
         }
         // Touch: the options as a full-width sheet (long press).
@@ -4747,6 +4766,177 @@ component ListCard inherits Rectangle {
                     alignment: end;
                     Button { label: "Volver"; ground: Theme.surface; clicked => { Lists.sure = 0; } }
                     Button { label: Lists.sure == 1 ? "Dejar de compartir" : Lists.sure == 2 ? "Salir" : Lists.sure == 4 ? "Quitar" : "Cambiar invitación"; primary: true; clicked => { Lists.act(Lists.sure == 4 ? Lists.out-id : "", Lists.sure == 4 ? "out" : Lists.sure == 1 ? "stop" : Lists.sure == 2 ? "leave" : "renew"); Lists.sure = 0; } }
+                }
+            }
+        }
+    }
+}
+
+/// Lists of the community: anyone with the link follows and feeds them (answered by community_ui.rs).
+export struct CommonSong { id: string, title: string, by: string }
+export struct CommonPerson { id: string, name: string, moderator: bool, barred: bool, songs: int }
+export global Commons {
+    in-out property <bool> open;
+    /// "offer": someone's, to follow. "make" and "edit": the form. "list": what it is and who is in it.
+    in-out property <string> mode;
+    /// Which of the lists are of the community, in the order of the side bar.
+    in property <[bool]> flags;
+    in-out property <string> name;
+    in-out property <string> about;
+    in-out property <bool> asks;
+    in property <image> image;
+    in property <bool> has-image;
+    in property <string> note;
+    in property <string> facts;
+    in property <bool> mine;
+    in property <bool> keeps;
+    in-out property <bool> busy;
+    in property <image> code;
+    /// Songs that wait for a yes, and who took part.
+    in property <[CommonSong]> asked;
+    in property <[CommonPerson]> people;
+    /// To be confirmed: 1 erasing it for everyone, 2 taking out `out-name` with all their songs.
+    in-out property <int> sure;
+    in-out property <string> out-id;
+    in-out property <string> out-name;
+    callback act(string, string);
+}
+
+component CommonCard inherits Rectangle {
+    in property <length> tallest;
+    property <bool> writing: Commons.mode == "make" || Commons.mode == "edit";
+    // Texts that wrap say how wide they are: inside another layout they would ask for one line.
+    property <length> line: root.width - 2 * Space.xl;
+    height: min(common-body.preferred-height, root.tallest);
+    border-radius: Radius.lg;
+    background: Theme.raised;
+    border-width: 1px;
+    border-color: Theme.line;
+    drop-shadow-blur: 40px;
+    drop-shadow-offset-y: 16px;
+    drop-shadow-color: #000000a0;
+    TouchArea { }
+    Flickable {
+        width: root.width;
+        height: root.height;
+        content-width: self.width;
+        content-height: common-body.preferred-height;
+        common-body := VerticalLayout {
+            width: root.width;
+            padding: Space.xl;
+            spacing: Space.lg;
+            LinkHead {
+                title: Commons.mode == "make" ? "Lista de la comunidad" : Commons.mode == "edit" ? "Editar la lista" : Commons.name;
+                back: Commons.mode == "edit";
+                go-back => { Commons.mode = "list"; }
+                close => { Commons.act("", "close"); }
+            }
+            if Commons.mode == "make": Text { width: root.line; text: "Cualquiera con el enlace podrá escucharla, votar y añadir canciones. Es pública: se verán su nombre, sus canciones y tu nombre."; color: Theme.muted; wrap: word-wrap; }
+            if root.writing: HorizontalLayout {
+                spacing: Space.md;
+                Cover { width: 88px; height: 88px; source: Commons.image; has-image: Commons.has-image; }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: Space.sm;
+                    Button { label: Commons.has-image ? "Cambiar imagen" : "Poner una imagen"; ground: Theme.surface; clicked => { Commons.act("", "image"); } }
+                    if Commons.has-image: Button { label: "Quitar imagen"; ground: transparent; clicked => { Commons.act("", "no-image"); } }
+                }
+            }
+            if root.writing: VerticalLayout {
+                spacing: Space.sm;
+                Text { text: "Nombre"; color: Theme.muted; font-size: Font.small; font-weight: 600; }
+                Field { ground: Theme.surface; touch: Device.touch; placeholder-text: "Por ejemplo, Verano en el sur"; init => { self.text = Commons.name; } edited(text) => { Commons.name = text; } }
+                Text { text: "Descripción, si quieres"; color: Theme.muted; font-size: Font.small; font-weight: 600; }
+                Field { ground: Theme.surface; touch: Device.touch; placeholder-text: "Qué canciones van aquí"; init => { self.text = Commons.about; } edited(text) => { Commons.about = text; } }
+            }
+            if root.writing: HorizontalLayout {
+                spacing: Space.md;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: "Revisar lo que añadan"; color: Theme.text; font-weight: 600; }
+                    Text { width: root.line - 40px - Space.md; text: "Las canciones de los demás esperan tu visto bueno."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                }
+                VerticalLayout { alignment: center; Switch { checked: Commons.asks; accessible-role: switch; accessible-label: "Revisar lo que añadan"; toggled(on) => { Commons.asks = on; } } }
+            }
+            if Commons.mode == "make" && Commons.note != "": Text { width: root.line; text: Commons.note; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+            if root.writing: HorizontalLayout {
+                spacing: Space.sm;
+                alignment: end;
+                Button { label: Commons.busy ? "Un momento…" : Commons.mode == "make" ? "Publicar" : "Guardar"; primary: true; enabled: !Commons.busy && Commons.name != ""; clicked => { Commons.act("", "save"); } }
+            }
+            if !root.writing: HorizontalLayout {
+                spacing: Space.md;
+                if Commons.has-image: Cover { width: 72px; height: 72px; source: Commons.image; has-image: true; }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 4px;
+                    if Commons.about != "": Text { width: root.line - (Commons.has-image ? 72px + Space.md : 0px); text: Commons.about; color: Theme.text; wrap: word-wrap; }
+                    Text { width: root.line - (Commons.has-image ? 72px + Space.md : 0px); text: Commons.facts; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+                }
+            }
+            if Commons.mode == "offer": Text { width: root.line; text: "Si la sigues, estará en tus listas y se actualizará sola. Podrás votar y añadir canciones."; color: Theme.muted; wrap: word-wrap; }
+            if Commons.mode == "offer": HorizontalLayout {
+                spacing: Space.sm;
+                alignment: end;
+                Button { label: "Ahora no"; ground: Theme.surface; clicked => { Commons.act("", "close"); } }
+                Button { label: "Seguir"; primary: true; clicked => { Commons.act("", "follow"); } }
+            }
+            if Commons.mode == "list" && Commons.sure == 0: VerticalLayout {
+                spacing: Space.lg;
+                if Commons.asked.length > 0: VerticalLayout {
+                    spacing: Space.sm;
+                    Text { text: "Esperan tu visto bueno"; color: Theme.text; font-weight: 700; }
+                    for song in Commons.asked: HorizontalLayout {
+                        height: 52px;
+                        spacing: Space.sm;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text { text: song.title; color: Theme.text; overflow: elide; }
+                            Text { text: song.by; color: Theme.muted; font-size: Font.small; overflow: elide; }
+                        }
+                        VerticalLayout { alignment: center; IconButton { icon: @image-url("icons/check.svg"); size: 40px; accessible-role: button; accessible-label: "Aceptar " + song.title; clicked => { Commons.act(song.id, "allow"); } } }
+                        VerticalLayout { alignment: center; IconButton { icon: @image-url("icons/x.svg"); size: 40px; accessible-role: button; accessible-label: "Rechazar " + song.title; clicked => { Commons.act(song.id, "remove"); } } }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Space.sm;
+                    Button { label: "Compartir"; primary: true; horizontal-stretch: 1; clicked => { Commons.act("", "share"); } }
+                    Button { label: "Copiar enlace"; ground: Theme.surface; horizontal-stretch: 1; clicked => { Commons.act("", "link"); } }
+                }
+                CodeCard { code: Commons.code; }
+                Text { width: root.line; text: "Para añadir una canción, elige «Guardar en una lista» en su menú."; color: Theme.muted; font-size: Font.small; horizontal-alignment: center; wrap: word-wrap; }
+                for person in Commons.people: HorizontalLayout {
+                    height: 48px;
+                    spacing: Space.sm;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text { text: person.name; color: person.barred ? Theme.muted : Theme.text; font-weight: 600; overflow: elide; }
+                        Text { text: person.barred ? "Fuera de la lista" : (person.moderator ? "Modera, " : "") + person.songs + (person.songs == 1 ? " canción" : " canciones"); color: Theme.muted; font-size: Font.small; overflow: elide; }
+                    }
+                    if Commons.mine && !person.barred: VerticalLayout { alignment: center; Button { label: person.moderator ? "Quitar permiso" : "Que modere"; ground: Theme.surface; clicked => { Commons.act(person.id, person.moderator ? "unmod" : "mod"); } } }
+                    if person.barred || Commons.mine || !person.moderator: VerticalLayout { alignment: center; Button { label: person.barred ? "Dejar volver" : "Expulsar"; ground: Theme.surface; clicked => {
+                        if (person.barred) { Commons.act(person.id, "unbar"); } else { Commons.out-id = person.id; Commons.out-name = person.name; Commons.sure = 2; }
+                    } } }
+                }
+                if Commons.mine: HorizontalLayout {
+                    spacing: Space.sm;
+                    Button { label: "Editar"; ground: transparent; horizontal-stretch: 1; clicked => { Commons.mode = "edit"; } }
+                    Button { label: "Cerrar la lista"; ground: transparent; horizontal-stretch: 1; clicked => { Commons.sure = 1; } }
+                }
+            }
+            if Commons.mode == "list" && Commons.sure > 0: VerticalLayout {
+                spacing: Space.lg;
+                Text { width: root.line; text: Commons.sure == 1 ? "Dejará de existir para todos y el enlace no servirá. Cada uno se queda con las canciones que tiene ahora." : Commons.out-name + " no podrá añadir ni votar, y sus canciones salen de la lista. Si después puede volver, sus canciones también."; color: Theme.text; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: Space.sm;
+                    alignment: end;
+                    Button { label: "Volver"; ground: Theme.surface; clicked => { Commons.sure = 0; } }
+                    Button { label: Commons.sure == 1 ? "Cerrar la lista" : "Expulsar"; primary: true; clicked => { Commons.act(Commons.out-id, Commons.sure == 1 ? "erase" : "bar"); Commons.sure = 0; } }
                 }
             }
         }
@@ -7544,6 +7734,10 @@ export component AppWindow inherits Window {
             // Whatever is on top closes first.
             if (event.text == Key.Escape && (Pals.replying || Live.writing)) { Pals.replying = false; Live.writing = false; return accept; }
             if (event.text == Key.Escape && Pals.giving) { Pals.cancel(); return accept; }
+            if (event.text == Key.Escape && Commons.open) {
+                if (Commons.sure != 0) { Commons.sure = 0; } else { Commons.act("", "close"); }
+                return accept;
+            }
             if (event.text == Key.Escape && Lists.open) {
                 if (Lists.sure != 0) { Lists.sure = 0; } else { Lists.act("", "close"); }
                 return accept;
@@ -7608,7 +7802,7 @@ export component AppWindow inherits Window {
                     for list[k] in root.pinned-lists: NavItem {
                         visible: k < nav.pin-slots;
                         height: k < nav.pin-slots ? 38px : 0px;
-                        icon: @image-url("icons/playlist.svg");
+                        icon: Marks.icon(Mine.kinds[list]);
                         label: root.playlist-names[list];
                         fold: root.fold;
                         selected: root.page == "playlist" && root.current-playlist == list;
@@ -7863,7 +8057,7 @@ export component AppWindow inherits Window {
                                     editing <=> root.playlist-renaming;
                                     committed(name) => { root.rename-playlist(name); }
                                 }
-                                Text { text: root.view-subtitle; color: Theme.muted; font-size: Font.small; overflow: elide; }
+                                HorizontalLayout { spacing: Space.xs; if root.page == "playlist": VerticalLayout { alignment: center; Icon { source: Marks.icon(Mine.kinds[root.current-playlist]); width: 14px; height: 14px; tint: Theme.muted; } } Text { horizontal-stretch: 1; text: root.view-subtitle; color: Theme.muted; font-size: Font.small; overflow: elide; } }
                             }
                         }
                         HorizontalLayout {
@@ -7872,6 +8066,7 @@ export component AppWindow inherits Window {
                             Button { label: "Reproducir"; icon: @image-url("icons/play.svg"); has-icon: true; primary: true; clicked => { root.play-all(false); } }
                             Button { label: ""; icon: @image-url("icons/shuffle.svg"); has-icon: true; clicked => { root.play-all(true); } }
                             if root.page == "playlist" && root.current-playlist > 0 && !root.current-playlist-linked: Button { label: ""; icon: @image-url("icons/users.svg"); has-icon: true; accessible-role: button; accessible-label: Lists.flags[root.current-playlist] ? "Lista compartida" : "Compartir la lista"; clicked => { Lists.act("", "sheet"); } }
+                            if root.page == "playlist" && Commons.flags[root.current-playlist]: Button { label: ""; icon: @image-url("icons/globe.svg"); has-icon: true; accessible-role: button; accessible-label: "Lista de la comunidad"; clicked => { Commons.act("", "sheet"); } }
                             if root.page == "playlist": Button {
                                 label: "";
                                 icon: @image-url("icons/dots-three.svg");
@@ -7919,7 +8114,7 @@ export component AppWindow inherits Window {
                                 editing <=> root.playlist-renaming;
                                 committed(name) => { root.rename-playlist(name); }
                             }
-                            Text { text: root.view-subtitle; color: Theme.muted; overflow: elide; }
+                            HorizontalLayout { spacing: 6px; if root.page == "playlist": VerticalLayout { alignment: center; Icon { source: Marks.icon(Mine.kinds[root.current-playlist]); width: 16px; height: 16px; tint: Theme.muted; } } Text { horizontal-stretch: 1; text: root.view-subtitle; color: Theme.muted; overflow: elide; } }
                             HorizontalLayout {
                                 spacing: Space.sm;
                                 alignment: start;
@@ -7927,6 +8122,7 @@ export component AppWindow inherits Window {
                                 Button { label: "Reproducir"; icon: @image-url("icons/play.svg"); has-icon: true; primary: true; clicked => { root.play-all(false); } }
                                 Button { label: root.bar-narrow ? "" : "Aleatorio"; icon: @image-url("icons/shuffle.svg"); has-icon: true; clicked => { root.play-all(true); } }
                                 if root.page == "playlist" && root.current-playlist > 0 && !root.current-playlist-linked: Button { label: root.bar-narrow ? "" : Lists.flags[root.current-playlist] ? "Compartida" : "Compartir"; icon: @image-url("icons/users.svg"); has-icon: true; clicked => { Lists.act("", "sheet"); } }
+                                if root.page == "playlist" && Commons.flags[root.current-playlist]: Button { label: root.bar-narrow ? "" : "Comunidad"; icon: @image-url("icons/globe.svg"); has-icon: true; accessible-role: button; accessible-label: "Lista de la comunidad"; clicked => { Commons.act("", "sheet"); } }
                                 if root.page == "playlist": Button {
                                     label: "";
                                     icon: @image-url("icons/dots-three.svg");
@@ -9228,7 +9424,8 @@ export component AppWindow inherits Window {
             { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: root.nav-is-list },
             { id: "recommend", label: "Compartir", icon: @image-url("icons/menu/export.svg"), shown: root.nav-is-list },
             { id: "radio", label: "Crear una radio", icon: @image-url("icons/menu/radio.svg"), shown: root.nav-is-list },
-            { id: "share-list", label: Lists.flags[root.nav-index] ? "Lista compartida" : "Editarla entre varios", icon: @image-url("icons/menu/link.svg"), shown: root.nav-is-list && root.nav-index > 0 && !root.playlist-linked[root.nav-index] },
+            { id: "share-list", label: Lists.flags[root.nav-index] ? "Lista compartida" : "Editarla entre varios", icon: @image-url("icons/menu/users.svg"), shown: root.nav-is-list && root.nav-index > 0 && !root.playlist-linked[root.nav-index] },
+            { id: "community", label: Commons.flags[root.nav-index] ? "Lista de la comunidad" : "Abrirla a la comunidad", icon: @image-url("icons/globe.svg"), shown: root.nav-is-list && (Commons.flags[root.nav-index] || !root.playlist-linked[root.nav-index]) && !Lists.flags[root.nav-index] },
             { id: "random", label: root.nav-kind == "albums" ? "Reproducir un álbum al azar" : root.nav-kind == "artists" ? "Reproducir un artista al azar" : "Reproducir un género al azar", icon: @image-url("icons/menu/shuffle.svg"), shown: root.nav-kind == "albums" || root.nav-kind == "artists" || root.nav-kind == "genres" },
             { id: "add-folder", label: "Añadir carpeta de música", icon: @image-url("icons/menu/plus.svg"), shown: root.nav-kind == "folders" },
             { id: "rescan", label: "Volver a escanear tu música", icon: @image-url("icons/menu/arrows-clockwise.svg"), shown: root.nav-kind == "folders" },
@@ -9595,6 +9792,19 @@ export component AppWindow inherits Window {
             y: (parent.height - self.height) / 2;
             name: root.jam-name;
             renamed(text) => { root.jam-rename(text); }
+        }
+    }
+    common := Rectangle {
+        opacity: Commons.open ? 1 : 0;
+        visible: self.opacity > 0.01;
+        animate opacity { duration: Commons.open ? 200ms : 140ms; easing: Motion.ease-out; }
+        background: #000000a0;
+        TouchArea { clicked => { Commons.act("", "close"); } }
+        if common.visible: CommonCard {
+            width: min(420px, parent.width - 32px);
+            tallest: parent.height - root.inset-top - root.inset-bottom - 32px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
         }
     }
     answering := Rectangle {

@@ -2,26 +2,22 @@
 const [code, ...rest] = location.hash.slice(1).split("&");
 const $ = (id) => document.getElementById(id);
 
-/** The name in the link. Anyone can write one, so it is only ever shown as plain text. */
-function inviter() {
-	const part = rest.find((p) => p.startsWith("n="))?.slice(2) ?? "";
-	if (!/^[\w-]{1,200}$/.test(part)) return "";
-	try {
-		const bytes = Uint8Array.from(atob(part.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
-		const name = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-		return [...name.replace(/[\p{C}]/gu, "")].slice(0, 32).join("").trim();
-	} catch {
-		return "";
-	}
-}
-
 if (/^[\w-]{20,64}$/.test(code)) {
-	const name = inviter();
-	const link = `jam#${[code, ...rest.filter((p) => /^n=[\w-]{1,200}$/.test(p))].join("&")}`;
+	const name = koda.text("n", 32);
+	const radio = koda.raw("r") === "1";
+	const link = `jam#${[code, ...rest.filter((p) => /^(r=1|n=[\w-]{1,200})$/.test(p))].join("&")}`;
+	koda.kind(radio ? "radio" : "users", radio ? "Radio" : "Escuchar juntos");
+	koda.cover();
 	if (name) {
-		$("title").textContent = `${name} te invita a escuchar música`;
+		$("title").textContent = radio ? `${name} te invita a su radio` : `${name} te invita a escuchar música`;
 		$("face").textContent = [...name][0].toUpperCase();
 		$("face").hidden = false;
+	}
+	if (radio) {
+		const title = koda.text("t", 60);
+		if (title) $("title").textContent = title;
+		else if (!name) $("title").textContent = "Te invitan a una radio";
+		$("text").textContent = `${title && name ? `${name} te invita a su radio. ` : ""}Ábrela en Koda y oye lo mismo que los demás, a la vez.`;
 	}
 	$("open").href = `koda://${link}`;
 	$("open").hidden = false;

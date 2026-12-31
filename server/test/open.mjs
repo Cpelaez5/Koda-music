@@ -35,6 +35,20 @@ let page = await see(ana);
 assert.equal(page.about.name, "Verano 2026");
 assert.deepEqual([page.role, (await see(boss)).role], [0, 2]);
 
+// Its picture, for the page of its link, and nothing where there is none.
+const cover = (to, init) => fetch(`${server}/open/${to}/cover`, init);
+assert.equal((await cover(list.address)).status, 404);
+assert.equal((await cover(made().address)).status, 404);
+assert.equal((await cover("../room")).status, 404);
+assert.equal((await cover(list.address, { method: "POST", body: "x" })).status, 405);
+const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), randomBytes(200)]);
+assert.equal(await status("PUT", boss, { name: "Verano 2026", about: "Para la playa", image: jpeg.toString("base64") }), 200);
+const seen = await cover(list.address, { headers: { "X-Koda-Owner": list.owner } });
+assert.equal(seen.headers.get("Content-Type"), "image/jpeg");
+assert.deepEqual(Buffer.from(await seen.arrayBuffer()), jpeg);
+assert.equal(await status("PUT", boss, { name: "Verano 2026", about: "Para la playa", image: "" }), 200);
+assert.equal((await cover(list.address)).status, 404);
+
 // Anyone feeds it. Nothing twice, and only what looks like a song.
 const [a, b, c] = [song(), song(), song()];
 assert.equal((await act(ana, { do: "add", ids: [a, b, a], name: "Ana" })).added, 2);

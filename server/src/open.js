@@ -26,6 +26,14 @@ const IMAGE = /^\/9j\/[A-Za-z0-9+/]+={0,2}$/;
 const HERE = 0, WAITING = 1, OUT = 2, SWEPT = 3, TAKEN = 4;
 
 /** What is wrong is refused here, without waking (or creating) the list. */
+/** The picture of a list, for the page of its link: the only thing a web page may ask for. */
+export async function toCover(request, env, address) {
+	if (request.method !== "GET") return new Response("What?", { status: 405 });
+	const ip = request.headers.get("CF-Connecting-IP") ?? "";
+	if (env.LISTS_PACE && !(await env.LISTS_PACE.limit({ key: `open ${ip}` })).success) return new Response("Later", { status: 429 });
+	return env.OPENS.getByName(address).fetch(new Request(request.url, { headers: { "X-Cover": "1" } }));
+}
+
 export async function toOpen(request, env, address) {
 	if (request.headers.has("Origin")) return new Response("No", { status: 403 });
 	if (!["GET", "POST", "PUT", "DELETE"].includes(request.method)) return new Response("What?", { status: 405 });
@@ -67,6 +75,13 @@ export class Open extends DurableObject {
 	}
 
 	async fetch(request) {
+		if (request.headers.get("X-Cover") === "1") {
+			const image = this.built() ? this.sql.exec("SELECT image FROM facts").one().image : "";
+			if (!image) return new Response("None", { status: 404 });
+			return new Response(Uint8Array.from(atob(image), (c) => c.charCodeAt(0)), {
+				headers: { "Content-Type": "image/jpeg", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'", "Cross-Origin-Resource-Policy": "cross-origin", "Cache-Control": "public, max-age=600" },
+			});
+		}
 		const now = Date.now();
 		const owner = request.headers.get("X-Owner") === "1";
 		const who = request.headers.get("X-Who");

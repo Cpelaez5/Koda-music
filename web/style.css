@@ -85,6 +85,14 @@ footer nav{display:flex;flex-wrap:wrap;gap:.25rem 1.5rem}footer nav a{padding:.5
 .invite .face{width:72px;height:72px;border-radius:50%;display:grid;place-items:center;background:var(--line);color:var(--text);font-size:2rem;font-weight:700}
 .invite .face[hidden]{display:none}
 .invite .face:not([hidden])+.logo{width:44px;margin-left:-18px;border-radius:12px;box-shadow:0 0 0 5px var(--bg)}
+.invite .cover{width:min(15rem,60vw);aspect-ratio:1;object-fit:cover;border-radius:1.25rem;background:var(--raised)}
+.invite .cover[hidden],.invite .kind[hidden]{display:none}
+.invite .who.has-cover{position:relative;width:fit-content;margin-bottom:2.25rem}
+.invite .who.has-cover .logo,.invite .who.has-cover .face{position:absolute;bottom:-14px;width:52px;height:52px;margin:0;font-size:1.4rem;box-shadow:0 0 0 5px var(--bg)}
+.invite .who.has-cover .logo{right:-14px;border-radius:14px}
+.invite .who.has-cover .face{left:-14px}
+.invite .kind{display:flex;align-items:center;gap:.5rem;margin:0 0 .7rem;font-weight:600;color:var(--accent)}
+.invite .kind i{width:1.35rem;height:1.35rem;background:currentColor;-webkit-mask:var(--icon) center/contain no-repeat;mask:var(--icon) center/contain no-repeat}
 .invite h1{overflow-wrap:anywhere}
 .invite h1{font-size:clamp(2.1rem,8vw,3rem)}
 .invite p{color:var(--muted);margin:1.1rem 0 1.75rem}

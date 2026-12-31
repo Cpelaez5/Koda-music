@@ -752,7 +752,7 @@ impl App {
                 }
                 if action == "save" {
                     let id = playlists::next_id(&self.playlists);
-                    self.playlists.push(Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id, name, items: tracks.iter().map(Track::to_item).collect(), origin: None });
+                    self.playlists.push(Playlist { community: None, brought: None, shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id, name, items: tracks.iter().map(Track::to_item).collect(), origin: None });
                     self.save_playlists();
                     self.uncover();
                     self.go(View::Playlist(id));

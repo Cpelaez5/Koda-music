@@ -99,6 +99,14 @@ pub enum Act {
     Moderator(String, bool),
 }
 
+/// What a copy of «Tu Koda» keeps of a list: with this one is the same person there again.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Kept {
+    address: String,
+    owner: Option<String>,
+    me: String,
+}
+
 /// The list as this device knows it.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Community {
@@ -196,6 +204,19 @@ impl Community {
 
     pub fn enter(address: String) -> Option<Self> {
         is_hex(&address, 32).then(|| Self::blank(address, None)).flatten()
+    }
+
+    pub fn kept(&self) -> Kept {
+        Kept { address: self.address.clone(), owner: self.owner.clone(), me: self.me.clone() }
+    }
+
+    pub fn back(kept: Kept) -> Option<Self> {
+        let mut list = Self::enter(kept.address)?;
+        if is_hex(&kept.me, 64) {
+            list.me = kept.me;
+        }
+        list.owner = kept.owner.filter(|o| is_hex(o, 64));
+        Some(list)
     }
 
     pub fn mine(&self) -> bool {
@@ -443,6 +464,19 @@ mod tests {
 
     fn order(songs: Vec<&Song>) -> Vec<u64> {
         songs.iter().map(|s| s.n).collect()
+    }
+
+    #[test]
+    fn a_copy_brings_back_the_same_person_and_nothing_made_up() {
+        let list = Community::start().unwrap();
+        let text = serde_json::to_string(&list.kept()).unwrap();
+        let back = Community::back(serde_json::from_str(&text).unwrap()).unwrap();
+        assert_eq!((&back.address, &back.owner, &back.me), (&list.address, &list.owner, &list.me));
+        assert!(back.mine());
+
+        let odd = Community::back(Kept { address: list.address.clone(), owner: Some("../x".into()), me: "corto".into() }).unwrap();
+        assert!(!odd.mine() && is_hex(&odd.me, 64));
+        assert!(Community::back(Kept { address: "../../box".into(), owner: None, me: list.me.clone() }).is_none());
     }
 
     #[test]

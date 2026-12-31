@@ -191,7 +191,7 @@ impl App {
             }
             None => {
                 let id = playlists::next_id(&self.playlists);
-                self.playlists.push(Playlist { shared: Some(me.into()), unavailable: Vec::new(), pinned: None, renamed: false, id, name, items, origin: None });
+                self.playlists.push(Playlist { community: None, brought: None, shared: Some(me.into()), unavailable: Vec::new(), pinned: None, renamed: false, id, name, items, origin: None });
             }
         }
         self.lists.all.insert(at, shared);
@@ -379,6 +379,8 @@ impl App {
     fn list_link(&self) -> Option<String> {
         let shared = self.lists.all.iter().find(|s| s.me == self.lists.open)?;
         let (code, name) = (shared.key.code(), self.settings.jam_name.trim());
+        let song = self.playlists.iter().find(|p| p.shared.as_ref() == Some(&shared.me)).and_then(|p| p.items.iter().find_map(|i| i.youtube_id()));
+        let code = format!("{code}{}", crate::share::dress(&shared.view().name, song));
         Some(if name.is_empty() { format!("{LINK}{code}") } else { format!("{LINK}{code}&n={}", B64_URL.encode(name)) })
     }
 

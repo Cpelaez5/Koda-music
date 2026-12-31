@@ -465,7 +465,8 @@ fn routed_ip() -> Option<Ipv4Addr> {
 pub fn sanitize_str(input: &str, max_chars: usize) -> String {
     input
         .chars()
-        .filter(|c| !c.is_control())
+        // Nor the invisible marks that turn a text around: a name must read as it was written.
+        .filter(|c| !c.is_control() && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
         .take(max_chars)
         .collect::<String>()
         .trim()
@@ -1880,6 +1881,8 @@ mod tests {
                 id: 1,
                 origin: None,
                 shared: None,
+                community: None,
+                brought: None,
                 name: "Mix\u{0007}".into(),
                 items: vec![
                     Item::Local {

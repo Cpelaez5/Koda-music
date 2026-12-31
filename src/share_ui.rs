@@ -83,7 +83,14 @@ impl App {
     }
 
     fn share_ready(&mut self, how: &str, gift: Gift) {
-        let Some(link) = gift.link() else { return self.notify("Esto no se puede compartir fuera de Koda".into()) };
+        let Some(mut link) = gift.link() else { return self.notify("Esto no se puede compartir fuera de Koda".into()) };
+        // An album or an artist is not a song: its cover goes by its own name, unless it makes the code hard to read.
+        if let (Gift::Page(..), Some(Word::Music { image: Some(url), .. })) = (&gift, &self.pals.gift) {
+            let art = share::dress_picture(url);
+            if link.len() + art.len() <= share::MAX_QR {
+                link.push_str(&art);
+            }
+        }
         let what = match &gift {
             Gift::Songs { name, by, .. } if !by.is_empty() => format!("«{name}», de {by}"),
             Gift::Songs { name, .. } | Gift::Page(_, name) => format!("«{name}»"),

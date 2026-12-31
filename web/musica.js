@@ -2,19 +2,6 @@
 const [first, ...rest] = location.hash.slice(1).split("&");
 const $ = (id) => document.getElementById(id);
 
-/** A name in the link. Anyone can write one, so it is only ever shown as plain text. */
-function named(key) {
-	const part = rest.find((p) => p.startsWith(`${key}=`))?.slice(2) ?? "";
-	if (!/^[\w-]{1,480}$/.test(part)) return "";
-	try {
-		const bytes = Uint8Array.from(atob(part.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
-		const name = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-		return [...name.replace(/[\p{C}]/gu, "")].slice(0, 80).join("").trim();
-	} catch {
-		return "";
-	}
-}
-
 /** Its page in YouTube Music, and what it is. Null when the link is cut or made up. */
 function shared() {
 	const [key, id = ""] = [first.slice(0, 1), first.slice(2)];
@@ -23,23 +10,25 @@ function shared() {
 	if (key === "s") {
 		const count = id.length / 11;
 		if (!Number.isInteger(count) || count > 100) return null;
-		if (count === 1) return { url: `${music}/watch?v=${id}`, text: "Te comparten una canción." };
+		if (count === 1) return { url: `${music}/watch?v=${id}`, text: "Te comparten una canción.", kind: ["music-note", "Canción"] };
 		// YouTube makes a list on the spot, of fifty at most.
-		return { url: `https://www.youtube.com/watch_videos?video_ids=${id.match(/.{11}/g).slice(0, 50).join(",")}`, text: `Te comparten una lista de ${count} canciones.`, label: count > 50 ? "Oír las 50 primeras en YouTube" : "Abrir en YouTube" };
+		return { url: `https://www.youtube.com/watch_videos?video_ids=${id.match(/.{11}/g).slice(0, 50).join(",")}`, text: `Te comparten una lista de ${count} canciones.`, kind: ["playlist", "Lista"], label: count > 50 ? "Oír las 50 primeras en YouTube" : "Abrir en YouTube" };
 	}
 	if (id.length > 120) return null;
-	if (key === "d") return { url: `${music}/browse/${id}`, text: "Te comparten un álbum." };
-	if (key === "r") return { url: `${music}/channel/${id}`, text: "Te comparten un artista." };
-	if (key === "l") return { url: `${music}/playlist?list=${id}`, text: "Te comparten una lista." };
+	if (key === "d") return { url: `${music}/browse/${id}`, text: "Te comparten un álbum.", kind: ["vinyl-record", "Álbum"] };
+	if (key === "r") return { url: `${music}/channel/${id}`, text: "Te comparten un artista.", kind: ["microphone-stage", "Artista"] };
+	if (key === "l") return { url: `${music}/playlist?list=${id}`, text: "Te comparten una lista.", kind: ["playlist", "Lista"] };
 	return null;
 }
 
 const it = shared();
 if (it) {
-	const [title, by] = [named("t"), named("a")];
+	const [title, by] = [koda.text("t", 80), koda.text("a", 80)];
 	const link = `musica#${[first, ...rest.filter((p) => /^[ta]=[\w-]{1,480}$/.test(p))].join("&")}`;
 	if (title) $("title").textContent = title;
 	$("text").textContent = by ? `De ${by}. ${it.text}` : it.text;
+	koda.kind(...it.kind);
+	koda.cover(null, first.startsWith("s=") ? first.slice(2, 13) : undefined);
 	$("open").href = `koda://${link}`;
 	$("other").href = it.url;
 	if (it.label) $("other").textContent = it.label;

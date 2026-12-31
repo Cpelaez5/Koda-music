@@ -17,6 +17,9 @@ pub const KINDS: u8 = 6;
 const KEPT: u32 = 512;
 const SENT: u32 = 96;
 const MAX_SENT: usize = 24 * 1024;
+/// The picture of a list. In base64 it stays under the 80 KB of the server.
+const COVER: u32 = 400;
+const MAX_COVER: usize = 56 * 1024;
 
 /// Said to everyone in the room, not only to whoever leads. Older versions ignore it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,7 +74,7 @@ pub fn own_file() -> PathBuf {
 
 /// Leaves the chosen picture square, small, upright and without its hidden data (place, date,
 /// camera): only its pixels are kept.
-pub fn keep(chosen: &Path, to: &Path) -> Result<(), String> {
+fn square(chosen: &Path, most: u32) -> Result<DynamicImage, String> {
     let unreadable = |_| "No se pudo leer esa imagen. Prueba con una JPG o PNG".to_string();
     let mut reader = ImageReader::open(chosen).map_err(|e| e.to_string())?.with_guessed_format().map_err(|e| e.to_string())?;
     let mut limits = Limits::default();
@@ -85,8 +88,28 @@ pub fn keep(chosen: &Path, to: &Path) -> Result<(), String> {
     }
     let side = picture.width().min(picture.height());
     let square = picture.crop_imm((picture.width() - side) / 2, (picture.height() - side) / 2, side, side);
-    let bytes = jpeg(&small(&square, KEPT.min(side)), 88)?;
-    std::fs::write(to, bytes).map_err(|e| e.to_string())
+    Ok(small(&square, most.min(side)))
+}
+
+pub fn keep(chosen: &Path, to: &Path) -> Result<(), String> {
+    std::fs::write(to, jpeg(&square(chosen, KEPT)?, 88)?).map_err(|e| e.to_string())
+}
+
+/// A picture for a list of the community, as it is sent.
+pub fn cover(chosen: &Path) -> Result<String, String> {
+    let picture = square(chosen, COVER)?;
+    for quality in [82, 65, 45, 25] {
+        let bytes = jpeg(&picture, quality)?;
+        if bytes.len() <= MAX_COVER {
+            return Ok(B64.encode(bytes));
+        }
+    }
+    Err("Esa imagen pesa demasiado. Prueba con otra".into())
+}
+
+/// One that arrived, with the same care as a face.
+pub fn read_cover(cover: &str) -> Option<RgbaImage> {
+    read_jpeg(cover, MAX_COVER, COVER)
 }
 
 fn small(picture: &DynamicImage, side: u32) -> DynamicImage {
@@ -114,10 +137,14 @@ pub fn own_face(file: &Path) -> String {
 
 /// A picture that arrived. Never opened as anything but a small JPEG.
 pub fn read_face(face: &str) -> Option<RgbaImage> {
-    let bytes = B64.decode(face).ok().filter(|b| b.len() <= MAX_SENT)?;
+    read_jpeg(face, MAX_SENT, 256)
+}
+
+fn read_jpeg(text: &str, most: usize, side: u32) -> Option<RgbaImage> {
+    let bytes = B64.decode(text).ok().filter(|b| b.len() <= most)?;
     let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Jpeg);
     let mut limits = Limits::default();
-    (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(256), Some(256), Some(1 << 20));
+    (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(side), Some(side), Some(4 << 20));
     reader.limits(limits);
     Some(reader.decode().ok()?.to_rgba8())
 }

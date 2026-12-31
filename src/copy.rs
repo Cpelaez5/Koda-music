@@ -122,6 +122,9 @@ pub struct Contents {
     pub photo: Option<String>,
     /// The keys of the lists shared with friends.
     pub lists: Vec<crate::shared_ui::Kept>,
+    /// Those of the community lists.
+    #[serde(default)]
+    pub commons: Vec<crate::community::Kept>,
 }
 
 pub fn pack(key: &Key, contents: &Contents) -> Result<String, String> {

@@ -22,6 +22,12 @@ fn cache_file(key: &str) -> PathBuf {
     cache_root().join(format!("{hash:016x}.png"))
 }
 
+/// Leaves a picture that is already here as the one of `key`.
+pub fn keep(key: &str, picture: &image::RgbaImage) {
+    let _ = std::fs::create_dir_all(cache_root());
+    let _ = image::imageops::resize(picture, SIZE, SIZE, image::imageops::FilterType::Triangle).save(cache_file(key));
+}
+
 /// The cached thumbnail file of `key`, once it has been made.
 pub fn cached_file(key: &str) -> Option<PathBuf> {
     Some(cache_file(key)).filter(|path| path.is_file())

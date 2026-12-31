@@ -995,7 +995,14 @@ impl App {
     /// The invitation, with the name this person chose, if any, so that the page can say who invites.
     /// The name goes after the `#` too: no server sees it.
     fn jam_link(&self) -> Option<String> {
-        Some(self.link_of(&self.jam_code()?))
+        let jam = self.jam.as_ref()?;
+        let code = self.jam_code()?;
+        if jam.is_radio() {
+            return Some(self.radio_link(&jam.invite.code()));
+        }
+        // With what sounds now: the page of the link shows its cover.
+        let song = self.index.and_then(|i| self.queue.get(i)).and_then(|t| self.track_to_remote_spec(t).yt_id);
+        Some(self.link_of(&format!("{code}{}", crate::share::dress("", song.as_deref()))))
     }
 
     fn link_of(&self, code: &str) -> String {
@@ -1004,7 +1011,14 @@ impl App {
     }
 
     pub(crate) fn radio_link(&self, code: &str) -> String {
-        self.link_of(&format!("{code}&r=1"))
+        let invite = Invite::parse(code);
+        let radio = self.radios.iter().find(|r| invite.is_some() && Invite::parse(&r.code) == invite);
+        let here = self.jam.as_ref().filter(|j| Some(&j.invite) == invite.as_ref());
+        let name = radio.map(|r| r.name.clone()).or_else(|| here.and_then(|j| j.room.radio.as_ref()).map(|r| r.name.clone())).unwrap_or_default();
+        let song = radio
+            .and_then(|r| r.pool.iter().find_map(|s| s.yt_id.clone()))
+            .or_else(|| here.and(self.index).and_then(|i| self.queue.get(i)).and_then(|t| self.track_to_remote_spec(t).yt_id));
+        self.link_of(&format!("{code}&r=1{}", crate::share::dress(&name, song.as_deref())))
     }
 
     pub(crate) fn jam_code(&self) -> Option<String> {
@@ -1035,7 +1049,7 @@ impl App {
 
     /// An invitation came from outside: it waits for a yes, since going in tells the others a name.
     pub(crate) fn jam_invited(&mut self, text: &str) -> bool {
-        if self.share_opened(text) || self.pals_invited(text) || self.list_invited(text) {
+        if self.share_opened(text) || self.pals_invited(text) || self.list_invited(text) || self.common_invited(text) {
             return true;
         }
         let Some(invite) = invitation(text) else { return false };
@@ -1330,6 +1344,7 @@ impl App {
     }
 
     pub(crate) fn choose_photo(&mut self) {
+        self.commons.picking = false;
         #[cfg(target_os = "android")]
         if let Err(error) = android::pick_picture() {
             self.notify(error);
@@ -1342,6 +1357,9 @@ impl App {
 
     /// `ours`: a copy made for this, to delete afterwards.
     pub(crate) fn photo_chosen(&mut self, file: PathBuf, ours: bool) {
+        if self.commons.picking {
+            return self.common_picture(file, ours);
+        }
         // A phone's photo takes a moment to read.
         std::thread::spawn(move || {
             let kept = people::keep(&file, &people::own_file());

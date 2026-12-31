@@ -6,13 +6,15 @@
 <title>Música compartida desde Koda</title>
 <meta name="description" content="Ábrela en Koda o en YouTube Music.">
 <meta property="og:title" content="Música compartida desde Koda"><meta property="og:description" content="Ábrela en Koda o en YouTube Music.">
+<meta property="og:image" content="https://koda-player.pages.dev/img/enlace-musica.jpg"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta name="twitter:card" content="summary_large_image">
 <meta name="robots" content="noindex"><meta name="referrer" content="no-referrer"><meta name="theme-color" content="#0e0e11">
 <link rel="icon" href="/koda.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body class="invite">
 <main>
-<div class="who"><img class="logo" src="/koda.svg" alt="Koda"></div>
+<div class="who"><img class="cover" id="cover" alt="" referrerpolicy="no-referrer" hidden><img class="logo" src="/koda.svg" alt="Koda"></div>
+<p class="kind" id="kind" hidden><i></i><span></span></p>
 <h1 id="title">Te comparten música</h1>
 <p id="text">Escúchala en Koda, o en YouTube Music si aún no lo tienes.</p>
 <div id="actions">
@@ -21,6 +23,7 @@
 </div>
 <details id="help"><summary>¿No se abre en Koda?</summary><p>Necesitas la versión 0.5.0 o posterior. Si acabas de instalarla, abre Koda una vez y vuelve a pulsar el botón. También puedes copiar el enlace y pegarlo en el buscador de Koda.</p><button class="btn" id="copy" type="button">Copiar el enlace</button> <a class="btn" href="/#descargar">Descargar Koda</a></details>
 </main>
+<script src="/invite.js" defer></script>
 <script src="/musica.js" defer></script>
 </body>
 </html>

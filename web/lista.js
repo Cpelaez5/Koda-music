@@ -2,26 +2,19 @@
 const [code, ...rest] = location.hash.slice(1).split("&");
 const $ = (id) => document.getElementById(id);
 
-/** The name in the link. Anyone can write one, so it is only ever shown as plain text. */
-function inviter() {
-	const part = rest.find((p) => p.startsWith("n="))?.slice(2) ?? "";
-	if (!/^[\w-]{1,200}$/.test(part)) return "";
-	try {
-		const bytes = Uint8Array.from(atob(part.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
-		const name = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-		return [...name.replace(/[\p{C}]/gu, "")].slice(0, 32).join("").trim();
-	} catch {
-		return "";
-	}
-}
-
 if (/^[\w-]{43}$/.test(code)) {
-	const name = inviter();
+	const [name, title] = [koda.text("n", 32), koda.text("t", 60)];
+	koda.kind("users", "Lista compartida");
+	koda.cover();
 	const link = `lista#${[code, ...rest.filter((p) => /^n=[\w-]{1,200}$/.test(p))].join("&")}`;
 	if (name) {
 		$("title").textContent = `${name} te invita a una lista en Koda`;
 		$("face").textContent = [...name][0].toUpperCase();
 		$("face").hidden = false;
+	}
+	if (title) {
+		$("title").textContent = title;
+		if (name) $("text").textContent = `${name} te invita a esta lista. ${$("text").textContent}`;
 	}
 	$("open").href = `koda://${link}`;
 	$("open").hidden = false;

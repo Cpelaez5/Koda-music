@@ -26,9 +26,51 @@ pub struct Playlist {
     /// Edited with friends: the mark of its record (see `shared_ui`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<String>,
+    /// Of the community: its address (see `community_ui`). Koda refreshes it from there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community: Option<String>,
+    /// Copied once from another service, and the user's own since then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brought: Option<Service>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Service {
+    YouTube,
+    Spotify,
 }
 
 impl Playlist {
+    /// Which icon it carries (`Marks` in the UI), and its card's menu.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            _ if self.id == FAVORITES => "favorites",
+            Playlist { community: Some(_), .. } => "community",
+            Playlist { shared: Some(_), .. } => "shared",
+            Playlist { origin: Some(_), .. } => "ytlist",
+            Playlist { brought: Some(Service::YouTube), .. } => "youtube",
+            Playlist { brought: Some(Service::Spotify), .. } => "spotify",
+            _ => "mylist",
+        }
+    }
+
+    /// The same in words, next to the icon.
+    pub fn kind_name(&self) -> Option<&'static str> {
+        match self.kind() {
+            "community" => Some("Comunidad"),
+            "shared" => Some("Compartida"),
+            "ytlist" | "youtube" => Some("YouTube Music"),
+            "spotify" => Some("Spotify"),
+            _ => None,
+        }
+    }
+
+    /// It fills itself from somewhere else: its songs are not put in order nor taken out here.
+    pub fn follows(&self) -> bool {
+        self.origin.is_some() || self.community.is_some()
+    }
+
     /// In the side bar: "Mis favoritos" always; the user's own lists unless unpinned; lists that
     /// come from an account only when pinned (an account can bring many).
     pub fn is_pinned(&self) -> bool {
@@ -122,7 +164,7 @@ pub fn merge_linked(lists: &mut Vec<Playlist>, remote: Vec<LinkedList>) -> Linke
             }
             None => {
                 let id = next_id(lists);
-                lists.push(Playlist { shared: None, unavailable: linked.unavailable, pinned: None, renamed: false, id, name: linked.name, items: linked.items, origin: Some(linked.origin) });
+                lists.push(Playlist { community: None, brought: None, shared: None, unavailable: linked.unavailable, pinned: None, renamed: false, id, name: linked.name, items: linked.items, origin: Some(linked.origin) });
                 changes.added += 1;
             }
         }
@@ -213,7 +255,7 @@ fn read(text: &[u8]) -> (Vec<Playlist>, bool) {
 pub fn with_favorites(lists: &mut Vec<Playlist>) {
     let favorites = match lists.iter().position(|p| p.id == FAVORITES) {
         Some(index) => lists.remove(index),
-        None => Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: FAVORITES, name: FAVORITES_NAME.into(), items: Vec::new(), origin: None },
+        None => Playlist { community: None, brought: None, shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: FAVORITES, name: FAVORITES_NAME.into(), items: Vec::new(), origin: None },
     };
     lists.insert(0, Playlist { name: FAVORITES_NAME.into(), ..favorites });
 }
@@ -482,9 +524,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_list_says_where_it_comes_from() {
+        let list = |more: &str| serde_json::from_str::<Playlist>(&format!(r#"{{"id":7,"name":"Mix","items":[]{more}}}"#)).unwrap();
+        for (more, kind, name) in [
+            ("", "mylist", None),
+            (r#","brought":"spotify""#, "spotify", Some("Spotify")),
+            (r#","brought":"youtube""#, "youtube", Some("YouTube Music")),
+            (r#","origin":{"service":"youtubemusic","id":"PL1"}"#, "ytlist", Some("YouTube Music")),
+            (r#","shared":"m""#, "shared", Some("Compartida")),
+            // What it is now comes before where its songs came from.
+            (r#","brought":"spotify","community":"a""#, "community", Some("Comunidad")),
+        ] {
+            let list = list(more);
+            assert_eq!((list.kind(), list.kind_name()), (kind, name), "{more}");
+            let again: Playlist = serde_json::from_str(&serde_json::to_string(&list).unwrap()).unwrap();
+            assert_eq!(again.kind(), kind);
+        }
+        let mut own = list("");
+        own.id = FAVORITES;
+        assert_eq!(own.kind(), "favorites");
+    }
+
+    #[test]
     fn a_list_from_someone_is_saved_once_and_never_over_mine() {
         let song = |n: u32| Item::Local { path: format!("{n}.mp3").into(), title: n.to_string(), artist: String::new(), album: String::new(), duration: 1.0, art_key: String::new() };
-        let list = |name: &str, items: Vec<Item>| Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 1, name: name.into(), items, origin: None };
+        let list = |name: &str, items: Vec<Item>| Playlist { community: None, brought: None, shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 1, name: name.into(), items, origin: None };
         let mut mine = vec![list("Viaje", vec![song(1)])];
         assert_eq!(name_for(&mine, "Playa", &[song(1)]).as_deref(), Some("Playa"));
         assert_eq!(name_for(&mine, "Viaje", &[song(1)]), None);
@@ -511,10 +575,10 @@ mod tests {
         let yt = |id: &str| Item::YouTube { id: id.into(), title: id.into(), artist: "A".into(), album: String::new(), duration: 1.0, thumbnail: None };
         let origin = |id: &str| Origin::YouTubeMusic { id: id.into() };
         let mut lists = vec![
-            Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 0, name: "Mis favoritos".into(), items: vec![yt("fav")], origin: None },
-            Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 1, name: "Mía".into(), items: vec![yt("x")], origin: None },
-            Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 2, name: "Viaje".into(), items: vec![yt("a")], origin: Some(origin("PL1")) },
-            Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 3, name: "Borrada en la cuenta".into(), items: vec![yt("z")], origin: Some(origin("PLgone")) },
+            Playlist { community: None, brought: None, shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 0, name: "Mis favoritos".into(), items: vec![yt("fav")], origin: None },
+            Playlist { community: None, brought: None, shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 1, name: "Mía".into(), items: vec![yt("x")], origin: None },
+            Playlist { community: None, brought: None, shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 2, name: "Viaje".into(), items: vec![yt("a")], origin: Some(origin("PL1")) },
+            Playlist { community: None, brought: None, shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 3, name: "Borrada en la cuenta".into(), items: vec![yt("z")], origin: Some(origin("PLgone")) },
         ];
         let changes = merge_linked(
             &mut lists,
@@ -550,8 +614,8 @@ mod tests {
         // Saved by an older Koda without its link: adopted again, not duplicated. A list of the
         // user's own with the same name but other songs is left alone.
         let mut stripped = vec![
-            Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 1, name: "Viaje".into(), items: vec![yt("a"), yt("b"), yt("c")], origin: None },
-            Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 2, name: "Fiesta".into(), items: vec![yt("p")], origin: None },
+            Playlist { community: None, brought: None, shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 1, name: "Viaje".into(), items: vec![yt("a"), yt("b"), yt("c")], origin: None },
+            Playlist { community: None, brought: None, shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 2, name: "Fiesta".into(), items: vec![yt("p")], origin: None },
         ];
         let adopted = merge_linked(
             &mut stripped,
@@ -589,6 +653,8 @@ mod tests {
     #[test]
     fn items_round_trip_through_json() {
         let list = Playlist {
+            community: None,
+            brought: None,
             unavailable: Vec::new(),
             pinned: None,
             renamed: false,
@@ -609,7 +675,7 @@ mod tests {
 
     #[test]
     fn favourites_come_first_and_stay() {
-        let mut lists = vec![Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 3, name: "Mix".into(), items: vec![], origin: None }];
+        let mut lists = vec![Playlist { community: None, brought: None, shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 3, name: "Mix".into(), items: vec![], origin: None }];
         with_favorites(&mut lists);
         assert_eq!(lists[0].id, FAVORITES);
         assert_eq!(lists[1].id, 3);
@@ -620,7 +686,7 @@ mod tests {
 
     #[test]
     fn names_do_not_collide() {
-        let lists = vec![Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 1, name: "Lista 1".into(), items: vec![], origin: None }];
+        let lists = vec![Playlist { community: None, brought: None, shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 1, name: "Lista 1".into(), items: vec![], origin: None }];
         assert_eq!(next_name(&lists), "Lista 2");
         assert_eq!(next_id(&lists), 2);
     }
@@ -628,6 +694,8 @@ mod tests {
     #[test]
     fn m3u8_round_trips_local_and_youtube_tracks() {
         let pl = Playlist {
+            community: None,
+            brought: None,
             unavailable: Vec::new(),
             pinned: None,
             renamed: false,

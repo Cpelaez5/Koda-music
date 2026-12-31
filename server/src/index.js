@@ -8,7 +8,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { toCopy } from "./copy.js";
 import { toList } from "./list.js";
-import { toOpen } from "./open.js";
+import { toCover, toOpen } from "./open.js";
 import { signer, wake } from "./push.js";
 
 export { Signer } from "./push.js";
@@ -52,6 +52,8 @@ export default {
 		if (list) return toList(request, env, list);
 		const open = path.match(/^\/open\/([0-9a-f]{32})$/)?.[1];
 		if (open) return toOpen(request, env, open);
+		const cover = path.match(/^\/open\/([0-9a-f]{32})\/cover$/)?.[1];
+		if (cover) return toCover(request, env, cover);
 		// The key with which the phones ask to be woken by this relay and by nobody else.
 		if (path === "/push") return new Response(await signer(env).key());
 		const room = path.match(/^\/room\/([0-9a-f]{64})$/)?.[1];

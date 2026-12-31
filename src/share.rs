@@ -35,6 +35,24 @@ pub fn is_song(id: &str) -> bool {
     id.len() == 11 && word(id)
 }
 
+/// What the page of a link shows of it: its name and a song whose picture is its cover. After the `#`
+/// as well, so no server sees it.
+pub fn dress(name: &str, song: Option<&str>) -> String {
+    let name = sanitize_str(name, 60);
+    let mut text = if name.trim().is_empty() { String::new() } else { format!("&t={}", B64_URL.encode(name.trim())) };
+    if let Some(id) = song.filter(|id| is_song(id)) {
+        text.push_str(&format!("&c={id}"));
+    }
+    text
+}
+
+/// The same for a picture of YouTube Music (an album, an artist), by its name there.
+pub fn dress_picture(url: &str) -> String {
+    let Some(name) = url.strip_prefix("https://lh3.googleusercontent.com/") else { return String::new() };
+    let name = name.split('=').next().unwrap_or_default();
+    if (20..=300).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') { format!("&g={name}") } else { String::new() }
+}
+
 impl Gift {
     pub fn link(&self) -> Option<String> {
         let text = |key: &str, text: &str| {
@@ -116,6 +134,11 @@ pub fn songs(ids: &str) -> Result<Vec<YtTrack>, String> {
     let ids = split(ids).ok_or("el enlace no está completo")?;
     let found = gather(ids, ask)?;
     if found.is_empty() { Err("estas canciones ya no están".into()) } else { Ok(found) }
+}
+
+/// The same for a few ids. None may be left.
+pub fn look_up(ids: &[String]) -> Result<Vec<YtTrack>, String> {
+    gather(ids.iter().filter(|id| is_song(id)).take(MAX_SONGS).cloned().collect(), ask)
 }
 
 /// One missing song makes YouTube refuse them all: then each half is asked for on its own.
@@ -252,6 +275,23 @@ mod tests {
 
     const A: &str = "dQw4w9WgXcQ";
     const B: &str = "fJ9rUzIMcZQ";
+
+    #[test]
+    fn a_link_wears_only_a_clean_name_and_a_known_picture() {
+        assert_eq!(dress("", None), "");
+        assert_eq!(dress(" \u{202e}\n ", Some("../../etc")), dress("", None));
+        assert_eq!(dress("Ñu", Some(A)), format!("&t={}&c={A}", B64_URL.encode("Ñu")));
+        let long = dress(&"á".repeat(500), None);
+        assert!(long.len() <= 3 + 160, "{}", long.len());
+        let art = "a-B_9".repeat(10);
+        assert_eq!(dress_picture(&format!("https://lh3.googleusercontent.com/{art}=w120-h120-l90-rj")), format!("&g={art}"));
+        for bad in ["https://otro.example/aaaaaaaaaaaaaaaaaaaaaaaaaa", "https://lh3.googleusercontent.com/a/b?c=d&e", "https://lh3.googleusercontent.com/corto", "file:///C:/x.jpg", ""] {
+            assert_eq!(dress_picture(bad), "", "{bad}");
+        }
+        // Koda still reads a link dressed like this.
+        let link = Gift::Page(Target::Album("MPREb_x".into()), "Disco".into()).link().unwrap();
+        assert_eq!(parse(&format!("{link}&g={art}")), parse(&link));
+    }
 
     fn list(ids: &[&str]) -> Gift {
         Gift::Songs { ids: ids.iter().map(|s| s.to_string()).collect(), name: "Viaje al sur ñ 🎧".into(), by: String::new() }
