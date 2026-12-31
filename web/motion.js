@@ -42,5 +42,15 @@ if (globalThis.gsap && globalThis.ScrollTrigger) {
 		return () => root.classList.remove("moves");
 	});
 
+	// Measuring the page again stops the browser on its way to a linked section (/#videos). It goes
+	// there once more, unless the visitor has already taken over.
+	let theirs = false;
+	for (const act of ["wheel", "touchstart", "pointerdown", "keydown"]) addEventListener(act, () => { theirs = true; }, { once: true, passive: true });
+	const land = () => {
+		const place = location.hash.length > 1 && document.getElementById(location.hash.slice(1));
+		if (place && !theirs) place.scrollIntoView({ behavior: "instant" });
+	};
+	ScrollTrigger.addEventListener("refresh", land);
+	addEventListener("load", land);
 	document.fonts?.ready.then(() => ScrollTrigger.refresh());
 }
