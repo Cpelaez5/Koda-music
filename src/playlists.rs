@@ -461,9 +461,38 @@ pub fn extract_youtube_playlist_id(input: &str) -> Option<String> {
     .then(|| clean.to_string())
 }
 
+/// What to call a list that came from someone: like theirs, or with a number when one of mine is
+/// called so. `None`: the same list was already saved.
+pub fn name_for(mine: &[Playlist], name: &str, items: &[Item]) -> Option<String> {
+    let numbered = |n: usize| if n == 1 { name.to_string() } else { format!("{name} ({n})") };
+    for n in 1.. {
+        let called = numbered(n);
+        match mine.iter().find(|p| p.name == called) {
+            None => return Some(called),
+            // Not the whole song: the address of its cover changes from one day to another.
+            Some(p) if p.items.iter().map(crate::shared::mark).eq(items.iter().map(crate::shared::mark)) => return None,
+            Some(_) => {}
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_from_someone_is_saved_once_and_never_over_mine() {
+        let song = |n: u32| Item::Local { path: format!("{n}.mp3").into(), title: n.to_string(), artist: String::new(), album: String::new(), duration: 1.0, art_key: String::new() };
+        let list = |name: &str, items: Vec<Item>| Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: 1, name: name.into(), items, origin: None };
+        let mut mine = vec![list("Viaje", vec![song(1)])];
+        assert_eq!(name_for(&mine, "Playa", &[song(1)]).as_deref(), Some("Playa"));
+        assert_eq!(name_for(&mine, "Viaje", &[song(1)]), None);
+        assert_eq!(name_for(&mine, "Viaje", &[song(2)]).as_deref(), Some("Viaje (2)"));
+        mine.push(list("Viaje (2)", vec![song(2)]));
+        assert_eq!(name_for(&mine, "Viaje", &[song(2)]), None);
+        assert_eq!(name_for(&mine, "Viaje", &[song(3)]).as_deref(), Some("Viaje (3)"));
+    }
 
     #[test]
     fn what_cannot_be_read_takes_nothing_else_with_it() {

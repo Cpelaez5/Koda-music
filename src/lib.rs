@@ -5,6 +5,9 @@ mod audio_out;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 mod backup;
 mod brand;
+// Not in the app yet.
+#[cfg(test)]
+mod community;
 mod connect;
 mod copy;
 mod dsp;
@@ -43,6 +46,7 @@ mod station;
 mod recap_ui;
 mod playlists;
 mod scenes;
+mod share;
 mod shared;
 mod spectrum;
 mod skip;
@@ -1222,6 +1226,8 @@ struct App {
     radios: Vec<radio_ui::Radio>,
     /// The radio (its code) of each card, when the shelf shows them.
     shelf_radios: Vec<String>,
+    /// «Compartir» outside Koda.
+    outside: share_ui::Outside,
     /// The one the shelf says that sounds.
     radio_shown: String,
     /// A radio about to be closed for good, and when it was first asked.
@@ -1384,6 +1390,7 @@ mod radio_ui;
 mod mail_ui;
 mod friends_ui;
 mod copy_ui;
+mod share_ui;
 mod shared_ui;
 
 /// The id the remote control uses for a PC-local cover: a hash of its art key, so the song's path
@@ -5702,6 +5709,7 @@ impl App {
                     Target::Playlist(id) | Target::Radio(id, _) => format!("https://music.youtube.com/playlist?list={id}"),
                     Target::Album(id) => format!("https://music.youtube.com/browse/{id}"),
                     Target::SongRadio(id, _) => format!("https://music.youtube.com/watch?v={id}&list=RDAMVM{id}"),
+                    Target::Shared(ids, name) => share::parse(&format!("musica#s={ids}")).and_then(|g| match g { share::Gift::Songs { ids, by, .. } => share::Gift::Songs { ids, name: name.clone(), by }.link(), _ => None }).unwrap_or_default(),
                 };
                 #[cfg(feature = "desktop")]
                 match arboard::Clipboard::new().and_then(|mut c| c.set_text(link)) {
@@ -7724,15 +7732,14 @@ impl App {
     /// Keeps an online playlist, album or mix as one of the user's lists.
     fn save_online_list(&mut self, target: &Target) {
         let Some(list) = self.online_lists.get(target).cloned() else { return };
-        if self.playlists.iter().any(|p| p.name == list.name) {
-            self.notify(format!("«{}» ya está en tus listas", list.name));
-            return;
-        }
         let prefer_opus = self.settings.prefer_opus;
         let items: Vec<Item> = list.tracks.iter().map(|t| Track::from_yt(t, prefer_opus).to_item()).collect();
-        self.playlists.push(Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: playlists::next_id(&self.playlists), name: list.name.clone(), items, origin: None });
+        // Someone's list may be called like one of mine and be another.
+        let name = if matches!(target, Target::Shared(..)) { playlists::name_for(&self.playlists, &list.name, &items) } else { self.playlists.iter().all(|p| p.name != list.name).then(|| list.name.clone()) };
+        let Some(name) = name else { return self.notify(format!("«{}» ya está en tus listas", list.name)) };
+        self.playlists.push(Playlist { shared: None, unavailable: Vec::new(), pinned: None, renamed: false, id: playlists::next_id(&self.playlists), name: name.clone(), items, origin: None });
         self.save_playlists();
-        self.notify(format!("«{}» guardada en tus listas", list.name));
+        self.notify(format!("«{name}» guardada en tus listas"));
     }
 
     fn card_action(&mut self, card: usize, action: &str) {
@@ -10809,6 +10816,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
             jam_seeking: false,
             radios: Vec::new(),
             shelf_radios: Vec::new(),
+            outside: Default::default(),
             radio_shown: String::new(),
             radio_asked: None,
             radio_closing: None,
@@ -11001,6 +11009,7 @@ pub fn run_app(launch_files: Vec<PathBuf>, _enqueue: bool, updated_to: Option<St
     pals.on_pick(|id| with_app(|app| app.give_pick(&id)));
     pals.on_send(|note| with_app(|app| app.give_send(&note)));
     pals.on_cancel(|| with_app(App::give_close));
+    pals.on_outside(|how| with_app(|app| app.share_out(&how)));
     pals.on_reply(|kind, text| with_app(|app| app.reply_send(kind, &text)));
     pals.on_copy(|password| with_app(|app| app.pals_copy(&password)));
     pals.on_restore(|text, password| with_app(|app| app.pals_restore(&text, &password)));

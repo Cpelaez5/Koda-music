@@ -2260,7 +2260,7 @@ component TrackList inherits ListView {
                 { id: "move-down", label: "Bajar una posición", icon: @image-url("icons/menu/arrow-down.svg"), shown: (root.in-queue || root.sortable) && i < root.entries.length - 1 },
                 { id: "favorite", label: entry.favorite ? "Quitar de Mis favoritos" : "Guardar en Mis favoritos", icon: entry.favorite ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg"), shown: true },
                 { id: "playlists", label: "Guardar en una lista", icon: @image-url("icons/menu/playlist.svg"), shown: true },
-                { id: "recommend", label: "Recomendar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: true },
+                { id: "recommend", label: "Compartir", icon: @image-url("icons/menu/export.svg"), shown: true },
                 { id: "download", label: "Descargar", icon: @image-url("icons/menu/download-simple.svg"), shown: entry.online && !entry.downloaded },
                 { id: "go-album", label: "Ir al álbum", icon: @image-url("icons/menu/vinyl-record.svg"), shown: entry.local && root.page != "albums" },
                 { id: "go-artist", label: "Ir al artista", icon: @image-url("icons/menu/microphone-stage.svg"), shown: root.page != "artists" && root.page != "online-artist" },
@@ -2335,7 +2335,7 @@ component CardTile inherits Rectangle {
                 { id: "play-next", label: "Reproducir a continuación", icon: @image-url("icons/menu/play-next.svg"), shown: true },
                 { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: true },
                 { id: "playlists", label: "Guardar en una lista", icon: @image-url("icons/menu/playlist.svg"), shown: !root.is-list },
-                { id: "recommend", label: "Recomendar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: true },
+                { id: "recommend", label: "Compartir", icon: @image-url("icons/menu/export.svg"), shown: true },
                 { id: "radio", label: "Crear una radio", icon: @image-url("icons/menu/radio.svg"), shown: root.is-list },
                 { id: "rename", label: "Cambiar nombre", icon: @image-url("icons/menu/pencil.svg"), shown: root.own-list },
                 { id: "pin", label: Device.touch ? "Mostrar en el menú Más" : "Anclar a la barra lateral", icon: @image-url("icons/menu/push-pin.svg"), shown: root.own-list && !root.card.on },
@@ -2421,7 +2421,7 @@ component MediaTile inherits Rectangle {
                 { id: "download", label: "Descargar", icon: @image-url("icons/menu/download-simple.svg"), shown: root.card.kind == "song" },
                 { id: "go-artist", label: "Ir al artista", icon: @image-url("icons/menu/microphone-stage.svg"), shown: root.card.kind == "song" },
                 { id: "save", label: "Guardar como lista", icon: @image-url("icons/menu/playlist.svg"), shown: root.card.kind == "list" },
-                { id: "recommend", label: "Recomendar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: root.card.kind != "radio" },
+                { id: "recommend", label: "Compartir", icon: @image-url("icons/menu/export.svg"), shown: root.card.kind != "radio" },
                 { id: "copy", label: "Copiar enlace", icon: @image-url("icons/menu/link.svg"), shown: root.card.kind != "song" },
                 { id: "remove", label: root.card.on ? "Cerrar la radio para siempre" : "Quitar de mis radios", icon: @image-url("icons/menu/trash.svg"), shown: root.card.kind == "radio" },
             ];
@@ -2490,7 +2490,7 @@ component SongCell inherits Rectangle {
                 { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: true },
                 { id: "favorite", label: root.card.on ? "Quitar de Mis favoritos" : "Guardar en Mis favoritos", icon: root.card.on ? @image-url("icons/menu/heart-fill.svg") : @image-url("icons/menu/heart.svg"), shown: true },
                 { id: "playlists", label: "Guardar en una lista", icon: @image-url("icons/menu/playlist.svg"), shown: true },
-                { id: "recommend", label: "Recomendar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: true },
+                { id: "recommend", label: "Compartir", icon: @image-url("icons/menu/export.svg"), shown: true },
                 { id: "download", label: "Descargar", icon: @image-url("icons/menu/download-simple.svg"), shown: true },
                 { id: "go-artist", label: "Ir al artista", icon: @image-url("icons/menu/microphone-stage.svg"), shown: true },
             ];
@@ -3766,6 +3766,11 @@ export global Pals {
     /// Without a cover nor a line to go with it: an invitation.
     in property <bool> gift-plain;
     in property <int> picked;
+    /// Its link for outside Koda: looking for its songs, and its code for a camera.
+    in property <bool> finding;
+    in property <bool> coded;
+    in property <image> code;
+    callback outside(string);
     callback act(string, string);
     callback pick(string);
     callback send(string);
@@ -4701,7 +4706,7 @@ component ListCard inherits Rectangle {
             if !Lists.offered && !Lists.on: VerticalLayout {
                 spacing: Space.sm;
                 Button { label: "Compartir la lista"; primary: true; clicked => { Lists.act(Lists.id, "start"); } }
-                if Pals.friends.length > 0 && !Lists.empty: Button { label: "Mandar solo una copia"; ground: Theme.surface; clicked => { Lists.act(Lists.id, "copy-of"); } }
+                if !Lists.empty: Button { label: "Mandar solo una copia"; ground: Theme.surface; clicked => { Lists.act(Lists.id, "copy-of"); } }
             }
             if !Lists.offered && Lists.on && Lists.sure == 0: VerticalLayout {
                 spacing: Space.md;
@@ -4748,7 +4753,7 @@ component ListCard inherits Rectangle {
     }
 }
 
-/// «Recomendar»: what, to whom and a line to go with it.
+/// «Compartir»: what, to whom and a line to go with it.
 component GiveCard inherits Rectangle {
     callback add();
     property <bool> alone: Pals.friends.length == 0;
@@ -4775,8 +4780,22 @@ component GiveCard inherits Rectangle {
                 if Pals.gift-text != "": Text { text: Pals.gift-text; color: Theme.muted; font-size: Font.small; overflow: elide; }
             }
         }
-        if root.alone: Text { text: "Aún no tienes amigos en Koda. Mándale una invitación a alguien y podrás recomendarle música."; color: Theme.muted; wrap: word-wrap; }
-        if !root.alone: Flickable {
+        if !Pals.gift-plain: VerticalLayout {
+            spacing: Space.sm;
+            Button { label: "Enviar enlace"; icon: @image-url("icons/menu/export.svg"); has-icon: true; primary: root.alone; ground: Theme.surface; enabled: !Pals.finding; clicked => { Pals.outside("share"); } }
+            HorizontalLayout {
+                spacing: Space.sm;
+                Button { label: "Copiar"; horizontal-stretch: 1; ground: Theme.surface; enabled: !Pals.finding; clicked => { Pals.outside("copy"); } }
+                Button { label: "Imagen"; horizontal-stretch: 1; ground: Theme.surface; enabled: !Pals.finding; accessible-role: button; accessible-label: "Imagen para tus estados"; clicked => { Pals.outside("image"); } }
+                Button { label: "QR"; horizontal-stretch: 1; ground: Theme.surface; enabled: !Pals.finding; accessible-role: button; accessible-label: "Mostrar código QR"; clicked => { Pals.outside("code"); } }
+            }
+        }
+        if Pals.finding: Text { text: "Buscando tus archivos en YouTube Music…"; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+        if Pals.coded: CodeCard { code: Pals.code; }
+        if Pals.coded: Text { text: "Que lo escaneen con Koda o con la cámara del teléfono."; color: Theme.muted; font-size: Font.small; horizontal-alignment: center; wrap: word-wrap; }
+        if root.alone && !Pals.coded: Text { text: Pals.gift-plain ? "Aún no tienes amigos en Koda. Agrega a alguien para invitarle desde aquí." : "Quien no tenga Koda podrá abrirlo en YouTube Music. Si agregas amigos en Koda, también se lo podrás mandar desde aquí."; color: Theme.muted; font-size: Font.small; wrap: word-wrap; }
+        if !root.alone && !Pals.coded && !Pals.gift-plain: Text { text: "A tus amigos de Koda"; color: Theme.muted; font-size: Font.small; font-weight: 600; }
+        if !root.alone && !Pals.coded: Flickable {
             height: min(people.preferred-height, Device.touch ? 224px : 280px);
             content-height: people.preferred-height;
             people := VerticalLayout {
@@ -4812,13 +4831,13 @@ component GiveCard inherits Rectangle {
                 }
             }
         }
-        if !root.alone && !Pals.gift-plain: Field { ground: Theme.surface; placeholder-text: "Escríbele algo (si quieres)"; touch: Device.touch; edited(text) => { root.words = text; } accepted(text) => { if (Pals.picked > 0) { Pals.send(text); } } }
+        if !root.alone && !Pals.gift-plain && !Pals.coded: Field { ground: Theme.surface; placeholder-text: "Escríbele algo (si quieres)"; touch: Device.touch; edited(text) => { root.words = text; } accepted(text) => { if (Pals.picked > 0) { Pals.send(text); } } }
         HorizontalLayout {
             spacing: Space.sm;
             alignment: end;
-            Button { label: "Cancelar"; ground: Theme.surface; clicked => { Pals.cancel(); } }
-            if root.alone: Button { label: "Agregar a un amigo"; primary: true; clicked => { root.add(); } }
-            if !root.alone: Button { label: Pals.picked > 1 ? "Enviar a " + Pals.picked : "Enviar"; primary: true; enabled: Pals.picked > 0; clicked => { Pals.send(root.words); } }
+            Button { label: Pals.coded ? "Cerrar" : "Cancelar"; ground: Theme.surface; clicked => { Pals.cancel(); } }
+            if root.alone && !Pals.coded: Button { label: "Agregar a un amigo"; ground: Theme.surface; primary: Pals.gift-plain; clicked => { root.add(); } }
+            if !root.alone && !Pals.coded: Button { label: Pals.picked > 1 ? "Enviar a " + Pals.picked : "Enviar"; primary: true; enabled: Pals.picked > 0; clicked => { Pals.send(root.words); } }
         }
     }
     property <string> words;
@@ -7861,7 +7880,7 @@ export component AppWindow inherits Window {
                             }
                             if root.page == "online-artist": Button { label: ""; icon: @image-url("icons/radio.svg"); has-icon: true; clicked => { root.online-action("mix"); } }
                             if root.page == "online-list" || root.page == "smart-list": Button { label: ""; icon: @image-url("icons/plus.svg"); has-icon: true; clicked => { root.online-action("save"); } }
-                            if root.page == "online-list" || root.page == "online-artist" || root.page == "smart-list": Button { label: ""; icon: @image-url("icons/users.svg"); has-icon: true; accessible-role: button; accessible-label: "Recomendar a un amigo"; clicked => { root.online-action("recommend"); } }
+                            if root.page == "online-list" || root.page == "online-artist" || root.page == "smart-list": Button { label: ""; icon: @image-url("icons/menu/export.svg"); has-icon: true; accessible-role: button; accessible-label: "Compartir"; clicked => { root.online-action("recommend"); } }
                             if root.page == "online-list": Button { label: ""; icon: @image-url("icons/download-simple.svg"); has-icon: true; clicked => { root.online-action("download-all"); } }
                             if root.page == "artists": Button { label: ""; icon: @image-url("icons/youtube-logo.svg"); has-icon: true; clicked => { root.online-action("artist-online"); } }
                             if root.page == "albums" && root.detail: Button { label: ""; icon: @image-url("icons/youtube-logo.svg"); has-icon: true; clicked => { root.online-action("album-online"); } }
@@ -7916,7 +7935,7 @@ export component AppWindow inherits Window {
                                 }
                                 if root.page == "online-artist": Button { label: root.bar-narrow ? "" : "Mix"; icon: @image-url("icons/radio.svg"); has-icon: true; clicked => { root.online-action("mix"); } }
                                 if root.page == "online-list" || root.page == "smart-list": Button { label: root.bar-narrow ? "" : root.page == "smart-list" ? "Guardar una copia" : "Guardar lista"; icon: @image-url("icons/plus.svg"); has-icon: true; clicked => { root.online-action("save"); } }
-                                if root.page == "online-list" || root.page == "online-artist" || root.page == "smart-list": Button { label: root.bar-narrow ? "" : "Recomendar"; icon: @image-url("icons/users.svg"); has-icon: true; clicked => { root.online-action("recommend"); } }
+                                if root.page == "online-list" || root.page == "online-artist" || root.page == "smart-list": Button { label: root.bar-narrow ? "" : "Compartir"; icon: @image-url("icons/menu/export.svg"); has-icon: true; clicked => { root.online-action("recommend"); } }
                                 if root.page == "online-list": Button { label: root.bar-narrow ? "" : "Descargar todo"; icon: @image-url("icons/download-simple.svg"); has-icon: true; clicked => { root.online-action("download-all"); } }
                                 if root.page == "artists": Button { label: root.bar-narrow ? "" : "En YouTube Music"; icon: @image-url("icons/youtube-logo.svg"); has-icon: true; clicked => { root.online-action("artist-online"); } }
                                 if root.page == "albums" && root.detail: Button { label: root.bar-narrow ? "" : "En YouTube Music"; icon: @image-url("icons/youtube-logo.svg"); has-icon: true; clicked => { root.online-action("album-online"); } }
@@ -9207,9 +9226,9 @@ export component AppWindow inherits Window {
             { id: "play", label: root.nav-kind == "songs" ? "Reproducir todo" : "Reproducir", icon: @image-url("icons/menu/play.svg"), shown: root.nav-kind == "songs" || root.nav-kind == "list" },
             { id: "shuffle", label: "Aleatorio", icon: @image-url("icons/menu/shuffle.svg"), shown: root.nav-kind == "songs" || root.nav-kind == "list" },
             { id: "enqueue", label: "Añadir a la cola", icon: @image-url("icons/menu/queue.svg"), shown: root.nav-is-list },
-            { id: "recommend", label: "Recomendar a un amigo", icon: @image-url("icons/menu/users.svg"), shown: root.nav-is-list },
+            { id: "recommend", label: "Compartir", icon: @image-url("icons/menu/export.svg"), shown: root.nav-is-list },
             { id: "radio", label: "Crear una radio", icon: @image-url("icons/menu/radio.svg"), shown: root.nav-is-list },
-            { id: "share-list", label: Lists.flags[root.nav-index] ? "Lista compartida" : "Compartir para editarla juntos", icon: @image-url("icons/menu/link.svg"), shown: root.nav-is-list && root.nav-index > 0 && !root.playlist-linked[root.nav-index] },
+            { id: "share-list", label: Lists.flags[root.nav-index] ? "Lista compartida" : "Editarla entre varios", icon: @image-url("icons/menu/link.svg"), shown: root.nav-is-list && root.nav-index > 0 && !root.playlist-linked[root.nav-index] },
             { id: "random", label: root.nav-kind == "albums" ? "Reproducir un álbum al azar" : root.nav-kind == "artists" ? "Reproducir un artista al azar" : "Reproducir un género al azar", icon: @image-url("icons/menu/shuffle.svg"), shown: root.nav-kind == "albums" || root.nav-kind == "artists" || root.nav-kind == "genres" },
             { id: "add-folder", label: "Añadir carpeta de música", icon: @image-url("icons/menu/plus.svg"), shown: root.nav-kind == "folders" },
             { id: "rescan", label: "Volver a escanear tu música", icon: @image-url("icons/menu/arrows-clockwise.svg"), shown: root.nav-kind == "folders" },

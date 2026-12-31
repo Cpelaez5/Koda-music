@@ -562,12 +562,12 @@ struct Poster {
     artists: Vec<String>,
 }
 
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 /// Cut with "…" to a number of characters that fits its column.
-fn fit(text: &str, max: usize) -> String {
+pub(crate) fn fit(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return escape(text);
     }
@@ -611,51 +611,62 @@ impl Poster {
     }
 
     fn png(&self, art: Option<&ArtSource>) -> Result<Vec<u8>, String> {
-        use base64::Engine;
-        let encode = |pixels: &slint::SharedPixelBuffer<slint::Rgba8Pixel>| {
-            let image = image::RgbaImage::from_raw(pixels.width(), pixels.height(), pixels.as_bytes().to_vec())?;
-            let mut out = std::io::Cursor::new(Vec::new());
-            image.write_to(&mut out, image::ImageFormat::Png).ok()?;
-            Some(base64::engine::general_purpose::STANDARD.encode(out.into_inner()))
-        };
-        let large = art.and_then(art::load_large);
-        let (cover, backdrop) = large.map_or((None, None), |l| (encode(&l.cover), encode(&l.backdrop)));
-        let svg = self.svg(cover.as_deref(), backdrop.as_deref());
-        let mut options = resvg::usvg::Options::default();
-        for font in [
-            include_bytes!("../ui/fonts/Geist-Regular.ttf").as_slice(),
-            include_bytes!("../ui/fonts/Geist-SemiBold.ttf"),
-            include_bytes!("../ui/fonts/Geist-Bold.ttf"),
-        ] {
-            options.fontdb_mut().load_font_data(font.to_vec());
-        }
-        // For titles in alphabets Geist does not have.
-        options.fontdb_mut().load_system_fonts();
-        let tree = resvg::usvg::Tree::from_str(&svg, &options).map_err(|e| e.to_string())?;
-        let mut pixels = resvg::tiny_skia::Pixmap::new(1080, 1920).ok_or("sin memoria")?;
-        resvg::render(&tree, Default::default(), &mut pixels.as_mut());
-        pixels.encode_png().map_err(|e| e.to_string())
+        let (cover, backdrop) = cover_inside(art);
+        paint(&self.svg(cover.as_deref(), backdrop.as_deref()))
     }
 
     /// Saves it with the user's pictures; says where.
     fn save(&self, art: Option<&ArtSource>) -> Result<String, String> {
-        let png = self.png(art)?;
-        let name = format!("Koda {}.png", self.label);
-        #[cfg(target_os = "android")]
-        {
-            let staged = paths::cache().join(&name);
-            std::fs::write(&staged, png).map_err(|e| e.to_string())?;
-            let saved = android::save_picture(&staged, &name);
-            let _ = std::fs::remove_file(&staged);
-            saved.map(|_| "Imágenes/Koda".into())
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            let dir = dirs::picture_dir().ok_or("no hay carpeta Imágenes")?.join("Koda");
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            std::fs::write(dir.join(&name), png).map_err(|e| e.to_string())?;
-            Ok("Imágenes\\Koda".into())
-        }
+        save_picture(self.png(art)?, &format!("Koda {}.png", self.label))
+    }
+}
+
+/// The cover and its blurred backdrop, ready to go inside an SVG.
+pub(crate) fn cover_inside(art: Option<&ArtSource>) -> (Option<String>, Option<String>) {
+    use base64::Engine;
+    let encode = |pixels: &slint::SharedPixelBuffer<slint::Rgba8Pixel>| {
+        let image = image::RgbaImage::from_raw(pixels.width(), pixels.height(), pixels.as_bytes().to_vec())?;
+        let mut out = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        Some(base64::engine::general_purpose::STANDARD.encode(out.into_inner()))
+    };
+    art.and_then(art::load_large).map_or((None, None), |l| (encode(&l.cover), encode(&l.backdrop)))
+}
+
+/// A 1080 × 1920 SVG as PNG.
+pub(crate) fn paint(svg: &str) -> Result<Vec<u8>, String> {
+    let mut options = resvg::usvg::Options::default();
+    for font in [
+        include_bytes!("../ui/fonts/Geist-Regular.ttf").as_slice(),
+        include_bytes!("../ui/fonts/Geist-SemiBold.ttf"),
+        include_bytes!("../ui/fonts/Geist-Bold.ttf"),
+    ] {
+        options.fontdb_mut().load_font_data(font.to_vec());
+    }
+    // For titles in alphabets Geist does not have.
+    options.fontdb_mut().load_system_fonts();
+    let tree = resvg::usvg::Tree::from_str(svg, &options).map_err(|e| e.to_string())?;
+    let mut pixels = resvg::tiny_skia::Pixmap::new(1080, 1920).ok_or("sin memoria")?;
+    resvg::render(&tree, Default::default(), &mut pixels.as_mut());
+    pixels.encode_png().map_err(|e| e.to_string())
+}
+
+/// Saves it with the user's pictures; says where.
+pub(crate) fn save_picture(png: Vec<u8>, name: &str) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        let staged = paths::cache().join(name);
+        std::fs::write(&staged, png).map_err(|e| e.to_string())?;
+        let saved = android::save_picture(&staged, name);
+        let _ = std::fs::remove_file(&staged);
+        saved.map(|_| "Imágenes/Koda".into())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let dir = dirs::picture_dir().ok_or("no hay carpeta Imágenes")?.join("Koda");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(name), png).map_err(|e| e.to_string())?;
+        Ok("Imágenes\\Koda".into())
     }
 }
 

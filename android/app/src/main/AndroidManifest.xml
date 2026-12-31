@@ -69,6 +69,7 @@
                 <data android:scheme="koda" android:host="jam" />
                 <data android:scheme="koda" android:host="amigo" />
                 <data android:scheme="koda" android:host="lista" />
+                <data android:scheme="koda" android:host="musica" />
             </intent-filter>
             <!-- The same invitation as a web link: opens here without passing through the browser. -->
             <intent-filter android:autoVerify="true">
@@ -78,6 +79,7 @@
                 <data android:scheme="https" android:host="koda-player.pages.dev" android:path="/jam" />
                 <data android:scheme="https" android:host="koda-player.pages.dev" android:path="/amigo" />
                 <data android:scheme="https" android:host="koda-player.pages.dev" android:path="/lista" />
+                <data android:scheme="https" android:host="koda-player.pages.dev" android:path="/musica" />
             </intent-filter>
         </activity>
 

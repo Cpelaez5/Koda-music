@@ -892,8 +892,16 @@ impl Drop for ServerHandle {
     }
 }
 
+/// Where Koda listens: the whole network, but trying things out stays inside this computer. Every
+/// test build is a program Windows has not seen, and its firewall would ask about each one.
+/// `KODA_LAN=1` opens it, to try with another device.
+fn listens_on() -> Ipv4Addr {
+    let trial = cfg!(test) || cfg!(debug_assertions) && std::env::var_os("KODA_HOME").is_some();
+    if trial && std::env::var_os("KODA_LAN").is_none() { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED }
+}
+
 pub fn start_server(store: ConnectStore, port: u16, handler: AppRpcHandler, may_pair: PairGate) -> Result<ServerHandle, String> {
-    let listener = TcpListener::bind(("0.0.0.0", port))
+    let listener = TcpListener::bind((listens_on(), port))
         .map_err(|e| format!("No se pudo abrir el puerto {port}: {e}"))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
@@ -957,7 +965,7 @@ pub fn start_server(store: ConnectStore, port: u16, handler: AppRpcHandler, may_
 }
 
 fn run_discovery_responder(stop: Arc<AtomicBool>, sec: Arc<Mutex<ServerSecurity>>, tcp_port: u16) {
-    let Ok(sock) = UdpSocket::bind(("0.0.0.0", DISCOVERY_UDP_PORT)) else { return };
+    let Ok(sock) = UdpSocket::bind((listens_on(), DISCOVERY_UDP_PORT)) else { return };
     let _ = sock.set_read_timeout(Some(Duration::from_millis(300)));
     let mut buf = [0u8; 256];
     let mut last_reply = Instant::now() - Duration::from_secs(1);
@@ -1375,7 +1383,7 @@ pub fn normalize_addr(raw: &str) -> Result<SocketAddr, String> {
 pub fn discover_hosts(own_id: &str) -> Vec<DiscoveredHost> {
     // Bound to the wifi's own address when there is one: with a VPN on, a socket on "any address"
     // would send the question into the VPN.
-    let lan = local_lan_ip();
+    let lan = if listens_on().is_loopback() { Some(Ipv4Addr::LOCALHOST) } else { local_lan_ip() };
     let bound = lan.and_then(|ip| UdpSocket::bind((ip, 0)).ok());
     let Some(sock) = bound.or_else(|| UdpSocket::bind("0.0.0.0:0").ok()) else { return Vec::new() };
     let _ = sock.set_broadcast(true);

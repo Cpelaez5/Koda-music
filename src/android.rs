@@ -552,6 +552,26 @@ pub fn share_text(text: &str) -> Result<(), String> {
     })
 }
 
+/// The same sheet with a picture; the text goes along for the apps that take it.
+pub fn share_picture(file: &Path, text: &str) -> Result<(), String> {
+    with_bridge(|env, bridge, _| {
+        let j_file = JString::from_str(env, file.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
+        let j_text = JString::from_str(env, text).map_err(|e| e.to_string())?;
+        let val = env
+            .call_static_method(
+                bridge,
+                jni_str!("sharePicture"),
+                jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Z"),
+                &[JValue::Object(j_file.as_ref()), JValue::Object(j_text.as_ref())],
+            )
+            .map_err(|e| e.to_string())?;
+        match val {
+            JValueOwned::Bool(ok) if ok == JNI_TRUE => Ok(()),
+            _ => Err("no se pudo abrir el menú de compartir".into()),
+        }
+    })
+}
+
 pub fn save_to_music_library(staged_path: &Path, display_name: &str, mime_type: &str) -> Result<PathBuf, String> {
     with_bridge(|env, bridge, _| {
         let j_src = JString::from_str(env, staged_path.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;

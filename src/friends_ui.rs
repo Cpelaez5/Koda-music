@@ -33,7 +33,7 @@ pub(crate) struct Pals {
     /// Someone's invitation, waiting for a yes, and the name in it.
     offer: Option<(Card, String)>,
     /// What is about to be sent, and to whom.
-    gift: Option<Word>,
+    pub(crate) gift: Option<Word>,
     /// Whom the reply being written is for, and about what.
     reply: Option<(String, String)>,
     /// The cover the dialog is waiting for.
@@ -531,6 +531,7 @@ impl App {
         let (room, plain) = (matches!(word, Word::Room { .. }), matches!(word, Word::Shared { .. }));
         self.pals.gift = Some(word);
         self.pals.picked.clear();
+        self.share_new();
         // With one friend there is nothing to choose.
         if let [only] = &self.pals.book.friends[..] {
             self.pals.picked.insert(only.id.clone());
@@ -576,23 +577,23 @@ impl App {
             (_, Some(card)) => (card.title, card.subtitle, card.thumbnail),
             (Target::Artist(id), None) => match self.artist_pages.get(id) {
                 Some(page) => (page.name.clone(), "Artista".into(), page.image.clone()),
-                None => return self.notify("Podrás recomendarlo cuando termine de cargar".into()),
+                None => return self.notify("Podrás compartirlo cuando termine de cargar".into()),
             },
             (_, None) => match self.online_lists.get(&target) {
                 Some(list) => (list.name.clone(), String::new(), list.tracks.first().and_then(|t| t.thumbnail.clone())),
-                None => return self.notify("Podrás recomendarlo cuando termine de cargar".into()),
+                None => return self.notify("Podrás compartirlo cuando termine de cargar".into()),
             },
         };
         match target {
             // A mix is made for whoever asks: what travels is its songs.
-            Target::Radio(..) | Target::SongRadio(..) => match self.online_lists.get(&target).cloned() {
+            Target::Radio(..) | Target::SongRadio(..) | Target::Shared(..) => match self.online_lists.get(&target).cloned() {
                 Some(list) => {
                     let tracks: Vec<Track> = list.tracks.iter().map(|t| self.yt_track(t)).collect();
                     self.give_tracks(title, &tracks);
                 }
-                None => self.notify("Abre primero el mix para poder recomendarlo".into()),
+                None => self.notify("Abre primero el mix para poder compartirlo".into()),
             },
-            Target::Artist(ref id) if id.starts_with(LOCAL_ARTIST) => self.notify("Abre su página de YouTube Music para recomendarlo".into()),
+            Target::Artist(ref id) if id.starts_with(LOCAL_ARTIST) => self.notify("Abre su página de YouTube Music para compartirlo".into()),
             target => self.give(Word::Music { target, title, subtitle, image, note: String::new() }),
         }
     }

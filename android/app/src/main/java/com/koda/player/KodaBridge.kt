@@ -468,6 +468,23 @@ object KodaBridge {
         }.getOrDefault(false)
     }
 
+    /** The same sheet with a picture. The app the user picks may read only that file. */
+    @JvmStatic
+    fun sharePicture(path: String, text: String): Boolean {
+        val ctx = appContext ?: return false
+        return runCatching {
+            val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", File(path))
+            val send = Intent(Intent.ACTION_SEND)
+                .setType("image/png")
+                .putExtra(Intent.EXTRA_STREAM, uri)
+                .putExtra(Intent.EXTRA_TEXT, text)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            send.clipData = android.content.ClipData.newRawUri(null, uri)
+            ctx.startActivity(Intent.createChooser(send, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION))
+            true
+        }.getOrDefault(false)
+    }
+
     /** Copies a PNG into the gallery (Pictures/Koda). Returns "OK" or what went wrong. */
     @JvmStatic
     fun savePicture(stagedPath: String, displayName: String): String {

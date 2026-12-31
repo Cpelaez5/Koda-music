@@ -189,7 +189,7 @@ fn clean(name: &str) -> String {
 }
 
 /// What makes two songs the same one here, whatever else is known of them.
-fn mark(item: &Item) -> String {
+pub(crate) fn mark(item: &Item) -> String {
     match item {
         Item::YouTube { id, .. } => id.clone(),
         Item::Local { path, .. } => path.to_string_lossy().into_owned(),

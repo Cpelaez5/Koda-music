@@ -48,6 +48,7 @@ Koda combina la inmediatez y ligereza de un reproductor de escritorio nativo (si
 - **Tu Koda, para no perder nada**: si quieres, Koda guarda una copia de tus listas, estadísticas, artistas, ajustes y amigos para recuperarla en otro equipo. Se cifra antes de salir con una clave de 12 palabras que solo tienes tú: ni el servidor ni nadie más puede abrirla.
 - **Escuchar juntos por internet**: una sala que se abre con un enlace o un código QR, sin registrarse, con reacciones y mensajes que flotan mientras suena la música. Todos oyen lo mismo a la vez y lo que viaja va cifrado de extremo a extremo.
 - **Amigos, sin cuentas**: agrégalos con un enlace o un código QR, recomiéndales canciones, discos y listas, respóndeles con una reacción o unas palabras, e invítalos a tu sala. Lo que se mandan va cifrado de extremo a extremo y el servidor lo borra al entregarlo, o a los 30 días.
+- **Compartir música con cualquiera**: canciones, álbumes, artistas y listas salen como enlace, código QR o imagen para tus estados. El enlace lleva todo dentro, así que el servidor de Koda no sabe qué compartes, y quien no tenga Koda puede abrirlo en YouTube Music.
 - **Listas compartidas**: convierte una lista en una lista de todos con un enlace, un código QR o invitando a un amigo. Cada uno añade, quita y ordena canciones, y los cambios llegan a los demás aunque en ese momento no tuvieran conexión. Puedes sacar a alguien, cambiar la invitación o dejar de compartirla cuando quieras. Va cifrada: el servidor guarda la lista sin poder leerla.
 - **Votos en la sala**: una flecha adelanta la canción que la gente quiere oír y la mitad de los presentes puede saltar la que suena. Quien dirige elige si decide solo, por votos o entre todos.
 - **Avisos**: una campana en Inicio con las versiones nuevas y los discos nuevos de los artistas que sigues, y notificaciones del sistema que se ajustan o se apagan por tipo, sonido y horario.
@@ -229,6 +230,7 @@ ymusic-vlc-app/
 │   ├── jam.rs / room.rs / relay.rs  # Escuchar juntos: sala, reloj común y transporte cifrado
 │   ├── friends.rs / post.rs / friends_ui.rs  # Amigos: claves y mensajes, buzón del relé, panel
 │   ├── shared.rs / shared_ui.rs     # Listas compartidas: cambios, servidor y su pantalla
+│   ├── share.rs / share_ui.rs       # Compartir fuera: enlaces, imagen y su pantalla
 │   ├── update.rs         # Auto-actualizador GitHub Releases con validación SHA-256
 │   ├── voice.rs          # Asistente de voz offline sobre whisper.cpp + coincidencia fonética
 │   ├── visual.rs / scenes.rs / spectrum.rs  # Analizador FFT y 14 visualizadores OpenGL por GPU

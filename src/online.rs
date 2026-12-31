@@ -25,6 +25,8 @@ pub enum Target {
     Radio(String, String),
     /// A mix grown from one song: its video id and title.
     SongRadio(String, String),
+    /// What someone sent in a link: its songs' ids, one after another, and its name.
+    Shared(String, String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -273,7 +275,7 @@ pub fn artist_for_home(id: String, done: impl FnOnce(Result<ArtistPage, String>)
 /// The same for the list behind «Selección rápida», renewed twice a day.
 pub fn list_for_home(target: Target, done: impl FnOnce(Result<OnlineList, String>) + Send + 'static) {
     let id = match &target {
-        Target::Radio(id, _) | Target::Playlist(id) | Target::Album(id) | Target::SongRadio(id, _) | Target::Artist(id) => id.clone(),
+        Target::Radio(id, _) | Target::Playlist(id) | Target::Album(id) | Target::SongRadio(id, _) | Target::Artist(id) | Target::Shared(id, _) => id.clone(),
     };
     let file = cache_named(&format!("list-{id}"));
     let saved = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, OnlineList)>(&b).ok()).filter(|(_, list)| !list.tracks.is_empty());
@@ -317,6 +319,17 @@ pub fn genre_playlists(genre: String, done: impl FnOnce(Result<Vec<Card>, String
 
 /// A playlist's or album's tracks.
 pub fn list(target: Target, done: impl FnOnce(Result<OnlineList, String>) + Send + 'static) {
+    if let Target::Shared(ids, name) = target {
+        std::thread::spawn(move || {
+            done(crate::share::songs(&ids).map(|tracks| OnlineList {
+                name,
+                subtitle: "Te lo han compartido".into(),
+                thumbnail: tracks.first().and_then(|t| t.thumbnail.clone()),
+                tracks,
+            }));
+        });
+        return;
+    }
     run(
         async move {
             let yt = youtube::get()?;
@@ -378,7 +391,7 @@ pub fn list(target: Target, done: impl FnOnce(Result<OnlineList, String>) + Send
                         tracks,
                     })
                 }
-                Target::Artist(_) => Err("No es una lista".into()),
+                Target::Artist(_) | Target::Shared(..) => Err("No es una lista".into()),
             }
         },
         done,

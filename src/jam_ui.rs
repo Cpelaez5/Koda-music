@@ -1018,6 +1018,11 @@ impl App {
     }
 
     pub(crate) fn copy_link(&mut self, text: &str) {
+        let copied = self.copy_text(text);
+        self.notify(if copied { "Invitación copiada. Mándala a quien quieras" } else { "No se pudo copiar la invitación" }.into());
+    }
+
+    pub(crate) fn copy_text(&mut self, text: &str) -> bool {
         #[cfg(target_os = "android")]
         let copied = android::copy_to_clipboard(text).is_ok();
         // A test profile leaves the clipboard alone.
@@ -1025,12 +1030,12 @@ impl App {
         let copied = if paths::instance().is_empty() { arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok() } else { std::fs::write(paths::config().join("link.txt"), text).is_ok() };
         #[cfg(all(not(feature = "desktop"), not(target_os = "android")))]
         let copied = { let _ = text; false };
-        self.notify(if copied { "Invitación copiada. Mándala a quien quieras" } else { "No se pudo copiar la invitación" }.into());
+        copied
     }
 
     /// An invitation came from outside: it waits for a yes, since going in tells the others a name.
     pub(crate) fn jam_invited(&mut self, text: &str) -> bool {
-        if self.pals_invited(text) || self.list_invited(text) {
+        if self.share_opened(text) || self.pals_invited(text) || self.list_invited(text) {
             return true;
         }
         let Some(invite) = invitation(text) else { return false };
