@@ -18,6 +18,8 @@ Tu música y la música en línea en un solo lugar, gratis, sin cuenta obligator
 <p>
   <a href="https://koda-player.pages.dev"><strong>Web de Koda</strong></a>
   &nbsp;·&nbsp;
+  <a href="https://koda-player.pages.dev/#videos"><strong>Vídeos y guías</strong></a>
+  &nbsp;·&nbsp;
   <a href="https://github.com/Cpelaez5/Koda-music/releases/latest"><strong>Descargar para Windows (x64 Portable)</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Cpelaez5/Koda-music/releases/latest"><strong>Descargar APK para Android (ARM64)</strong></a>

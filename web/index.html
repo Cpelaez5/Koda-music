@@ -16,7 +16,7 @@
 <canvas class="backdrop" aria-hidden="true"></canvas>
 <audio preload="none" loop></audio>
 <header class="top wrap"><a class="mark" href="/"><img src="/koda.svg" alt="" width="32" height="32">Koda</a>
-<nav aria-label="Secciones"><a href="#sonido">Sonido</a><a href="#juntos">Escuchar juntos</a><a href="#preguntas">Preguntas</a><a href="#novedades">Novedades</a></nav></header>
+<nav aria-label="Secciones"><a href="#videos">Vídeos</a><a href="#sonido">Sonido</a><a href="#juntos">Escuchar juntos</a><a href="#preguntas">Preguntas</a><a href="#novedades">Novedades</a></nav></header>
 
 <main id="contenido">
 <section class="hero open"><div class="wrap">
@@ -30,6 +30,20 @@
 <button type="button" class="cover" data-song="neon" aria-pressed="false" aria-label="Escuchar Neón de invierno, de Violeta Norte"><img src="/songs/neon.webp" width="640" height="640" alt=""></button>
 <button type="button" class="cover" data-song="tropico" aria-pressed="false" aria-label="Escuchar Trópico, de Palma Roja"><img src="/songs/tropico.webp" width="640" height="640" alt=""></button>
 </div>
+</div></section>
+
+<section class="block watch" id="videos"><div class="wrap">
+<h2>Míralo en acción</h2>
+<p>Un paseo rápido por Koda y cinco guías cortas para hacerlo tú.</p>
+<div class="cinema"><div class="film"><video controls playsinline preload="none" aria-label="Koda en un minuto"><source src="/video/presentacion-v.mp4" type="video/mp4" media="(max-width:860px)"><source src="/video/presentacion.mp4" type="video/mp4"></video><button type="button" aria-label="Ver el vídeo"></button></div>
+<ul class="queue" aria-label="Vídeos">
+<li><a href="/video/presentacion.mp4" data-video="presentacion" aria-current="true"><img src="/video/presentacion-s.webp" width="288" height="162" alt="" loading="lazy"><span><b>Koda en un minuto</b>Lo más llamativo, de un vistazo</span><time datetime="PT57S">0:57</time></a></li>
+<li><a href="/video/radio.mp4" data-video="radio"><img src="/video/radio-s.webp" width="288" height="162" alt="" loading="lazy"><span><b>Monta tu propia radio</b>En el menú de una lista, «Crear una radio»</span><time datetime="PT30S">0:30</time></a></li>
+<li><a href="/video/juntos.mp4" data-video="juntos"><img src="/video/juntos-s.webp" width="288" height="162" alt="" loading="lazy"><span><b>Escuchen juntos</b>En la cola, «Escuchar juntos»</span><time datetime="PT29S">0:29</time></a></li>
+<li><a href="/video/comunidad.mp4" data-video="comunidad"><img src="/video/comunidad-s.webp" width="288" height="162" alt="" loading="lazy"><span><b>Listas de la comunidad</b>En el menú de una lista, «Abrirla a la comunidad»</span><time datetime="PT18S">0:18</time></a></li>
+<li><a href="/video/amigos.mp4" data-video="amigos"><img src="/video/amigos-s.webp" width="288" height="162" alt="" loading="lazy"><span><b>Recomienda a tus amigos</b>En Inicio, el botón «Amigos»</span><time datetime="PT24S">0:24</time></a></li>
+<li><a href="/video/mando.mp4" data-video="mando"><img src="/video/mando-s.webp" width="288" height="162" alt="" loading="lazy"><span><b>El teléfono como mando</b>En Ajustes, «Dispositivos»</span><time datetime="PT15S">0:15</time></a></li>
+</ul></div>
 </div></section>
 
 <section class="block look"><div class="wrap">
@@ -72,7 +86,7 @@
 <div class="sync" aria-hidden="true"><i></i></div></div>
 </div></div></section>
 
-<section class="block pocket"><div class="wrap"><h2>Completa también en el teléfono</h2><p>Y sirve de mando: maneja la música del PC o de otro teléfono por tu Wi-Fi.</p></div>
+<section class="block pocket"><div class="wrap"><h2>Completa también en el teléfono</h2><p>Y sirve de mando: maneja la música del PC o de otro teléfono por tu Wi-Fi. <a href="#videos" data-watch="mando">Mira cómo</a></p></div>
 <ul class="gallery" tabindex="0" aria-label="Pantallas de Koda en Android">
 <li><div class="phone"><img loading="lazy" src="/img/ph-library.webp" width="720" height="1560" alt="Tu biblioteca en Koda para Android"></div></li>
 <li><div class="phone"><img loading="lazy" src="/img/ph-album.webp" width="720" height="1560" alt="Un álbum en Koda para Android"></div></li>
@@ -107,8 +121,8 @@
 <div class="log">
 <details name="faq" open><summary>¿De verdad es gratis?</summary><p class="notes">Sí. No hay versión de pago ni anuncios de Koda, y el código es abierto.</p></details>
 <details name="faq"><summary>¿Necesito una cuenta?</summary><p class="notes">No. Solo si quieres traer tus listas de YouTube puedes iniciar sesión con Google, y es opcional.</p></details>
-<details name="faq"><summary>¿Y si pierdo el teléfono?</summary><p class="notes">Activa «Guardar mi Koda» en Ajustes › Cuentas. En el teléfono nuevo recuperas listas, estadísticas y amigos con tu clave de 12 palabras. Guárdala bien: sin ella nadie puede abrir la copia.</p></details>
-<details name="faq"><summary>¿Puedo hacer una lista con mis amigos?</summary><p class="notes">Sí. Abre una lista, pulsa «Compartir» y manda el enlace o el código QR. Quien entre añade, quita y ordena canciones, y los cambios les llegan a todos. No hace falta una cuenta.</p></details>
+<details name="faq"><summary>¿Y si pierdo el teléfono?</summary><p class="notes">Activa «Guardar mi Koda» en Ajustes › Perfil y cuentas. En el teléfono nuevo recuperas listas, estadísticas y amigos con tu clave de 12 palabras. Guárdala bien: sin ella nadie puede abrir la copia.</p></details>
+<details name="faq"><summary>¿Puedo hacer una lista con mis amigos?</summary><p class="notes">Sí. Abre una lista, pulsa «Compartir» y manda el enlace o el código QR. Quien entre añade, quita y ordena canciones, y los cambios les llegan a todos. No hace falta una cuenta. Para una lista abierta a cualquiera, <a href="#videos" data-watch="comunidad">mira cómo funcionan las de la comunidad</a>.</p></details>
 <details name="faq"><summary>¿De dónde sale la música en línea?</summary><p class="notes">Koda la busca en YouTube Music. Tus archivos siguen sonando sin conexión.</p></details>
 <details name="faq"><summary>¿Qué sabe el servidor de las salas?</summary><p class="notes">No puede leer qué escuchan ni quiénes son, porque todo va cifrado entre sus equipos. Como cualquier servidor, sí ve la dirección IP de cada conexión.</p></details>
 <details name="faq"><summary>¿Hay versión para iPhone, Mac o Linux?</summary><p class="notes">Por ahora no. Koda funciona en Windows 10 y 11, y en Android 8 o posterior.</p></details>
@@ -134,6 +148,7 @@
 <script src="/vendor/ScrollTrigger.min.js" defer></script>
 <script src="/site.js" defer></script>
 <script src="/play.js" type="module"></script>
+<script src="/videos.js" defer></script>
 <script src="/motion.js" defer></script>
 </body>
 </html>

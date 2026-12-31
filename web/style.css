@@ -130,7 +130,22 @@ footer nav{display:flex;flex-wrap:wrap;gap:.25rem 1.5rem}footer nav a{padding:.5
 .own:focus-within,.mine:focus-within{outline:2px solid var(--accent);outline-offset:3px}
 [data-file]{position:absolute;opacity:0;width:1px;height:1px}
 
-.look p,.sound .desk>p,.pocket p{color:var(--muted);margin-top:.9rem}
+/* The videos: one screen and its queue, like the app itself. */
+.cinema{display:grid;gap:1.25rem;margin-top:2rem}
+.film{position:relative;width:min(100%,24rem,(100svh - 2rem)*.5625);margin-inline:auto;aspect-ratio:9/16;border-radius:14px;overflow:hidden;background:var(--island);border:1px solid var(--line)}
+.film video{display:block;width:100%;height:100%;background:var(--island)}
+.film button{position:absolute;inset:0;margin:auto;width:5rem;height:5rem;border:0;border-radius:50%;background:var(--accent);display:grid;place-items:center;cursor:pointer;transition:transform .14s var(--out)}
+.film button:active{transform:scale(.94)}
+.film button::before{content:"";width:2rem;height:2rem;background:var(--on-accent);mask:url(/icons/play.svg) center/contain no-repeat}
+.film.on button{display:none}
+.queue{list-style:none;margin:0;padding:0;display:grid;gap:.25rem}
+.queue a{display:grid;grid-template-columns:6rem minmax(0,1fr) auto;align-items:center;gap:.9rem;padding:.55rem;border-radius:14px;text-decoration:none;color:var(--muted);font-size:.94rem;line-height:1.35;transition:background .15s}
+.queue img{width:100%;border-radius:8px;aspect-ratio:16/9;object-fit:cover}
+.queue b{display:block;color:var(--text);font-weight:600;font-size:1.06rem}
+.queue time{font-variant-numeric:tabular-nums;padding-right:.3rem}
+.queue a:active,.queue [aria-current]{background:var(--raised)}.queue [aria-current] b{color:var(--accent)}
+
+.look p,.watch p,.sound .desk>p,.pocket p{color:var(--muted);margin-top:.9rem}
 .stage{margin-top:2.5rem;position:relative}
 .stage .window{display:none}
 .stage .phone{width:min(76vw,310px);margin-inline:auto;aspect-ratio:720/1560}
@@ -167,7 +182,8 @@ footer nav{display:flex;flex-wrap:wrap;gap:.25rem 1.5rem}footer nav a{padding:.5
 .gallery .phone{aspect-ratio:720/1560}
 .qr{display:none}
 
-.player{position:fixed;z-index:5;left:50%;bottom:calc(.75rem + env(safe-area-inset-bottom,0px));transform:translateX(-50%);width:min(30rem,100% - 1.5rem);height:4.1rem;display:flex;align-items:center;gap:.65rem;padding:0 .55rem 0 .6rem;background:var(--island);border:1px solid #ffffff24;border-radius:1.35rem;box-shadow:0 18px 44px -10px #000c;overflow:hidden}
+.player{position:fixed;z-index:5;left:50%;bottom:calc(.75rem + env(safe-area-inset-bottom,0px));transform:translateX(-50%);width:min(30rem,100% - 1.5rem);height:4.1rem;display:flex;align-items:center;gap:.65rem;padding:0 .55rem 0 .6rem;background:var(--island);border:1px solid #ffffff24;border-radius:1.35rem;box-shadow:0 18px 44px -10px #000c;overflow:hidden;transition:translate .3s var(--out),visibility .3s}
+.watching .player{translate:0 calc(100% + 2rem);visibility:hidden}
 .player img{width:44px;height:44px;border-radius:12%;object-fit:cover}
 .player p{flex:1;min-width:0;line-height:1.25;font-size:.98rem}
 .player b,.player span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -205,6 +221,8 @@ html{scroll-padding-top:5rem}
 .cta .btn+.btn{background:var(--accent);color:var(--on-accent)}
 .shelf{margin:0;gap:.9rem}
 .own span{padding:1.5rem}
+.cinema{grid-template-columns:minmax(0,9fr) minmax(0,5fr);gap:1.75rem;margin-top:3rem;align-items:center}
+.film{width:100%;aspect-ratio:16/9}
 .stage{margin-top:3.5rem;padding-bottom:3rem;perspective:1600px}
 .stage .window{display:block}
 .stage .phone{position:absolute;right:-1rem;bottom:0;width:21%}
@@ -244,5 +262,6 @@ footer{padding-bottom:7rem}
 @media(hover:hover) and (pointer:fine){
 .own .drag{display:block}.own .tap{display:none}
 .btn:hover{background:var(--hover)}.btn.main:hover,.cta .btn+.btn:hover{background:color-mix(in srgb,var(--accent) 86%,#fff)}
+.queue a:hover{background:var(--raised)}.film button:hover{background:color-mix(in srgb,var(--accent) 86%,#fff)}
 .top nav a:hover{color:var(--text)}.cover:hover img{transform:scale(1.04)}.own:hover{border-color:var(--accent)}.log summary:hover{color:var(--accent)}
 }
