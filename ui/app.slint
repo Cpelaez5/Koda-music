@@ -7940,7 +7940,8 @@ export component AppWindow inherits Window {
     property <bool> library-detail: root.library-any && root.detail;
     property <string> library-page: "songs";
     changed page => { Typing.over += 1; if (root.library-any) { root.library-page = root.page; } }
-    changed big-picture => { Typing.over += 1; }
+    // The keyboard follows the view: a search box left with the focus behind it kept the arrows and the space.
+    changed big-picture => { Typing.over += 1; keys.focus(); }
     in property <image> big-cover-a;
     in property <image> big-cover-b;
     in property <image> backdrop-a;
