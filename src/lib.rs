@@ -2310,6 +2310,8 @@ impl App {
         let Some(ui) = self.ui() else { return };
         ui.set_jam_name(self.settings.jam_name.as_str().into());
         self.push_mail_settings();
+        #[cfg(target_os = "android")]
+        self.phone_settings();
         let s = &self.settings;
         ui.set_set_background(s.background);
         ui.set_set_island(s.island);
@@ -3299,6 +3301,8 @@ impl App {
     #[allow(dead_code)]
     fn on_foreground(&mut self) {
         self.in_front = true;
+        #[cfg(target_os = "android")]
+        self.phone_settings();
         self.host_used();
         // What could not be looked for while nobody saw Koda.
         Timer::single_shot(Duration::from_secs(5), || with_app(App::mail_tick));
@@ -3434,7 +3438,28 @@ impl App {
             self.back();
             return true;
         }
+        // Inside one of the music folders, up to the one that holds it.
+        if self.view == View::Folders && self.dir.as_ref().is_some_and(|d| self.settings.library_roots.iter().any(|root| d != root && d.starts_with(root))) {
+            self.back();
+            return true;
+        }
+        // From any other tab, first to Inicio: only from there does Back leave Koda.
+        if self.view != View::Home {
+            self.go(View::Home);
+            self.history.clear();
+            return true;
+        }
         false
+    }
+
+    /// What the phone's own settings say: the size of the text and whether notices may show.
+    #[cfg(target_os = "android")]
+    fn phone_settings(&self) {
+        if let Some(ui) = self.ui() {
+            // Beyond this the rows, whose height is fixed, would cut the text.
+            ui.global::<Font>().set_scale(android::text_scale().clamp(0.9, 1.3));
+            ui.set_notices_blocked(!android::notices_allowed());
+        }
     }
 
     // ---- Big Picture, spectrum, mini player -------------------------------------------------

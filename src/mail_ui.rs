@@ -321,6 +321,11 @@ impl App {
 
     /// True when the key was one of these.
     pub(crate) fn mail_setting(&mut self, key: &str, value: bool) -> bool {
+        #[cfg(target_os = "android")]
+        if key == "notices-allow" {
+            android::open_notice_settings();
+            return true;
+        }
         let s = &mut self.settings;
         let field = match key {
             "notices" => &mut s.notices,

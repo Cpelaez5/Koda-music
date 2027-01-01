@@ -54,7 +54,7 @@ const INDEX: &[(&str, &str, i32, On, bool)] = &[
     ("Moverla con el mouse", "isla dinamica arrastrar raton", 2, Pc, false),
     ("Espectro al desplegarla", "isla dinamica barras", 2, Pc, false),
     ("Ocultarla cuando no suena nada", "isla dinamica esconder", 2, Pc, false),
-    ("Notificaciones del sistema", "avisos alertas mensajes apagar", 11, All, false),
+    ("Notificaciones del sistema", "avisos alertas mensajes apagar permiso permitir bloqueado android", 11, All, false),
     ("Versiones nuevas de Koda", "avisos actualizar notificaciones", 11, All, false),
     ("Discos nuevos de tus artistas", "avisos estrenos notificaciones", 11, All, false),
     ("Amigos y recomendaciones", "avisos mensajes notificaciones", 11, All, false),
@@ -152,6 +152,11 @@ mod tests {
             let Some(title) = row.split_once("title: \"").filter(|(before, _)| before.trim().is_empty()).and_then(|(_, t)| t.split('"').next()) else { continue };
             // «Volumen de <the other device>»: there only while something is being controlled.
             if row.contains(&format!("title: \"{title}\" + ")) {
+                continue;
+            }
+            // There only while the phone blocks the notices; its words lead to the row above it.
+            if title == "Android los tiene bloqueados" {
+                assert_eq!(first("bloqueado"), "Notificaciones del sistema");
                 continue;
             }
             assert!(INDEX.iter().any(|e| e.0 == title), "not in the search: {title}");

@@ -379,6 +379,29 @@ object KodaBridge {
     @JvmStatic
     fun requestAudioPermission() = requestPermissions(true, true)
 
+    /** Android can keep Koda silent whatever its own settings say. */
+    @JvmStatic
+    fun noticesAllowed(): Boolean =
+        appContext?.let { androidx.core.app.NotificationManagerCompat.from(it).areNotificationsEnabled() } ?: true
+
+    /** The phone's own page for Koda's notices: it works even after the question was refused for good. */
+    @JvmStatic
+    fun openNoticeSettings() {
+        val activity = activityRef?.get() ?: return
+        activity.runOnUiThread {
+            runCatching {
+                activity.startActivity(
+                    Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, activity.packageName)
+                )
+            }
+        }
+    }
+
+    /** The text size chosen in the phone's settings (1 is normal). */
+    @JvmStatic
+    fun textScale(): Float = (activityRef?.get() ?: appContext)?.resources?.configuration?.fontScale ?: 1f
+
     @JvmStatic
     fun requestPermissions(music: Boolean, notices: Boolean) {
         val activity = activityRef?.get() ?: return

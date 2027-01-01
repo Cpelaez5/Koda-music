@@ -50,7 +50,7 @@
             android:theme="@style/zxing_CaptureTheme" />
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|uiMode|density"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|uiMode|density|fontScale"
             android:exported="true"
             android:launchMode="singleTask"
             android:screenOrientation="portrait">

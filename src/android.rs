@@ -400,6 +400,30 @@ pub fn has_audio_permission() -> bool {
     .unwrap_or(false)
 }
 
+pub fn notices_allowed() -> bool {
+    with_bridge(|env, bridge, _| {
+        let val = env.call_static_method(bridge, jni_str!("noticesAllowed"), jni_sig!("()Z"), &[]).map_err(|e| e.to_string())?;
+        Ok(matches!(val, JValueOwned::Bool(ok) if ok == JNI_TRUE))
+    })
+    .unwrap_or(true)
+}
+
+pub fn open_notice_settings() {
+    let _ = with_bridge(|env, bridge, _| {
+        env.call_static_method(bridge, jni_str!("openNoticeSettings"), jni_sig!("()V"), &[]).map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
+/// The text size chosen in the phone's settings.
+pub fn text_scale() -> f32 {
+    with_bridge(|env, bridge, _| {
+        let val = env.call_static_method(bridge, jni_str!("textScale"), jni_sig!("()F"), &[]).map_err(|e| e.to_string())?;
+        Ok(if let JValueOwned::Float(scale) = val { scale } else { 1.0 })
+    })
+    .unwrap_or(1.0)
+}
+
 pub fn request_storage_permission() {
     let _ = with_bridge(|env, bridge, _| {
         env.call_static_method(bridge, jni_str!("requestAudioPermission"), jni_sig!("()V"), &[])

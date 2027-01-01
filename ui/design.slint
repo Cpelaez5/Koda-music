@@ -62,20 +62,22 @@ export global Radius {
 export global Font {
     out property <string> family: "Geist";
     out property <string> mono: "Geist Mono";
+    /// The text size chosen in the phone's settings, within what the layouts can hold.
+    in property <float> scale: 1;
     // Large text is set slightly tighter, as Apple does with SF Pro Display.
     out property <length> tight: -0.4px;
-    out property <length> micro: 10px;
-    out property <length> caption: 11px;
-    out property <length> small: 12px;
-    out property <length> footnote: 13px;
-    out property <length> body: 14px;
-    out property <length> callout: 15px;
-    out property <length> headline: 17px;
-    out property <length> title: 20px;
-    out property <length> title-large: 22px;
-    out property <length> display: 28px;
+    out property <length> micro: 10px * root.scale;
+    out property <length> caption: 11px * root.scale;
+    out property <length> small: 12px * root.scale;
+    out property <length> footnote: 13px * root.scale;
+    out property <length> body: 14px * root.scale;
+    out property <length> callout: 15px * root.scale;
+    out property <length> headline: 17px * root.scale;
+    out property <length> title: 20px * root.scale;
+    out property <length> title-large: 22px * root.scale;
+    out property <length> display: 28px * root.scale;
     // Big Picture song title.
-    out property <length> hero: 44px;
+    out property <length> hero: 44px * root.scale;
 }
 
 // Motion. Short and decisive: feedback under 160 ms, state changes around 200 ms, shape

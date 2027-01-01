@@ -5,7 +5,7 @@ import { Orbit } from "orbit.slint";
 import { RecapView, RecapSong, RecapBar, RecapTrait } from "recap.slint";
 export { RecapSong, RecapBar, RecapTrait }
 // Rust sets these globals.
-export { Theme, Perf, Sound, Hear }
+export { Theme, Font, Perf, Sound, Hear }
 
 export struct Entry {
     name: string,
@@ -5695,6 +5695,8 @@ component SettingsView inherits PageScroll {
     in property <string> update-error;
     in property <bool> update-auto: true;
     in property <bool> notices: true;
+    /// The phone itself keeps Koda's notices from showing.
+    in property <bool> notices-blocked;
     in property <bool> notices-updates: true;
     in property <bool> notices-albums: true;
     in property <bool> notices-friends: true;
@@ -6240,6 +6242,11 @@ component SettingsView inherits PageScroll {
                 title: "Notificaciones del sistema";
                 hint: "Con Koda a la vista no salen: basta la campana de Inicio, que lo guarda todo.";
                 Switch { checked: root.notices; toggled(on) => { root.setting-bool("notices", on); } }
+            }
+            if root.notices && root.notices-blocked: SettingRow {
+                title: "Android los tiene bloqueados";
+                hint: "Hasta que los permitas, los avisos solo se ven en la campana de Inicio.";
+                VerticalLayout { alignment: center; Button { label: "Permitir"; primary: true; clicked => { root.setting-bool("notices-allow", true); } } }
             }
             if root.notices: SettingRow {
                 title: "Versiones nuevas de Koda";
@@ -7488,6 +7495,8 @@ export component AppWindow inherits Window {
     in property <string> update-error;
     in property <bool> set-update-auto: true;
     in property <bool> notices: true;
+    /// The phone itself keeps Koda's notices from showing.
+    in property <bool> notices-blocked;
     in property <bool> notices-updates: true;
     in property <bool> notices-albums: true;
     in property <bool> notices-friends: true;
@@ -8553,6 +8562,7 @@ export component AppWindow inherits Window {
                             update-error: root.update-error;
                             update-auto: root.set-update-auto;
                             notices: root.notices;
+                            notices-blocked: root.notices-blocked;
                             notices-updates: root.notices-updates;
                             notices-albums: root.notices-albums;
                             notices-friends: root.notices-friends;
